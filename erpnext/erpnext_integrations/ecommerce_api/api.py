@@ -7196,24 +7196,34 @@ def get_guest_preorders_list(
 		# Active Pedidos table: drafts + submitted only (not Archivado).
 		filters["docstatus"] = ["<", 2]
 
+	ensure_guest_preorder_fulfillment_fields()
+	list_fields = [
+		"name",
+		"owner",
+		"customer",
+		"customer_name",
+		"transaction_date",
+		"delivery_date",
+		"grand_total",
+		"advance_paid",
+		"currency",
+		"docstatus",
+		"status",
+		"amended_from",
+		tag_fn,
+	]
+	for ff in (
+		"custom_fulfillment_mode",
+		"custom_pickup_location",
+		"custom_pickup_location_kind",
+		"custom_pickup_eta",
+	):
+		if frappe.db.has_column("Sales Order", ff):
+			list_fields.append(ff)
 	orders = frappe.get_all(
 		"Sales Order",
 		filters=filters,
-		fields=[
-			"name",
-			"owner",
-			"customer",
-			"customer_name",
-			"transaction_date",
-			"delivery_date",
-			"grand_total",
-			"advance_paid",
-			"currency",
-			"docstatus",
-			"status",
-			"amended_from",
-			tag_fn,
-		],
+		fields=list_fields,
 		start=0 if seller_scope else start,
 		limit_page_length=(
 			max(page_length + 200, 400)
@@ -7310,11 +7320,13 @@ def get_guest_preorders_list(
 		o["items_count"] = items_count_map.get(o["name"], 0)
 		o["cashier_user"] = _cashier_from_guest_preorder(o)
 		o["seller_ref_user"] = _seller_ref_from_guest_preorder(o)
+		o.update(_pickup_location_fields(o))
 		o["display_status"] = _display_status_from_row(
 			o.get("docstatus", 0),
 			o.get("status", ""),
 			o.get("grand_total", 0),
 			o.get("advance_paid", 0),
+			so_or_dict=o,
 		)
 		o["delivery_date_forced"] = _delivery_date_forced_from_tags(o)
 		# Soft alert only (i061 R5) — never a gate.
@@ -7570,6 +7582,13 @@ def get_guest_preorder(preorder_name):
 	payload["pod"] = lg.get("pod")
 	if lg.get("delivery_note"):
 		payload["delivery_note"] = lg.get("delivery_note")
+	# Customer-pickup modality (custom fields) — before TMS facet overlay.
+	payload.update(_pickup_location_fields(so))
+	if payload.get("fulfillment_mode") == FULFILLMENT_MODE_PICKUP and payload.get("pickup_location"):
+		if payload.get("pickup_location_kind") == "warehouse" and not payload.get("warehouse"):
+			payload["warehouse"] = payload["pickup_location"]
+	# Recompute display after fulfillment fields are on the payload.
+	payload["display_status"] = _display_status(so)
 	_apply_tms_display_status(payload)
 	_attach_factura_a_fields([payload])
 	_attach_billing_fields([payload])
@@ -7757,6 +7776,10 @@ DELIVERY_PEND_LABEL = "Delivery (plan)"
 DELIVERY_ON_LABEL = "Delivery (on)"
 DELIVERY_PARTIAL_LABEL = "Delivery (partial)"
 DELIVERY_DONE_LABEL = "Delivery (done)"
+FULFILLMENT_MODE_ROUTE = "route"
+FULFILLMENT_MODE_PICKUP = "customer_pickup"
+FULFILLMENT_MODES = frozenset({FULFILLMENT_MODE_ROUTE, FULFILLMENT_MODE_PICKUP})
+PICKUP_LOCATION_KINDS = frozenset({"warehouse", "map_pin"})
 # Written via db_set — not in stock Sales Order.status Select options.
 GUEST_PREORDER_CUSTOM_STATUSES = frozenset({"Consulta", "Preparado", "Delivery", "En Delivery"})
 _SO_STATUS_SELECT_BASE = (
@@ -7765,6 +7788,228 @@ _SO_STATUS_SELECT_BASE = (
 # Status transitions done outside the Órdenes table UI (armado / remito / TMS).
 EXTERNAL_PIPELINE_SOURCES = frozenset({"armado", "remito", "tms_claim", "tms_pod"})
 EXTERNAL_STATUS_KV_SCOPE = "pedidos.external_status"
+
+
+def ensure_guest_preorder_fulfillment_fields():
+	"""Idempotent Sales Order fulfillment / customer-pickup columns."""
+	need = not frappe.db.has_column("Sales Order", "custom_fulfillment_mode")
+	need = need or not frappe.db.has_column("Sales Order", "custom_pickup_location")
+	need = need or not frappe.db.has_column("Sales Order", "custom_pickup_location_kind")
+	need = need or not frappe.db.has_column("Sales Order", "custom_pickup_eta")
+	if not need:
+		return
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields(
+		{
+			"Sales Order": [
+				{
+					"fieldname": "custom_fulfillment_mode",
+					"fieldtype": "Select",
+					"options": "route\ncustomer_pickup",
+					"label": "Fulfillment Mode",
+					"default": "route",
+					"insert_after": "delivery_date",
+				},
+				{
+					"fieldname": "custom_pickup_location",
+					"fieldtype": "Data",
+					"label": "Pickup Location",
+					"insert_after": "custom_fulfillment_mode",
+				},
+				{
+					"fieldname": "custom_pickup_location_kind",
+					"fieldtype": "Select",
+					"options": "warehouse\nmap_pin",
+					"label": "Pickup Location Kind",
+					"insert_after": "custom_pickup_location",
+				},
+				{
+					"fieldname": "custom_pickup_eta",
+					"fieldtype": "Date",
+					"label": "Pickup ETA",
+					"insert_after": "custom_pickup_location_kind",
+				},
+			]
+		},
+		update=True,
+	)
+	frappe.clear_cache(doctype="Sales Order")
+
+
+def _fulfillment_mode_of(so_or_dict) -> str:
+	ensure_guest_preorder_fulfillment_fields()
+	if not frappe.db.has_column("Sales Order", "custom_fulfillment_mode"):
+		return FULFILLMENT_MODE_ROUTE
+	raw = ""
+	if isinstance(so_or_dict, dict):
+		raw = cstr(so_or_dict.get("custom_fulfillment_mode") or so_or_dict.get("fulfillment_mode") or "")
+	else:
+		raw = cstr(getattr(so_or_dict, "custom_fulfillment_mode", None) or "")
+	mode = raw.strip().lower()
+	if mode in ("", "null", "undefined", "none"):
+		return FULFILLMENT_MODE_ROUTE
+	if mode in ("customer_pickup", "pickup", "viene_a_buscar", "1", "true", "yes"):
+		return FULFILLMENT_MODE_PICKUP
+	if mode == FULFILLMENT_MODE_ROUTE:
+		return FULFILLMENT_MODE_ROUTE
+	return FULFILLMENT_MODE_ROUTE
+
+
+def _is_customer_pickup(so_or_dict) -> bool:
+	return _fulfillment_mode_of(so_or_dict) == FULFILLMENT_MODE_PICKUP
+
+
+def _pickup_location_fields(so_or_dict) -> dict:
+	"""Public fulfillment snapshot for list/detail payloads."""
+	ensure_guest_preorder_fulfillment_fields()
+	mode = _fulfillment_mode_of(so_or_dict)
+	loc = ""
+	kind = ""
+	eta = None
+	if isinstance(so_or_dict, dict):
+		loc = cstr(so_or_dict.get("custom_pickup_location") or so_or_dict.get("pickup_location") or "").strip()
+		kind = cstr(
+			so_or_dict.get("custom_pickup_location_kind") or so_or_dict.get("pickup_location_kind") or ""
+		).strip()
+		eta = so_or_dict.get("custom_pickup_eta") or so_or_dict.get("pickup_eta")
+	else:
+		loc = cstr(getattr(so_or_dict, "custom_pickup_location", None) or "").strip()
+		kind = cstr(getattr(so_or_dict, "custom_pickup_location_kind", None) or "").strip()
+		eta = getattr(so_or_dict, "custom_pickup_eta", None)
+	if kind.lower() not in PICKUP_LOCATION_KINDS:
+		kind = "warehouse" if mode == FULFILLMENT_MODE_PICKUP and loc else ""
+	eta_ymd = _coerce_optional_ymd(eta)
+	label = _pickup_display_label(loc, kind) if mode == FULFILLMENT_MODE_PICKUP else None
+	return {
+		"fulfillment_mode": mode,
+		"pickup_location": loc or None,
+		"pickup_location_kind": kind or None,
+		"pickup_eta": str(eta_ymd) if eta_ymd else None,
+		"pickup_location_label": label,
+	}
+
+
+def _pickup_display_label(location=None, kind=None) -> str | None:
+	"""Warehouse name or map-pin label, truncated to 10 chars for Delivery facet."""
+	loc = cstr(location or "").strip()
+	if not loc:
+		return None
+	kind_l = cstr(kind or "warehouse").strip().lower()
+	label = loc
+	if kind_l == "warehouse":
+		wh_name = frappe.db.get_value("Warehouse", loc, "warehouse_name") if frappe.db.exists("Warehouse", loc) else None
+		label = cstr(wh_name or loc).strip() or loc
+	elif kind_l == "map_pin":
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api import tms_api
+
+			store = tms_api._load_tms_map_store() or {}
+			for p in store.get("pins") or []:
+				if isinstance(p, dict) and cstr(p.get("id") or "") == loc:
+					label = cstr(p.get("label") or p.get("address") or loc).strip() or loc
+					break
+		except Exception:
+			pass
+	label = cstr(label).strip() or loc
+	return label[:10]
+
+
+def _delivery_pickup_facet(so_or_dict) -> str | None:
+	"""Display facet when Delivery + customer_pickup, else None."""
+	if not _is_customer_pickup(so_or_dict):
+		return None
+	fields = _pickup_location_fields(so_or_dict)
+	label = fields.get("pickup_location_label") or "Retiro"
+	return f"Delivery ({label})"
+
+
+def _normalize_fulfillment_mode(raw) -> str:
+	mode = cstr(raw or "").strip().lower()
+	if mode in ("", "null", "undefined", "none"):
+		return FULFILLMENT_MODE_ROUTE
+	if mode in ("customer_pickup", "pickup", "viene_a_buscar", "1", "true", "yes"):
+		return FULFILLMENT_MODE_PICKUP
+	if mode in ("route", "0", "false", "no", "delivery"):
+		return FULFILLMENT_MODE_ROUTE
+	return FULFILLMENT_MODE_ROUTE
+
+
+def _normalize_pickup_location_kind(raw, location=None) -> str | None:
+	kind = cstr(raw or "").strip().lower()
+	if kind in ("", "null", "undefined", "none"):
+		return "warehouse" if cstr(location or "").strip() else None
+	if kind in ("map_pin", "pin", "temp", "map"):
+		return "map_pin"
+	if kind in ("warehouse", "wh", "depot"):
+		return "warehouse"
+	return "warehouse"
+
+
+def _set_fulfillment_on_so(
+	so,
+	fulfillment_mode=None,
+	pickup_location=None,
+	pickup_location_kind=None,
+	pickup_eta=None,
+	*,
+	clear_if_route=True,
+):
+	"""Write fulfillment custom fields on a Sales Order doc (db_set)."""
+	ensure_guest_preorder_fulfillment_fields()
+	if not frappe.db.has_column("Sales Order", "custom_fulfillment_mode"):
+		return
+	name = cstr(getattr(so, "name", None) or "").strip()
+	if not name:
+		return
+	# fulfillment_mode omitted → leave mode as-is unless location implies pickup.
+	mode_in = fulfillment_mode
+	if mode_in is None and pickup_location is None and pickup_location_kind is None and pickup_eta is None:
+		return
+	if mode_in is None:
+		mode = _fulfillment_mode_of(so)
+	else:
+		mode = _normalize_fulfillment_mode(mode_in)
+
+	loc = None if pickup_location is None else cstr(pickup_location).strip()
+	if loc and loc.lower() in ("null", "undefined", "none"):
+		loc = ""
+	kind = _normalize_pickup_location_kind(pickup_location_kind, loc)
+	eta = _coerce_optional_ymd(pickup_eta) if pickup_eta is not None else None
+
+	if mode == FULFILLMENT_MODE_PICKUP:
+		if not loc:
+			frappe.throw(_("Pickup location (warehouse or point) is required for customer pickup."))
+		if kind == "warehouse" and not frappe.db.exists("Warehouse", loc):
+			frappe.throw(_("Warehouse {0} not found").format(loc))
+		updates = {
+			"custom_fulfillment_mode": FULFILLMENT_MODE_PICKUP,
+			"custom_pickup_location": loc,
+			"custom_pickup_location_kind": kind or "warehouse",
+		}
+		if pickup_eta is not None:
+			updates["custom_pickup_eta"] = eta
+		for field, val in updates.items():
+			so.db_set(field, val, update_modified=False)
+			setattr(so, field, val)
+		# Also stamp warehouse tag for logistics UIs that still read tags.
+		if (kind or "warehouse") == "warehouse":
+			_update_guest_preorder_tag(so, "warehouse", loc)
+			tag_fn = _guest_preorder_tag_fieldname()
+			if tag_fn:
+				frappe.db.set_value("Sales Order", name, tag_fn, getattr(so, tag_fn, None))
+		return
+
+	# route
+	updates = {"custom_fulfillment_mode": FULFILLMENT_MODE_ROUTE}
+	if clear_if_route:
+		updates["custom_pickup_location"] = None
+		updates["custom_pickup_location_kind"] = None
+		if pickup_eta is not None or clear_if_route:
+			updates["custom_pickup_eta"] = None
+	for field, val in updates.items():
+		so.db_set(field, val, update_modified=False)
+		setattr(so, field, val)
 
 
 def ensure_guest_preorder_status_options():
@@ -8170,6 +8415,9 @@ def _display_status(so):
 	if s == "Preparado":
 		return "Preparado"
 	if s in ("Delivery", "En Delivery"):
+		pickup = _delivery_pickup_facet(so)
+		if pickup:
+			return pickup
 		# Facet filled later by _apply_tms_display_status when logistics are attached.
 		return "Delivery"
 	if s == "Completed":
@@ -8178,7 +8426,7 @@ def _display_status(so):
 	return "Orden"
 
 
-def _display_status_from_row(docstatus, status, grand_total=0, advance_paid=0):
+def _display_status_from_row(docstatus, status, grand_total=0, advance_paid=0, so_or_dict=None):
 	"""Same as _display_status but from list-row fields."""
 	if docstatus == 0:
 		return "Consulta"
@@ -8189,6 +8437,10 @@ def _display_status_from_row(docstatus, status, grand_total=0, advance_paid=0):
 	if status == "Preparado":
 		return "Preparado"
 	if status in ("Delivery", "En Delivery"):
+		if so_or_dict is not None:
+			pickup = _delivery_pickup_facet(so_or_dict)
+			if pickup:
+				return pickup
 		return "Delivery"
 	if status == "Completed":
 		total = flt(grand_total or 0)
@@ -8367,6 +8619,10 @@ def set_guest_preorder_status(
 	allow_no_mat=0,
 	delivery_date=None,
 	delivery_date_forced=None,
+	fulfillment_mode=None,
+	pickup_location=None,
+	pickup_location_kind=None,
+	pickup_eta=None,
 ):
 	"""
 	Unified status transition for the custom workflow.
@@ -8387,6 +8643,10 @@ def set_guest_preorder_status(
 
 	``allow_no_mat``: when truthy, Delivery may proceed without a linked MAT
 	(UI warns first; ops can opt out for the session).
+
+	``fulfillment_mode`` / ``pickup_location`` / ``pickup_location_kind`` /
+	``pickup_eta``: optional customer-pickup modality. When mode is
+	``customer_pickup``, MAT is not required (pickup replaces route delivery).
 
 	``delivery_date`` / ``delivery_date_forced`` (Orden only): seller-confirmed
 	delivery day (ordenDeliveryDateMode = ask_on_convert). When a valid date is
@@ -8441,6 +8701,10 @@ def set_guest_preorder_status(
 			allow_no_mat=allow_no_mat,
 			delivery_date=delivery_date_override,
 			delivery_date_forced=delivery_forced_flag,
+			fulfillment_mode=fulfillment_mode,
+			pickup_location=pickup_location,
+			pickup_location_kind=pickup_location_kind,
+			pickup_eta=pickup_eta,
 		)
 
 	current = _display_status(so)
@@ -8475,12 +8739,30 @@ def set_guest_preorder_status(
 				)
 			)
 
+	# Apply / refresh fulfillment modality before the MAT gate.
+	if (
+		fulfillment_mode is not None
+		or pickup_location is not None
+		or pickup_location_kind is not None
+		or pickup_eta is not None
+	):
+		_set_fulfillment_on_so(
+			so,
+			fulfillment_mode=fulfillment_mode,
+			pickup_location=pickup_location,
+			pickup_location_kind=pickup_location_kind,
+			pickup_eta=pickup_eta,
+		)
+		so.reload()
+
 	# Delivery normally wants a linked MAT (same pattern as Consulta → real client).
 	# Ops may proceed without one via allow_no_mat (UI warn / session skip).
-	# tms_claim / tms_pod already sit on a trip stop.
+	# Customer pickup replaces route MAT. tms_claim / tms_pod already sit on a trip.
+	is_pickup = _is_customer_pickup(so)
 	if (
 		target_status == "Delivery"
 		and not allow_no_mat
+		and not is_pickup
 		and pipeline_source not in ("tms_claim", "tms_pod")
 	):
 		if not _so_has_mat_trip(preorder_name):
@@ -10247,6 +10529,14 @@ def _apply_tms_display_status(row):
 	base = _pipeline_base_status(disp)
 	if base == "Completado" or disp in ("Cancelled", "Closed", "Archivado"):
 		return row
+	# Customer pickup keeps Delivery (Wh10…) — never plan/on/partial/done.
+	pickup = _delivery_pickup_facet(row)
+	if pickup and (
+		base == "Delivery"
+		or cstr(row.get("status") or "").strip() in ("Delivery", "En Delivery")
+	):
+		row["display_status"] = pickup
+		return row
 	trip_st = cstr(row.get("trip_status") or "").strip()
 	erp = cstr(row.get("status") or "").strip()
 	pod = row.get("pod") if isinstance(row.get("pod"), dict) else {}
@@ -10835,6 +11125,10 @@ def update_guest_preorder_logistics(
 	vehicle=None,
 	driver=None,
 	clear_trip=0,
+	fulfillment_mode=None,
+	pickup_location=None,
+	pickup_location_kind=None,
+	pickup_eta=None,
 ):
 	"""Admin Pedidos logistics: warehouse, MAT (Delivery Trip), car, and driver.
 
@@ -10845,6 +11139,8 @@ def update_guest_preorder_logistics(
 	Linking a MAT does **not** change pipeline status (Orden / Preparado /
 	Delivery). Ops moves the step separately; TMS claim / PoD may still
 	advance Delivery when those flows run.
+
+	``fulfillment_mode=customer_pickup`` marks retiro (no MAT / out of Rutas plan).
 	"""
 	name = cstr(preorder_name or "").strip()
 	if not name or not frappe.db.exists("Sales Order", name):
@@ -10863,6 +11159,35 @@ def update_guest_preorder_logistics(
 	veh_in = None if vehicle is None else cstr(vehicle).strip()
 	drv_in = None if driver is None else cstr(driver).strip()
 	do_clear = cint(clear_trip)
+
+	# Customer pickup modality (AssignMat "Viene a buscar" / detail toggle).
+	if (
+		fulfillment_mode is not None
+		or pickup_location is not None
+		or pickup_location_kind is not None
+		or pickup_eta is not None
+	):
+		# Warehouse picker often doubles as pickup location for warehouse kind.
+		loc = pickup_location
+		if loc is None and warehouse is not None:
+			loc = warehouse
+		kind = pickup_location_kind
+		if kind is None and loc is not None:
+			kind = "warehouse"
+		_set_fulfillment_on_so(
+			so,
+			fulfillment_mode=fulfillment_mode,
+			pickup_location=loc,
+			pickup_location_kind=kind,
+			pickup_eta=pickup_eta,
+		)
+		so.reload()
+		# Pickup replaces MAT — clear draft trip stop when switching to pickup.
+		if _is_customer_pickup(so):
+			do_clear = 1
+			trip_in = None
+			if not wh_in and cstr(getattr(so, "custom_pickup_location_kind", "") or "") == "warehouse":
+				wh_in = cstr(getattr(so, "custom_pickup_location", None) or "").strip() or None
 
 	if wh_in:
 		if not frappe.db.exists("Warehouse", wh_in):
@@ -10923,6 +11248,10 @@ def update_guest_preorder_logistics(
 					"Could not create a remito for {0}. Pass it to Orden in Pedidos, then assign the MAT."
 				).format(so.name)
 			)
+		# Route MAT clears customer-pickup modality.
+		if _is_customer_pickup(so) and fulfillment_mode is None:
+			_set_fulfillment_on_so(so, fulfillment_mode=FULFILLMENT_MODE_ROUTE)
+			so.reload()
 		# Move off previous draft trip if different.
 		if current_trip and current_trip.trip_name != trip_in and cint(current_trip.docstatus) == 0:
 			try:

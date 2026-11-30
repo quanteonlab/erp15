@@ -8700,6 +8700,17 @@
       "bug": "_stamp_pending_vehicle_plates must not SELECT Sales Order.remarks when column missing (MySQL 1054)"
     },
     {
+      "id": "get_pending_deliveries_assigned_departure_window",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.get_pending_deliveries",
+      "args": {
+        "from_date": "2026-12-01",
+        "to_date": "2026-12-07"
+      },
+      "expect": "no_500",
+      "source": "regression",
+      "bug": "plan-day filter uses MAT assigned_departure (salida) when on a trip, else due_date — window query must not 500"
+    },
+    {
       "id": "get_rutas_week_bundle_no_remarks_col_vehicle_stamp",
       "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.get_rutas_week_bundle",
       "args": {
@@ -9877,6 +9888,36 @@
       "expect": "ok",
       "source": "regression",
       "bug": "archivo_month_dump must filter is_archived=0 so accounting never lists archived docs"
+    },
+    {
+      "id": "update_guest_preorder_logistics_fulfillment_dirty",
+      "source": "regression",
+      "bug": "customer_pickup fulfillment dirty args must not TypeError/500 (controlled error or ok)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_guest_preorder_logistics",
+      "args": {
+        "preorder_name": null,
+        "fulfillment_mode": "customer_pickup",
+        "pickup_location": null,
+        "pickup_location_kind": "null",
+        "pickup_eta": "undefined"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "set_guest_preorder_status_delivery_pickup_dirty",
+      "source": "regression",
+      "bug": "Delivery + dirty customer_pickup fields controlled (no AttributeError)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.set_guest_preorder_status",
+      "args": {
+        "preorder_name": null,
+        "target_status": "Delivery",
+        "fulfillment_mode": "customer_pickup",
+        "pickup_location": "",
+        "pickup_location_kind": null,
+        "pickup_eta": "null",
+        "allow_no_mat": 1
+      },
+      "expect": "no_500"
     }
   ]
 }

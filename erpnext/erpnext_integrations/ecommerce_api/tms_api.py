@@ -1441,13 +1441,17 @@ def _coerce_opt_date(raw, fallback=None):
 
 @frappe.whitelist(allow_guest=True)
 def _active_trip_by_delivery_note():
-	"""Map DN → {trip, driver, driver_name, status} for active non-Not-Home stops."""
+	"""Map DN → {trip, driver, driver_name, status, departure} for active non-Not-Home stops.
+
+	``departure`` is the MAT salida calendar day (YYYY-MM-DD) — Rutas plan-day
+	boards use it instead of customer ``due_date`` once the remito is on a MAT.
+	"""
 	trip_names = _active_trip_names()
 	if not trip_names:
 		return {}
 	rows = frappe.db.sql(
 		"""
-		select ds.delivery_note, ds.parent as trip, dt.driver, dt.status,
+		select ds.delivery_note, ds.parent as trip, dt.driver, dt.status, dt.departure_time,
 			coalesce(nullif(dt.driver_name, ''), d.full_name, dt.driver) as driver_name
 		from `tabDelivery Stop` ds
 		inner join `tabDelivery Trip` dt on dt.name = ds.parent
@@ -1463,11 +1467,13 @@ def _active_trip_by_delivery_note():
 	for r in rows or []:
 		dn = cstr(r.get("delivery_note") or "").strip()
 		if dn and dn not in out:
+			dep = r.get("departure_time")
 			out[dn] = {
 				"trip": r.get("trip"),
 				"driver": r.get("driver"),
 				"driver_name": r.get("driver_name"),
 				"status": r.get("status"),
+				"departure": str(getdate(dep)) if dep else None,
 			}
 	return out
 
@@ -1484,22 +1490,26 @@ def _due_in_pending_window(due_d, *, window_mode, due_lo, due_hi, as_of, today_d
 
 
 def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None, horizon_days=None):
-	"""Planner queue for Rutas: remitos + Orden/Preparado SOs in the due window.
+	"""Planner queue for Rutas: remitos + Orden/Preparado SOs in the plan window.
 
 	Planning does **not** require a remito — guest preorders in Orden/Preparado
 	appear by ``Sales Order.delivery_date``. Remitos are created when claiming
 	onto a MAT. Rows already on a MAT stay visible (``assigned_trip``) so the
 	date board shows the full day; they are not dropped from the list.
 
+	Plan-day key: unassigned → customer ``due_date`` (entrega); assigned → MAT
+	``departure`` (salida) via ``assigned_departure``. Window filters use that
+	plan day; ``due_date`` remains the customer entrega for display / overdue.
+
 	Two modes:
 
 	1. **Ceiling** (default, greedy / legacy): ``date`` = as-of ceiling — include
-	   every row whose target ship date is on or before ``as_of``.
+	   every row whose plan day is on or before ``as_of``.
 
 	2. **Window** (Rutas day/week UI): pass ``from_date``+``to_date`` or
 	   ``horizon_days`` (1–7) with ``date`` as window start. Only rows whose
-	   due falls inside the inclusive range are returned — no overdue spill from
-	   earlier weekdays. Spans wider than 7 days are clamped.
+	   plan day falls inside the inclusive range are returned — no overdue spill
+	   from earlier weekdays. Spans wider than 7 days are clamped.
 	"""
 	from frappe.utils import add_days, date_diff
 
@@ -1629,6 +1639,32 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 			)
 		)
 
+	# Customer-pickup SOs are out of the Rutas plan (no MAT / no c:e: chips).
+	pickup_sos = set()
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			FULFILLMENT_MODE_PICKUP,
+			ensure_guest_preorder_fulfillment_fields,
+		)
+
+		ensure_guest_preorder_fulfillment_fields()
+		if frappe.db.has_column("Sales Order", "custom_fulfillment_mode"):
+			cand = [cstr(v).strip() for v in (so_by_dn or {}).values() if cstr(v).strip()]
+			# Also collect later preorder names after _list_claimable_preorders.
+			if cand:
+				for row in frappe.get_all(
+					"Sales Order",
+					filters={
+						"name": ["in", list(set(cand))],
+						"custom_fulfillment_mode": FULFILLMENT_MODE_PICKUP,
+					},
+					pluck="name",
+					ignore_permissions=True,
+				):
+					pickup_sos.add(cstr(row).strip())
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "get_pending_deliveries pickup filter")
+
 	out = []
 	sos_with_dn = set()
 	for n in notes:
@@ -1637,6 +1673,8 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 		so_name = so_by_dn.get(n.name)
 		if so_name:
 			sos_with_dn.add(so_name)
+		if so_name and so_name in pickup_sos:
+			continue
 		so = so_status.get(so_name) if so_name else None
 		due = None
 		if so and so.get("delivery_date"):
@@ -1646,8 +1684,12 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 		else:
 			due = n.posting_date
 		due_d = getdate(due) if due else as_of
-		ok, overdue = _due_in_pending_window(
-			due_d,
+		assigned = trip_by_dn.get(n.name) or {}
+		# Plan day = MAT salida when assigned, else customer entrega (due).
+		dep_raw = assigned.get("departure")
+		plan_d = getdate(dep_raw) if dep_raw else due_d
+		ok, _ = _due_in_pending_window(
+			plan_d,
 			window_mode=window_mode,
 			due_lo=due_lo,
 			due_hi=due_hi,
@@ -1656,6 +1698,14 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 		)
 		if not ok:
 			continue
+		_, overdue = _due_in_pending_window(
+			due_d,
+			window_mode=window_mode,
+			due_lo=due_lo,
+			due_hi=due_hi,
+			as_of=as_of,
+			today_d=today_d,
+		)
 
 		display = _rutas_order_display_status(
 			dn_status=n.status,
@@ -1673,7 +1723,6 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 		street_display = ", ".join(b for b in street_bits if b) or address_name
 		address_line = ", ".join(b for b in (line1, line2) if b) or street_display
 
-		assigned = trip_by_dn.get(n.name) or {}
 		out.append(
 			{
 				"kind": "delivery_note",
@@ -1702,6 +1751,7 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 				"assigned_trip": assigned.get("trip"),
 				"assigned_driver": assigned.get("driver"),
 				"assigned_driver_name": assigned.get("driver_name"),
+				"assigned_departure": str(plan_d) if assigned.get("trip") and dep_raw else None,
 			}
 		)
 
@@ -1718,9 +1768,40 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 	# Soft-skip missing geo cols — never hardcode custom_latitude (MySQL 1054).
 	geo_by_address.update(_load_addresses_by_name(pre_addr_names))
 
+	# Refresh pickup set with claimable preorder names (no remito yet).
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			FULFILLMENT_MODE_PICKUP,
+			ensure_guest_preorder_fulfillment_fields,
+		)
+
+		ensure_guest_preorder_fulfillment_fields()
+		if frappe.db.has_column("Sales Order", "custom_fulfillment_mode"):
+			pre_names = [
+				cstr(p.get("preorder_name") or "").strip()
+				for p in preorders
+				if cstr(p.get("preorder_name") or "").strip()
+			]
+			missing = [n for n in pre_names if n not in pickup_sos]
+			if missing:
+				for row in frappe.get_all(
+					"Sales Order",
+					filters={
+						"name": ["in", missing],
+						"custom_fulfillment_mode": FULFILLMENT_MODE_PICKUP,
+					},
+					pluck="name",
+					ignore_permissions=True,
+				):
+					pickup_sos.add(cstr(row).strip())
+	except Exception:
+		pass
+
 	for p in preorders:
 		so_name = cstr(p.get("preorder_name") or "").strip()
 		if not so_name or so_name in sos_with_dn:
+			continue
+		if so_name in pickup_sos:
 			continue
 		due_raw = p.get("due_date") or p.get("posting_date")
 		if not due_raw:
@@ -1778,6 +1859,7 @@ def get_pending_deliveries(date=None, company=None, from_date=None, to_date=None
 				"assigned_trip": None,
 				"assigned_driver": None,
 				"assigned_driver_name": None,
+				"assigned_departure": None,
 			}
 		)
 

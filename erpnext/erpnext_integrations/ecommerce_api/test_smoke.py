@@ -2038,6 +2038,30 @@ def suite_5_9_master_data():
             no_mat = api.set_guest_preorder_status(so_name, "Delivery", allow_no_mat=1)
             assert api._pipeline_base_status(no_mat.get("display_status")) == "Delivery", no_mat
             api.set_guest_preorder_status(so_name, "Preparado")
+            # Customer pickup replaces MAT — facet Delivery (Wh10…), out of pending plan.
+            api.ensure_guest_preorder_fulfillment_fields()
+            wh = frappe.db.get_value("Warehouse", {"disabled": 0}, "name")
+            assert wh, "need a warehouse for customer_pickup smoke"
+            pickup = api.set_guest_preorder_status(
+                so_name,
+                "Delivery",
+                fulfillment_mode="customer_pickup",
+                pickup_location=wh,
+                pickup_location_kind="warehouse",
+            )
+            assert api._pipeline_base_status(pickup.get("display_status")) == "Delivery", pickup
+            assert pickup.get("fulfillment_mode") == "customer_pickup", pickup
+            disp = cstr(pickup.get("display_status") or "")
+            assert disp.startswith("Delivery (") and disp.endswith(")"), disp
+            assert "plan" not in disp and "done" not in disp, disp
+            pending = tms_api.get_pending_deliveries(horizon_days=7)
+            pending_names = {
+                cstr(r.get("preorder_name") or r.get("sales_order") or "")
+                for r in (pending.get("deliveries") or [])
+            }
+            assert so_name not in pending_names, "pickup SO must not appear on Rutas plan"
+            api.set_guest_preorder_status(so_name, "Preparado")
+            api.update_guest_preorder_logistics(so_name, fulfillment_mode="route")
             # PoD path (source=tms_pod) may set Delivery without trip check.
             pod = api.set_guest_preorder_status(so_name, "Delivery", source="tms_pod")
             assert api._pipeline_base_status(pod.get("display_status")) == "Delivery", pod
