@@ -4159,6 +4159,16 @@
       "expect": "fail"
     },
     {
+      "id": "preorder_cancel_undefined_name",
+      "source": "regression",
+      "bug": "cancel_guest_preorder with string undefined is controlled (DN-clear path must not TypeError before name check)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.cancel_guest_preorder",
+      "args": {
+        "preorder_name": "undefined"
+      },
+      "expect": "fail"
+    },
+    {
       "id": "preorder_merge_null_list",
       "source": "regression",
       "bug": "merge_guest_preorders with null list returns controlled error, not TypeError/500",

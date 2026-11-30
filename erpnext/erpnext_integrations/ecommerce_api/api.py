@@ -8930,6 +8930,49 @@ def unmark_prepared_guest_preorder(preorder_name):
 
 
 @frappe.whitelist()
+def _cancel_or_delete_delivery_notes_for_sales_order(sales_order):
+	"""Cancel/delete Delivery Notes linked to this SO so ``so.cancel()`` is not blocked.
+
+	Without this, archive hits LinkExistsError → HTTP 417 when a remito/MAT DN
+	still references the Sales Order.
+	"""
+	so_name = cstr(sales_order or "").strip()
+	if not so_name:
+		return
+	dn_names = frappe.db.sql(
+		"""
+		SELECT DISTINCT parent
+		FROM `tabDelivery Note Item`
+		WHERE against_sales_order=%s
+		""",
+		(so_name,),
+		pluck=True,
+	)
+	for dn_name in dn_names or []:
+		dn_name = cstr(dn_name or "").strip()
+		if not dn_name or not frappe.db.exists("Delivery Note", dn_name):
+			continue
+		frappe.flags.ignore_permissions = True
+		dn = frappe.get_doc("Delivery Note", dn_name)
+		frappe.flags.ignore_permissions = False
+		try:
+			if cint(dn.docstatus) == 1:
+				dn.flags.ignore_permissions = True
+				dn.cancel()
+			elif cint(dn.docstatus) == 0:
+				frappe.delete_doc(
+					"Delivery Note", dn_name, ignore_permissions=True, force=True
+				)
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"cancel_guest_preorder: clear DN {dn_name} for {so_name}",
+			)
+			frappe.throw(
+				_("Cannot archive: Delivery Note {0} is still linked.").format(dn_name)
+			)
+
+
 def cancel_guest_preorder(preorder_name=None):
 	"""Cancel (archive) a guest preorder. Works on both draft and submitted orders."""
 	_require_guest_preorder_live_mutate()
@@ -8948,6 +8991,9 @@ def cancel_guest_preorder(preorder_name=None):
 		frappe.throw(_("Order is already cancelled"))
 
 	old_display = _display_status(so)
+	# Linked remitos block SO.cancel() with LinkExistsError → HTTP 417.
+	_cancel_or_delete_delivery_notes_for_sales_order(name)
+	so = frappe.get_doc("Sales Order", name)
 	so.flags.ignore_permissions = True
 	if so.docstatus == 1:
 		# Submitted → proper cancel (stock/GL hooks).

@@ -2101,31 +2101,22 @@ def suite_5_9_master_data():
             for payload in (remito, remito2):
                 if "stock_shortage" in payload:
                     assert payload.get("stock_shortage") in (True, False, 0, 1)
+            # Archive with linked remito must clear DN first (no LinkExistsError / 417).
+            if dn1 and frappe.db.exists("Delivery Note", dn1):
+                archived = api.cancel_guest_preorder(so_name)
+                assert archived.get("ok"), archived
+                assert cint(frappe.db.get_value("Sales Order", so_name, "docstatus")) == 2
+                so_name = None
         finally:
             if so_name and frappe.db.exists("Sales Order", so_name):
-                dn = frappe.db.get_value(
-                    "Delivery Note Item",
-                    {"against_sales_order": so_name},
-                    "parent",
-                )
-                if dn and frappe.db.exists("Delivery Note", dn):
-                    try:
-                        dn_doc = frappe.get_doc("Delivery Note", dn)
-                        if cint(dn_doc.docstatus) == 1:
-                            dn_doc.flags.ignore_permissions = True
-                            dn_doc.cancel()
-                        frappe.delete_doc("Delivery Note", dn, ignore_permissions=True, force=True)
-                    except Exception:
-                        pass
-                docstatus = frappe.db.get_value("Sales Order", so_name, "docstatus")
-                if cint(docstatus) == 1:
-                    try:
-                        so = frappe.get_doc("Sales Order", so_name)
-                        so.flags.ignore_permissions = True
-                        so.cancel()
-                    except Exception:
-                        pass
-                frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+                try:
+                    api.cancel_guest_preorder(so_name)
+                except Exception:
+                    pass
+                try:
+                    frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+                except Exception:
+                    pass
             frappe.db.commit()
 
     def check_orden_planner_remito_and_address_gate():
