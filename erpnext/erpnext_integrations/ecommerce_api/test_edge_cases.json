@@ -810,6 +810,65 @@
       "expect": "no_500"
     },
     {
+      "id": "import_catalog_csv_reject_on_error_null",
+      "source": "regression",
+      "bug": "reject_on_error null/\"\" must default off (permissive) without TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nEDGE-AT-ROE,Edge Reject Null,Products,,En Stock,10,11,WEIGHT,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "airtable",
+        "image_mode": "none",
+        "reject_on_error": null,
+        "file_name": "edge-reject-null.csv"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "import_catalog_csv_reject_on_error_aborts_bad_row",
+      "source": "regression",
+      "bug": "reject_on_error=1 with a missing SKU row must abort (aborted=1) and write no items",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\n,Missing Code,Products,,En Stock,10,11,WEIGHT,\nEDGE-AT-ROE2,Good Row,Products,,En Stock,12,13,WEIGHT,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 0,
+        "source": "airtable",
+        "image_mode": "none",
+        "reject_on_error": 1,
+        "file_name": "edge-reject-abort.csv"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "import_catalog_csv_invalid_price_to_error",
+      "source": "regression",
+      "bug": "Non-numeric price cell must become a row error (not silent 0) without crashing",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nEDGE-AT-BADP,Bad Price,Products,,En Stock,abc,11,WEIGHT,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "airtable",
+        "image_mode": "none",
+        "file_name": "edge-invalid-price.csv"
+      },
+      "expect": "no_500"
+    },
+    {
       "id": "preview_catalog_csv_custom_null_map",
       "source": "regression",
       "bug": "Custom preview with null/empty column_map must auto-guess or return controlled preview, never crash",

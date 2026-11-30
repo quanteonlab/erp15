@@ -1710,9 +1710,16 @@ def _save_product_row_impl(item_code, changes, price_list=None, commit=True, war
             group_name = (changes.get("source_category") or "").strip()
             updates["item_group"] = _ensure_item_group(group_name) if group_name else None
 
+        uom_rewrite = None
         if "stock_uom" in changes:
             uom_name = (changes.get("stock_uom") or "").strip()
-            updates["stock_uom"] = _normalize_stock_uom(uom_name) if uom_name else None
+            new_uom = _normalize_stock_uom(uom_name) if uom_name else None
+            updates["stock_uom"] = new_uom
+            prev_uom = cstr(frappe.db.get_value("Item", item_code, "stock_uom") or "").strip()
+            if new_uom and prev_uom and prev_uom != cstr(new_uom):
+                # Defer past-transaction rewrite after set_value (avoids Item.validate SLE block).
+                uom_rewrite = (prev_uom, cstr(new_uom))
+                updates.pop("stock_uom", None)
 
         if "custom_control_stock" in updates:
             updates["custom_control_stock"] = 1 if cint(updates["custom_control_stock"]) else 0
@@ -1739,6 +1746,12 @@ def _save_product_row_impl(item_code, changes, price_list=None, commit=True, war
             if cint(updates.get("custom_control_stock")):
                 if not cint(frappe.db.get_value("Item", item_code, "is_stock_item")):
                     frappe.db.set_value("Item", item_code, "is_stock_item", 1)
+
+        if uom_rewrite:
+            from erpnext.erpnext_integrations.ecommerce_api.api import force_rewrite_item_stock_uom
+
+            force_rewrite_item_stock_uom(item_code, uom_rewrite[1], uom_rewrite[0])
+            history.append(("stock_uom", uom_rewrite[0], uom_rewrite[1]))
 
         unit_link = changes.get("unit_sku") if "unit_sku" in changes else ""
         if "unit_sku" not in changes and frappe.db.has_column("Item", "custom_unit_sku"):

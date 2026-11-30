@@ -12,12 +12,16 @@ from frappe.utils import cint, cstr, flt, now_datetime
 REASON_MISSING_ITEM_CODE = "missing_item_code"
 REASON_MISSING_NAME = "missing_name"
 REASON_DUPLICATE_IN_FILE = "duplicate_in_file"
+REASON_DUPLICATE_BARCODE_IN_FILE = "duplicate_barcode_in_file"
 REASON_BARCODE_OWNED = "barcode_owned_by_other"
 REASON_ITEM_INSERT_FAILED = "item_insert_failed"
 REASON_ITEM_UPDATE_FAILED = "item_update_failed"
 REASON_PRICE_WRITE_FAILED = "price_write_failed"
 REASON_GROUP_RESOLVE_FAILED = "group_resolve_failed"
 REASON_UOM_RESOLVE_FAILED = "uom_resolve_failed"
+REASON_INVALID_ITEM_CODE = "invalid_item_code"
+REASON_INVALID_PRICE = "invalid_price"
+REASON_IMPORT_ABORTED = "import_aborted"
 REASON_AMBIGUOUS_MATCH = "ambiguous_match"
 
 _SESSION_COUNTER_FIELDS = (

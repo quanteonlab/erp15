@@ -15283,6 +15283,204 @@ def _safe_float(value):
 		return 0.0
 
 
+def _parse_price_field(raw, label="price"):
+	"""Parse a money cell; return (value, error_or_None).
+
+	Unlike ``_safe_float``, non-numeric garbage and negatives become row errors
+	instead of silently becoming 0.
+	"""
+	s = cstr(raw or "").strip()
+	if not s:
+		return 0.0, None
+	normalized = (
+		s.replace(",", ".")
+		.replace(" ", "")
+		.replace("$", "")
+		.replace("€", "")
+		.replace("ARS", "")
+		.replace("USD", "")
+	)
+	try:
+		v = float(normalized)
+	except (TypeError, ValueError):
+		return 0.0, f"Invalid {label}: {s}"
+	if v < 0:
+		return v, f"Negative {label}: {s}"
+	return flt(v), None
+
+
+def _validate_import_item_code(item_code):
+	"""Return an error string when item_code is unusable, else None."""
+	code = cstr(item_code or "").strip()
+	if not code:
+		return "Missing item_code."
+	if any(ch in code for ch in ("/", "\\", "\n", "\r", "\0", "\t")):
+		return f"Invalid item_code characters: {code}"
+	if len(code) > 140:
+		return f"item_code too long ({len(code)} > 140)."
+	return None
+
+
+def _validate_import_item_name(item_name):
+	name = cstr(item_name or "").strip()
+	if not name:
+		return "Missing item_name."
+	if len(name) > 140:
+		return f"item_name too long ({len(name)} > 140)."
+	return None
+
+
+def _augment_catalog_row_parse_errors(row):
+	"""Add shared validation errors onto a parsed import row (mutates ``errors``)."""
+	errors = list(row.get("errors") or [])
+	code_err = _validate_import_item_code(row.get("item_code"))
+	# Avoid duplicating the generic missing-code messages already set by parsers.
+	if code_err and code_err.startswith("Invalid"):
+		errors.append(code_err)
+	elif code_err and code_err.startswith("item_code too long"):
+		errors.append(code_err)
+
+	name = cstr(row.get("item_name") or "").strip()
+	if name and len(name) > 140:
+		errors.append(f"item_name too long ({len(name)} > 140).")
+
+	barcode = cstr(row.get("barcode") or "").strip()
+	if barcode and len(barcode) > 30:
+		errors.append(f"Barcode too long ({len(barcode)} > 30): {barcode}")
+
+	row["errors"] = errors
+	return row
+
+
+def _mark_duplicate_barcodes_in_file(parsed_rows):
+	"""Append duplicate-barcode-in-file errors (first occurrence wins)."""
+	first_line = {}
+	for row in parsed_rows or []:
+		bc = cstr(row.get("barcode") or "").strip()
+		if not bc:
+			continue
+		line = row.get("line_no")
+		if bc in first_line:
+			errs = list(row.get("errors") or [])
+			errs.append(
+				f"Duplicate barcode {bc} in file (first at line {first_line[bc]})."
+			)
+			row["errors"] = errs
+		else:
+			first_line[bc] = line
+
+
+# Child tables that store stock_uom (and often uom) for an item_code.
+_ITEM_STOCK_UOM_CHILD_TABLES = (
+	"Sales Invoice Item",
+	"POS Invoice Item",
+	"Sales Order Item",
+	"Quotation Item",
+	"Delivery Note Item",
+	"Purchase Invoice Item",
+	"Purchase Order Item",
+	"Purchase Receipt Item",
+	"Stock Entry Detail",
+	"Material Request Item",
+	"Pick List Item",
+	"Packed Item",
+	"Supplier Quotation Item",
+	"Request for Quotation Item",
+	"BOM Item",
+	"Work Order Item",
+)
+
+
+def force_rewrite_item_stock_uom(item_code, new_uom, old_uom=None):
+	"""Change Item.stock_uom and rewrite the UOM *label* on past stock/docs.
+
+	Does **not** convert quantities — intended for correcting a wrong UOM
+	(e.g. Nos → WEIGHT) so ledger/bins/transaction rows stay consistent.
+	Bypasses ERPNext's ``check_stock_uom_with_bin`` hard block.
+	"""
+	code = cstr(item_code or "").strip()
+	target = _resolve_uom_for_import(new_uom)
+	if not code or not frappe.db.exists("Item", code):
+		return {"changed": 0, "item_code": code, "stock_uom": target}
+	prev = cstr(old_uom if old_uom is not None else frappe.db.get_value("Item", code, "stock_uom") or "").strip()
+	if prev == cstr(target):
+		return {"changed": 0, "item_code": code, "stock_uom": target, "previous": prev}
+
+	frappe.db.set_value("Item", code, "stock_uom", target, update_modified=True)
+
+	# Keep a 1:1 conversion row for the new stock UOM; drop the old stock UOM row.
+	try:
+		if prev and prev != target:
+			frappe.db.sql(
+				"""
+				delete from `tabUOM Conversion Detail`
+				where parent=%s and parenttype='Item' and uom=%s
+				""",
+				(code, prev),
+			)
+		if not frappe.db.exists(
+			"UOM Conversion Detail", {"parent": code, "parenttype": "Item", "uom": target}
+		):
+			frappe.get_doc(
+				{
+					"doctype": "UOM Conversion Detail",
+					"parent": code,
+					"parenttype": "Item",
+					"parentfield": "uoms",
+					"uom": target,
+					"conversion_factor": 1,
+				}
+			).insert(ignore_permissions=True)
+		else:
+			frappe.db.sql(
+				"""
+				update `tabUOM Conversion Detail`
+				set conversion_factor=1
+				where parent=%s and parenttype='Item' and uom=%s
+				""",
+				(code, target),
+			)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "force_rewrite_item_stock_uom uoms")
+
+	try:
+		frappe.db.sql("update `tabBin` set stock_uom=%s where item_code=%s", (target, code))
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "force_rewrite_item_stock_uom bin")
+
+	try:
+		frappe.db.sql(
+			"update `tabStock Ledger Entry` set stock_uom=%s where item_code=%s",
+			(target, code),
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "force_rewrite_item_stock_uom sle")
+
+	for doctype in _ITEM_STOCK_UOM_CHILD_TABLES:
+		table = f"tab{doctype}"
+		try:
+			if not frappe.db.exists("DocType", doctype):
+				continue
+			cols = {cstr(c).lower() for c in (frappe.db.get_table_columns(doctype) or [])}
+			if "item_code" not in cols:
+				continue
+			if "stock_uom" in cols:
+				frappe.db.sql(
+					f"update `{table}` set stock_uom=%s where item_code=%s",
+					(target, code),
+				)
+			# When the transaction UOM was the old stock UOM, rename the label too.
+			if prev and "uom" in cols:
+				frappe.db.sql(
+					f"update `{table}` set uom=%s where item_code=%s and uom=%s",
+					(target, code, prev),
+				)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"force_rewrite_item_stock_uom {doctype}")
+
+	return {"changed": 1, "item_code": code, "stock_uom": target, "previous": prev}
+
+
 def _parse_catalog_csv(csv_text):
 	if not csv_text:
 		return [], 0
@@ -15308,8 +15506,8 @@ def _parse_catalog_csv(csv_text):
 		barcode = _row_value(row, 1)
 		stock_uom = _row_value(row, 6) or "Nos"
 		item_group = _row_value(row, 9) or "Products"
-		price = _safe_float(_row_value(row, 12))
-		last_price = _safe_float(_row_value(row, 17))
+		price, price_err = _parse_price_field(_row_value(row, 12), "price")
+		last_price, last_price_err = _parse_price_field(_row_value(row, 17), "last_price")
 		stock_hint = _safe_float(_row_value(row, 22))
 
 		errors = []
@@ -15317,21 +15515,27 @@ def _parse_catalog_csv(csv_text):
 			errors.append("Missing item_code at index 0.")
 		if not item_name:
 			errors.append("Missing item_name/title at indexes 2/4.")
+		if price_err:
+			errors.append(price_err)
+		if last_price_err:
+			errors.append(last_price_err)
 
 		parsed.append(
-			{
-				"line_no": line_no,
-				"item_code": item_code,
-				"item_name": item_name,
-				"title_simplified": title_simplified,
-				"barcode": barcode,
-				"stock_uom": stock_uom,
-				"item_group": item_group,
-				"price": price,
-				"last_price": last_price,
-				"stock_hint": stock_hint,
-				"errors": errors,
-			}
+			_augment_catalog_row_parse_errors(
+				{
+					"line_no": line_no,
+					"item_code": item_code,
+					"item_name": item_name,
+					"title_simplified": title_simplified,
+					"barcode": barcode,
+					"stock_uom": stock_uom,
+					"item_group": item_group,
+					"price": price,
+					"last_price": last_price,
+					"stock_hint": stock_hint,
+					"errors": errors,
+				}
+			)
 		)
 
 	return parsed, len(data_rows)
@@ -15862,16 +16066,20 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			disabled = _airtable_estado_to_disabled(status)
 		barcode = cstr(_dict_row_get(row, column_map.get("barcode"))).strip()
 		stock_uom = cstr(_dict_row_get(row, column_map.get("stock_uom"))).strip()
-		price = _safe_float(_dict_row_get(row, column_map.get("price"))) if column_map.get("price") else 0.0
-		cash_price = (
-			_safe_float(_dict_row_get(row, column_map.get("cash_price")))
-			if column_map.get("cash_price")
-			else 0.0
+		price, price_err = (
+			_parse_price_field(_dict_row_get(row, column_map.get("price")), "price")
+			if column_map.get("price")
+			else (0.0, None)
 		)
-		offer_rate = (
-			_safe_float(_dict_row_get(row, column_map.get("offer_rate")))
+		cash_price, cash_err = (
+			_parse_price_field(_dict_row_get(row, column_map.get("cash_price")), "cash_price")
+			if column_map.get("cash_price")
+			else (0.0, None)
+		)
+		offer_rate, offer_err = (
+			_parse_price_field(_dict_row_get(row, column_map.get("offer_rate")), "offer_rate")
 			if column_map.get("offer_rate")
-			else 0.0
+			else (0.0, None)
 		)
 		offer_qty = (
 			cstr(_dict_row_get(row, column_map.get("offer_qty"))).strip()
@@ -15889,6 +16097,12 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			errors.append("Map item_name to a CSV column.")
 		elif not item_name:
 			errors.append(f"Missing item_name ({column_map.get('item_name')} column).")
+		if price_err:
+			errors.append(price_err)
+		if cash_err:
+			errors.append(cash_err)
+		if offer_err:
+			errors.append(offer_err)
 
 		parsed_row = {
 			"line_no": line_no,
@@ -15912,7 +16126,7 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 		}
 		if disabled is not None:
 			parsed_row["disabled"] = disabled
-		parsed.append(parsed_row)
+		parsed.append(_augment_catalog_row_parse_errors(parsed_row))
 
 	return parsed, len(data_rows), headers
 
@@ -16399,6 +16613,7 @@ def import_catalog_csv_products(
 	import_promotions=1,
 	promo_style="threshold",
 	force_update_uom=0,
+	reject_on_error=0,
 ):
 	"""
 	Create/update Item + Item Price records from catalog CSV (permissive).
@@ -16418,8 +16633,12 @@ def import_catalog_csv_products(
 	(Efectivo), Rate is stored as Oferta/N (pack total kept in rule_description).
 	| pack (Nx complete packs at Oferta unit rate).
 	force_update_uom: when 1, overwrite Item.stock_uom from CSV for existing
-	SKUs even when already set (e.g. Nos → WEIGHT). When 0 (default), keep
-	existing stock_uom on update; new Items always get the CSV UOM.
+	SKUs even when already set (e.g. Nos → WEIGHT), and rewrite the UOM label
+	on Bin / Stock Ledger / past transaction rows (no qty conversion). When 0
+	(default), keep existing stock_uom on update; new Items always get the CSV UOM.
+	reject_on_error: when 1, abort the whole import (rollback, no live writes)
+	if any hard row error/conflict occurs. When 0 (default), permissive: bad
+	rows go to Catalog Import Review and good rows still apply.
 	Errors/conflicts are enqueued to Catalog Import Review by default.
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
@@ -16429,6 +16648,8 @@ def import_catalog_csv_products(
 	promo_style = _normalize_catalog_promo_style(promo_style)
 	# Dirty clients: null/"" → off (preserve existing UOM on update).
 	force_update_uom = 1 if cint(force_update_uom) else 0
+	# Dirty clients: null/"" → off (permissive partial import).
+	reject_on_error = 1 if cint(reject_on_error) else 0
 	resolved_map = {}
 	if source in ("airtable", "custom"):
 		# Dirty clients may send null/"" — keep catalog + payment lists usable.
@@ -16490,6 +16711,8 @@ def import_catalog_csv_products(
 		"image_mode": image_mode,
 		"promo_style": promo_style,
 		"force_update_uom": force_update_uom,
+		"reject_on_error": reject_on_error,
+		"aborted": 0,
 		"uom_updates": 0,
 		"promo_updates": 0,
 		"promo_disabled": 0,
@@ -16501,6 +16724,9 @@ def import_catalog_csv_products(
 		"warnings": [],
 	}
 
+	# Cross-file barcode duplicates → row errors (first wins).
+	_mark_duplicate_barcodes_in_file(parsed_rows)
+
 	# First occurrence of each SKU in the full file wins; later duplicates → review.
 	first_seen_line = {}
 	for prow in parsed_rows:
@@ -16510,7 +16736,87 @@ def import_catalog_csv_products(
 		if code not in first_seen_line:
 			first_seen_line[code] = prow.get("line_no")
 
+	def _reason_from_row_errors(item_code, errors):
+		joined = " ".join(cstr(e) for e in (errors or [])).lower()
+		if not item_code or "missing item_code" in joined:
+			return cir.REASON_MISSING_ITEM_CODE
+		if "duplicate barcode" in joined:
+			return cir.REASON_DUPLICATE_BARCODE_IN_FILE
+		if "invalid item_code" in joined or "item_code too long" in joined:
+			return cir.REASON_INVALID_ITEM_CODE
+		if (
+			"invalid price" in joined
+			or "invalid cash_price" in joined
+			or "invalid offer_rate" in joined
+			or "invalid last_price" in joined
+			or "negative " in joined
+		):
+			return cir.REASON_INVALID_PRICE
+		if "item_name" in joined or "title" in joined:
+			return cir.REASON_MISSING_NAME
+		return cir.REASON_MISSING_ITEM_CODE
+
+	# Strict mode: preflight the whole file before any live write.
+	if reject_on_error:
+		preflight_errors = []
+		for prow in parsed_rows:
+			pcode = cstr(prow.get("item_code") or "").strip()
+			if prow.get("errors"):
+				preflight_errors.append(
+					{"line_no": prow.get("line_no"), "errors": list(prow.get("errors") or [])}
+				)
+				continue
+			if pcode and first_seen_line.get(pcode) not in (None, prow.get("line_no")):
+				preflight_errors.append(
+					{
+						"line_no": prow.get("line_no"),
+						"errors": [
+							f"Duplicate SKU {pcode} in file; first at line {first_seen_line.get(pcode)}."
+						],
+					}
+				)
+				continue
+			try:
+				_resolve_uom_for_import(prow.get("stock_uom"))
+			except Exception as exc:
+				preflight_errors.append({"line_no": prow.get("line_no"), "errors": [str(exc)]})
+				continue
+			try:
+				_resolve_item_group_for_import(
+					prow.get("item_group"),
+					default_item_group=default_item_group,
+					create_missing_groups=create_missing_groups,
+					parent_item_group=prow.get("parent_item_group"),
+				)
+			except Exception as exc:
+				preflight_errors.append({"line_no": prow.get("line_no"), "errors": [str(exc)]})
+				continue
+			pbarcode = cstr(prow.get("barcode") or "").strip()
+			if pbarcode:
+				owner = frappe.db.get_value("Item Barcode", {"barcode": pbarcode}, "parent")
+				if owner and owner != pcode:
+					preflight_errors.append(
+						{
+							"line_no": prow.get("line_no"),
+							"errors": [f"Barcode {pbarcode} already assigned to {owner}."],
+						}
+					)
+		if preflight_errors:
+			report["aborted"] = 1
+			report["errors"] = preflight_errors
+			report["skipped_invalid"] = len(preflight_errors)
+			report["processed_rows"] = 0
+			report["has_more"] = 0
+			report["next_start"] = None
+			cir.finish_import_session(session_name, "failed")
+			frappe.db.commit()
+			return report
+
+	hard_failure = False
+
 	for row in selected_rows:
+		if reject_on_error and hard_failure:
+			break
 		item_code = (row.get("item_code") or "").strip()
 		payload = {
 			"line_no": row.get("line_no"),
@@ -16535,22 +16841,18 @@ def import_catalog_csv_products(
 		if row.get("errors"):
 			report["skipped_invalid"] += 1
 			report["errors"].append({"line_no": row["line_no"], "errors": row["errors"]})
-			reason = cir.REASON_MISSING_ITEM_CODE
-			joined = " ".join(row["errors"]).lower()
-			if "item_name" in joined or "title" in joined:
-				reason = cir.REASON_MISSING_NAME
-			if not item_code:
-				reason = cir.REASON_MISSING_ITEM_CODE
-			cir.enqueue_import_review(
-				session_name,
-				line_no=row.get("line_no"),
-				item_code=item_code,
-				reason_code=reason,
-				message="; ".join(row["errors"]),
-				severity="error",
-				payload=payload,
-			)
-			report["review_created"] += 1
+			hard_failure = True
+			if not reject_on_error:
+				cir.enqueue_import_review(
+					session_name,
+					line_no=row.get("line_no"),
+					item_code=item_code,
+					reason_code=_reason_from_row_errors(item_code, row["errors"]),
+					message="; ".join(row["errors"]),
+					severity="error",
+					payload=payload,
+				)
+				report["review_created"] += 1
 			continue
 
 		# Duplicate SKU later in the same file → review-only (first wins live).
@@ -16559,17 +16861,21 @@ def import_catalog_csv_products(
 				f"Duplicate SKU {item_code} in file; first occurrence at line "
 				f"{first_seen_line.get(item_code)} already applied/queued."
 			)
-			report["warnings"].append({"line_no": row["line_no"], "message": msg})
-			cir.enqueue_import_review(
-				session_name,
-				line_no=row.get("line_no"),
-				item_code=item_code,
-				reason_code=cir.REASON_DUPLICATE_IN_FILE,
-				message=msg,
-				severity="conflict",
-				payload=payload,
-			)
-			report["review_created"] += 1
+			hard_failure = True
+			if reject_on_error:
+				report["errors"].append({"line_no": row["line_no"], "errors": [msg]})
+			else:
+				report["warnings"].append({"line_no": row["line_no"], "message": msg})
+				cir.enqueue_import_review(
+					session_name,
+					line_no=row.get("line_no"),
+					item_code=item_code,
+					reason_code=cir.REASON_DUPLICATE_IN_FILE,
+					message=msg,
+					severity="conflict",
+					payload=payload,
+				)
+				report["review_created"] += 1
 			continue
 
 		item_name = row["item_name"]
@@ -16579,17 +16885,19 @@ def import_catalog_csv_products(
 		try:
 			target_uom = _resolve_uom_for_import(row.get("stock_uom"))
 		except Exception as exc:
+			hard_failure = True
 			report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
-			cir.enqueue_import_review(
-				session_name,
-				line_no=row.get("line_no"),
-				item_code=item_code,
-				reason_code=cir.REASON_UOM_RESOLVE_FAILED,
-				message=str(exc),
-				severity="error",
-				payload=payload,
-			)
-			report["review_created"] += 1
+			if not reject_on_error:
+				cir.enqueue_import_review(
+					session_name,
+					line_no=row.get("line_no"),
+					item_code=item_code,
+					reason_code=cir.REASON_UOM_RESOLVE_FAILED,
+					message=str(exc),
+					severity="error",
+					payload=payload,
+				)
+				report["review_created"] += 1
 			continue
 
 		try:
@@ -16600,20 +16908,23 @@ def import_catalog_csv_products(
 				parent_item_group=row.get("parent_item_group"),
 			)
 		except Exception as exc:
+			hard_failure = True
 			report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
-			cir.enqueue_import_review(
-				session_name,
-				line_no=row.get("line_no"),
-				item_code=item_code,
-				reason_code=cir.REASON_GROUP_RESOLVE_FAILED,
-				message=str(exc),
-				severity="error",
-				payload=payload,
-			)
-			report["review_created"] += 1
+			if not reject_on_error:
+				cir.enqueue_import_review(
+					session_name,
+					line_no=row.get("line_no"),
+					item_code=item_code,
+					reason_code=cir.REASON_GROUP_RESOLVE_FAILED,
+					message=str(exc),
+					severity="error",
+					payload=payload,
+				)
+				report["review_created"] += 1
 			continue
 
 		live_item = None
+		uom_rewrite = None  # (prev_uom, target_uom) after successful save
 		try:
 			existing = frappe.db.exists("Item", item_code)
 			if existing and not cint(update_existing):
@@ -16633,13 +16944,19 @@ def import_catalog_csv_products(
 			item_doc.item_group = target_group
 			# UOM by SKU: new Items always take CSV UOM. Existing Items keep
 			# their stock_uom unless empty or force_update_uom=1.
+			# When force_update_uom changes an existing UOM, defer to
+			# force_rewrite_item_stock_uom after save (rewrites past txs).
 			if not existing:
 				item_doc.stock_uom = target_uom
 			else:
 				prev_uom = cstr(item_doc.stock_uom or "").strip()
-				if not prev_uom or force_update_uom:
-					if prev_uom and prev_uom != cstr(target_uom):
-						report["uom_updates"] += 1
+				if not prev_uom:
+					item_doc.stock_uom = target_uom
+				elif force_update_uom and prev_uom != cstr(target_uom):
+					uom_rewrite = (prev_uom, cstr(target_uom))
+					# Keep previous UOM on the doc so Item.validate does not throw
+					# on SLE history; rewrite after save.
+				elif force_update_uom:
 					item_doc.stock_uom = target_uom
 			item_doc.is_stock_item = 1
 			item_doc.include_item_in_manufacturing = 0
@@ -16694,6 +17011,9 @@ def import_catalog_csv_products(
 			else:
 				item_doc.insert(ignore_permissions=True)
 			live_item = item_doc.item_code
+			if uom_rewrite:
+				force_rewrite_item_stock_uom(live_item, uom_rewrite[1], uom_rewrite[0])
+				report["uom_updates"] += 1
 			if cint(item_doc.disabled):
 				report["items_disabled"] += 1
 			else:
@@ -16728,18 +17048,22 @@ def import_catalog_csv_products(
 						f"Barcode {barcode} already assigned to {owner}; "
 						f"skipped for {item_doc.item_code}."
 					)
-					report["warnings"].append({"line_no": row["line_no"], "message": msg})
-					cir.enqueue_import_review(
-						session_name,
-						line_no=row.get("line_no"),
-						item_code=item_code,
-						reason_code=cir.REASON_BARCODE_OWNED,
-						message=msg,
-						severity="conflict",
-						payload={**payload, "barcode_owner": owner},
-						live_item=live_item,
-					)
-					report["review_created"] += 1
+					hard_failure = True
+					if reject_on_error:
+						report["errors"].append({"line_no": row["line_no"], "errors": [msg]})
+					else:
+						report["warnings"].append({"line_no": row["line_no"], "message": msg})
+						cir.enqueue_import_review(
+							session_name,
+							line_no=row.get("line_no"),
+							item_code=item_code,
+							reason_code=cir.REASON_BARCODE_OWNED,
+							message=msg,
+							severity="conflict",
+							payload={**payload, "barcode_owner": owner},
+							live_item=live_item,
+						)
+						report["review_created"] += 1
 				elif not existing_same:
 					item_doc.append("barcodes", {"barcode": barcode, "barcode_type": "EAN"})
 					item_doc.save(ignore_permissions=True)
@@ -16882,23 +17206,69 @@ def import_catalog_csv_products(
 					)
 
 		except Exception as exc:
+			hard_failure = True
 			reason = (
 				cir.REASON_ITEM_UPDATE_FAILED
 				if frappe.db.exists("Item", item_code)
 				else cir.REASON_ITEM_INSERT_FAILED
 			)
 			report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
-			cir.enqueue_import_review(
-				session_name,
-				line_no=row.get("line_no"),
-				item_code=item_code,
-				reason_code=reason,
-				message=str(exc),
-				severity="error",
-				payload=payload,
-				live_item=live_item,
-			)
-			report["review_created"] += 1
+			if not reject_on_error:
+				cir.enqueue_import_review(
+					session_name,
+					line_no=row.get("line_no"),
+					item_code=item_code,
+					reason_code=reason,
+					message=str(exc),
+					severity="error",
+					payload=payload,
+					live_item=live_item,
+				)
+				report["review_created"] += 1
+
+	if reject_on_error and hard_failure:
+		# Roll back any partial writes from this request; keep only a failed session.
+		err_copy = list(report.get("errors") or [])
+		warn_copy = list(report.get("warnings") or [])
+		frappe.db.rollback()
+		session_name = cir.ensure_import_session(
+			None,
+			price_list=price_list,
+			default_item_group=default_item_group,
+			update_existing=update_existing,
+			create_missing_groups=create_missing_groups,
+			file_name=file_name,
+			total_rows=total_rows,
+			parsed_rows=len(parsed_rows),
+		)
+		cir.finish_import_session(session_name, "failed")
+		frappe.db.commit()
+		report.update(
+			{
+				"aborted": 1,
+				"created_items": 0,
+				"updated_items": 0,
+				"skipped_invalid": len(err_copy),
+				"skipped_existing": 0,
+				"price_updates": 0,
+				"barcode_updates": 0,
+				"image_updates": 0,
+				"image_failures": 0,
+				"uom_updates": 0,
+				"promo_updates": 0,
+				"promo_disabled": 0,
+				"items_enabled": 0,
+				"items_disabled": 0,
+				"review_created": 0,
+				"processed_rows": 0,
+				"has_more": 0,
+				"next_start": None,
+				"import_session": session_name,
+				"errors": err_copy,
+				"warnings": warn_copy,
+			}
+		)
+		return report
 
 	cir.bump_session_counters(
 		session_name,
