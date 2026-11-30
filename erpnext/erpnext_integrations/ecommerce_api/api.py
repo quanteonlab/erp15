@@ -8106,6 +8106,57 @@ def _so_has_mat_trip(so_name: str) -> bool:
 	return bool(cstr(lg.get("trip_name") or "").strip())
 
 
+def _pipeline_step_rank(docstatus, status) -> int:
+	"""Numeric order Consulta < Orden < Preparado < Delivery < Completado."""
+	disp = _display_status_from_row(cint(docstatus), cstr(status or "").strip())
+	base = _pipeline_base_status(disp)
+	order = ("Consulta", "Orden", "Preparado", "Delivery", "Completado")
+	try:
+		return order.index(base)
+	except ValueError:
+		# Submitted ERP statuses (To Deliver and Bill, …) display as Orden.
+		return 1 if cint(docstatus) == 1 else 0
+
+
+def _restore_pipeline_status_if_regressed(so_name, previous_status, previous_docstatus=1):
+	"""After remito/MAT side-effects, never let ERPNext wipe Preparado/Delivery → Orden.
+
+	``make_delivery_note`` + ``dn.submit()`` calls Sales Order ``update_status``,
+	which rewrites custom markers (Preparado / Delivery) to ``To Deliver and Bill``
+	(UI = ORDEN). Assigning a MAT must not regress the pipeline step.
+	"""
+	so_name = cstr(so_name or "").strip()
+	prev = cstr(previous_status or "").strip()
+	if not so_name or not prev:
+		return False
+	prev_rank = _pipeline_step_rank(previous_docstatus, prev)
+	# Only protect steps at/after Armado (Preparado) — Orden→Orden is fine.
+	if prev_rank < 2:
+		return False
+	row = frappe.db.get_value(
+		"Sales Order", so_name, ["docstatus", "status"], as_dict=True
+	)
+	if not row or cint(row.docstatus) == 2:
+		return False
+	cur_rank = _pipeline_step_rank(row.docstatus, row.status)
+	if cur_rank >= prev_rank:
+		return False
+	# Restore the exact custom marker when possible; Completado → Completed.
+	restore = prev
+	if _pipeline_base_status(prev) == "Completado" or prev == "Completed":
+		restore = "Completed"
+	elif prev not in ("Preparado", "Delivery", "En Delivery", "Completed"):
+		# Map display back to stored custom status.
+		base = _pipeline_base_status(
+			_display_status_from_row(previous_docstatus, prev)
+		)
+		restore = {"Preparado": "Preparado", "Delivery": "Delivery", "Completado": "Completed"}.get(
+			base, prev
+		)
+	frappe.db.set_value("Sales Order", so_name, "status", restore, update_modified=False)
+	return True
+
+
 def _display_status(so):
 	"""Return the user-facing workflow status for a Sales Order."""
 	if so.docstatus == 0:
@@ -10822,11 +10873,15 @@ def update_guest_preorder_logistics(
 			frappe.db.set_value("Sales Order", name, tag_fn, getattr(so, tag_fn, None))
 
 	# Ensure remito when assigning trip or warehouse on a confirmed order.
+	# Snapshot before remito — submit must not regress Preparado/Delivery → Orden.
+	prev_pipe_status = cstr(getattr(so, "status", None) or "").strip()
+	prev_pipe_ds = cint(getattr(so, "docstatus", 0) or 0)
 	dn_name = _delivery_note_for_sales_order(name)
 	need_dn = bool(trip_in) or bool(wh_in) or bool(veh_in)
 	if need_dn and not dn_name and cint(so.docstatus) == 1:
 		created = create_delivery_note_for_preorder(name)
 		dn_name = (created or {}).get("delivery_note") or _delivery_note_for_sales_order(name)
+		_restore_pipeline_status_if_regressed(name, prev_pipe_status, prev_pipe_ds)
 
 	if wh_in and dn_name:
 		_set_dn_warehouse(dn_name, wh_in)
@@ -11335,6 +11390,10 @@ def _ensure_planner_delivery_note(so, *, allow_missing_address=False):
 	dn_name = _delivery_note_for_sales_order(so.name)
 	stock_warnings = []
 	created = False
+	# Snapshot pipeline before remito submit — ERPNext update_status would
+	# otherwise wipe Preparado/Delivery → To Deliver and Bill (UI = ORDEN).
+	prev_status = cstr(getattr(so, "status", None) or "").strip()
+	prev_docstatus = cint(getattr(so, "docstatus", 0) or 0)
 	if not dn_name:
 		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 
@@ -11362,6 +11421,7 @@ def _ensure_planner_delivery_note(so, *, allow_missing_address=False):
 			_submit_delivery_note_allowing_negative(dn)
 			dn_name = dn.name
 			created = True
+			_restore_pipeline_status_if_regressed(so.name, prev_status, prev_docstatus)
 			frappe.db.commit()
 			try:
 				from erpnext.erpnext_integrations.ecommerce_api.archivo_api import (
@@ -11671,7 +11731,23 @@ def _submit_delivery_note_allowing_negative(dn):
 
 	i061: same moment soft-FIFO consumes Stock Lots. Shortage never blocks —
 	stamp ``stock_shortage`` on linked guest preorders for Pedidos alert icon.
+
+	Also snapshots guest-preorder pipeline status before ``dn.submit()`` and
+	restores it afterward — ERPNext ``update_prevdoc_status`` would otherwise
+	wipe Preparado/Delivery → To Deliver and Bill (UI = ORDEN) on MAT/remito.
 	"""
+	# Snapshot pipeline steps for every linked guest SO before submit wipes them.
+	pipe_snap = []
+	for so_name in _sales_orders_linked_to_delivery_note(dn):
+		row = frappe.db.get_value(
+			"Sales Order", so_name, ["docstatus", "status"], as_dict=True
+		)
+		if not row:
+			continue
+		pipe_snap.append(
+			(so_name, cstr(row.status or "").strip(), cint(row.docstatus or 0))
+		)
+
 	stock_warnings = []
 	try:
 		stock_warnings = _delivery_note_stock_shortages(dn) or []
@@ -11687,6 +11763,14 @@ def _submit_delivery_note_allowing_negative(dn):
 
 		dn.update_stock_ledger = _update_stock_ledger
 		dn.submit()
+
+	for so_name, prev_status, prev_ds in pipe_snap:
+		try:
+			_restore_pipeline_status_if_regressed(so_name, prev_status, prev_ds)
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(), f"pipeline restore after remito {so_name}"
+			)
 
 	lot_result = {"ok": True, "allocations": [], "remaining_unallocated_total": 0.0, "lines": []}
 	try:
@@ -15901,6 +15985,7 @@ def _upsert_airtable_oferta_promotion(
 
 
 # Logical fields the custom mapper can bind to a CSV header.
+# Keep in sync with erpnext-ecommerce CATALOG_CSV_MAP_FIELDS + export_rows headers.
 CUSTOM_CATALOG_MAP_FIELDS = (
 	"item_code",
 	"item_name",
@@ -15910,22 +15995,51 @@ CUSTOM_CATALOG_MAP_FIELDS = (
 	"status",
 	"barcode",
 	"stock_uom",
+	"pack_qty",
+	"pack_size",
+	"unit",
 	"price",
+	"cost_price",
 	"cash_price",
 	"offer_rate",
 	"offer_qty",
+	"tags",
 	"image_url",
 )
 
 # Case-insensitive header aliases used to auto-guess a custom map.
+# Includes Migrar → Export headers so export → import round-trips without remapping.
 _CUSTOM_FIELD_ALIASES = {
-	"item_code": ("tag", "sku", "item_code", "item code", "codigo", "código", "code", "item"),
-	"item_name": ("producto", "item_name", "item name", "name", "title", "nombre", "description"),
+	"item_code": (
+		"item_code",
+		"item code",
+		"tag",
+		"sku",
+		"client_sku",
+		"codigo",
+		"código",
+		"código de ítem",
+		"codigo de item",
+		"code",
+		"item",
+	),
+	"item_name": (
+		"item_name",
+		"item name",
+		"producto",
+		"source_title",
+		"title",
+		"nombre",
+		"nombre de ítem",
+		"nombre de item",
+		"description",
+	),
 	"item_group": (
-		"etiquetas",
-		"etiqueta",
 		"item_group",
 		"item group",
+		"source_category",
+		"etiquetas",
+		"etiqueta",
 		"category",
 		"categoria",
 		"categoría",
@@ -15936,25 +16050,79 @@ _CUSTOM_FIELD_ALIASES = {
 		"grupo",
 	),
 	"parent_item_group": (
-		"clase",
 		"parent_item_group",
 		"parent item group",
+		"clase",
 		"parent_group",
 		"parent group",
 		"parent category",
 		"categoria padre",
 		"categoría padre",
 	),
-	"brand": ("marca", "brand", "brand_name", "brand name"),
-	"status": ("estado", "status", "stock status", "availability", "disponibilidad"),
+	"brand": ("brand", "marca", "brand_name", "brand name"),
+	"status": (
+		"status",
+		"estado",
+		"is_active",
+		"stock status",
+		"availability",
+		"disponibilidad",
+	),
 	"barcode": ("barcode", "ean", "upc", "codigo_barras", "código de barras", "barras"),
-	"stock_uom": ("uom", "stock_uom", "unidad", "unit", "um", "weight", "peso"),
+	# Nos / CAJA / WEIGHT — do NOT alias "unit"/"unidad" (those are pack measure).
+	"stock_uom": (
+		"stock_uom",
+		"stock uom",
+		"uom",
+		"udm",
+		"udm de stock",
+		"uom de stock",
+		"weight",
+		"peso",
+	),
+	"pack_qty": (
+		"pack_qty",
+		"pack qty",
+		"caja",
+		"box",
+		"box_qty",
+		"custom_pack_qty",
+	),
+	"pack_size": ("pack_size", "pack size", "custom_pack_size"),
+	"unit": (
+		"unit",
+		"unidad",
+		"medida",
+		"pack_unit",
+		"pack unit",
+		"custom_pack_unit",
+	),
 	# Catalog / POS list only — never alias Transferencia here (payment-method list).
-	"price": ("price", "precio", "rate", "standard selling", "precio lista", "selling price"),
+	"price": (
+		"price",
+		"precio",
+		"list_price",
+		"list price",
+		"rate",
+		"standard selling",
+		"precio lista",
+		"selling price",
+		"precio (catálogo)",
+		"precio (catalogo)",
+	),
+	"cost_price": ("cost_price", "cost price", "costo", "cost", "buying price"),
 	"cash_price": ("efectivo", "cash", "cash_price", "precio efectivo", "precio_efectivo"),
 	"offer_rate": ("oferta", "offer", "offer_rate", "promo_rate", "promo price", "precio oferta"),
-	"offer_qty": ("cantidad", "offer_qty", "promo_qty", "min_qty", "x", "cantidad oferta"),
-	"image_url": ("imagen", "image", "image_url", "foto", "photo", "url imagen"),
+	"offer_qty": ("offer_qty", "promo_qty", "min_qty", "cantidad oferta"),
+	"tags": ("tags", "tag", "etiquetas producto", "labels"),
+	"image_url": (
+		"image_url",
+		"image",
+		"imagen",
+		"foto",
+		"photo",
+		"url imagen",
+	),
 }
 
 
@@ -16066,9 +16234,29 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			disabled = _airtable_estado_to_disabled(status)
 		barcode = cstr(_dict_row_get(row, column_map.get("barcode"))).strip()
 		stock_uom = cstr(_dict_row_get(row, column_map.get("stock_uom"))).strip()
+		pack_qty = (
+			_safe_float(_dict_row_get(row, column_map.get("pack_qty")))
+			if column_map.get("pack_qty")
+			else None
+		)
+		pack_size = (
+			_safe_float(_dict_row_get(row, column_map.get("pack_size")))
+			if column_map.get("pack_size")
+			else None
+		)
+		unit = (
+			cstr(_dict_row_get(row, column_map.get("unit"))).strip()
+			if column_map.get("unit")
+			else ""
+		)
 		price, price_err = (
 			_parse_price_field(_dict_row_get(row, column_map.get("price")), "price")
 			if column_map.get("price")
+			else (0.0, None)
+		)
+		cost_price, cost_err = (
+			_parse_price_field(_dict_row_get(row, column_map.get("cost_price")), "cost_price")
+			if column_map.get("cost_price")
 			else (0.0, None)
 		)
 		cash_price, cash_err = (
@@ -16086,6 +16274,11 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			if column_map.get("offer_qty")
 			else ""
 		)
+		tags = (
+			cstr(_dict_row_get(row, column_map.get("tags"))).strip()
+			if column_map.get("tags")
+			else ""
+		)
 		image_url = cstr(_dict_row_get(row, column_map.get("image_url"))).strip()
 
 		errors = []
@@ -16099,6 +16292,8 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			errors.append(f"Missing item_name ({column_map.get('item_name')} column).")
 		if price_err:
 			errors.append(price_err)
+		if cost_err:
+			errors.append(cost_err)
 		if cash_err:
 			errors.append(cash_err)
 		if offer_err:
@@ -16111,14 +16306,19 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			"title_simplified": item_name or item_code,
 			"barcode": barcode,
 			"stock_uom": stock_uom,
+			"pack_qty": pack_qty,
+			"pack_size": pack_size,
+			"unit": unit,
 			"item_group": item_group,
 			"parent_item_group": parent_item_group,
 			"brand": brand,
 			"status": status,
 			"price": price,
+			"cost_price": cost_price,
 			"cash_price": cash_price,
 			"offer_rate": offer_rate,
 			"offer_qty": offer_qty,
+			"tags": tags,
 			"image_url": image_url,
 			"last_price": 0.0,
 			"stock_hint": 0.0,
@@ -16636,10 +16836,9 @@ def import_catalog_csv_products(
 	SKUs even when already set (e.g. Nos → WEIGHT), and rewrite the UOM label
 	on Bin / Stock Ledger / past transaction rows (no qty conversion). When 0
 	(default), keep existing stock_uom on update; new Items always get the CSV UOM.
-	reject_on_error: when 1, abort the whole import (rollback, no live writes)
-	if any hard row error/conflict occurs. When 0 (default), permissive: bad
-	rows go to Catalog Import Review and good rows still apply.
-	Errors/conflicts are enqueued to Catalog Import Review by default.
+	reject_on_error: always on. Any hard row error/conflict aborts the whole
+	import (rollback, no live writes). Param kept for dirty/old clients;
+	falsy values are ignored.
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
 
@@ -16648,8 +16847,9 @@ def import_catalog_csv_products(
 	promo_style = _normalize_catalog_promo_style(promo_style)
 	# Dirty clients: null/"" → off (preserve existing UOM on update).
 	force_update_uom = 1 if cint(force_update_uom) else 0
-	# Dirty clients: null/"" → off (permissive partial import).
-	reject_on_error = 1 if cint(reject_on_error) else 0
+	# Catalog CSV import is strict: any hard row error aborts the whole file.
+	# (Param kept for dirty clients / old MCP callers; non-truthy values are ignored.)
+	reject_on_error = 1
 	resolved_map = {}
 	if source in ("airtable", "custom"):
 		# Dirty clients may send null/"" — keep catalog + payment lists usable.
@@ -16980,15 +17180,29 @@ def import_catalog_csv_products(
 				# Keep catalog display title = Producto (not Etiquetas/Clase).
 				item_doc.custom_normalized_title = item_name
 
-			# Airtable titles often embed caja size ("… / Caja 6u") — keep on Item so
-			# xCaja Ofertas resolve min_qty from pack, not the hard-coded default 4.
-			pack_from_name = _pack_qty_from_item_name(item_name)
-			if (
-				pack_from_name > 1
-				and frappe.db.has_column("Item", "custom_pack_qty")
-				and (source == "airtable" or source == "custom")
-			):
-				item_doc.custom_pack_qty = pack_from_name
+			# Pack / measure fields (custom CSV / export round-trip).
+			if source in ("airtable", "custom"):
+				if (
+					row.get("pack_qty") is not None
+					and frappe.db.has_column("Item", "custom_pack_qty")
+				):
+					item_doc.custom_pack_qty = flt(row.get("pack_qty"))
+				elif (
+					frappe.db.has_column("Item", "custom_pack_qty")
+					and not getattr(item_doc, "custom_pack_qty", None)
+				):
+					# Airtable titles often embed caja size ("… / Caja 6u").
+					pack_from_name = _pack_qty_from_item_name(item_name)
+					if pack_from_name > 1:
+						item_doc.custom_pack_qty = pack_from_name
+				if (
+					row.get("pack_size") is not None
+					and frappe.db.has_column("Item", "custom_pack_size")
+				):
+					item_doc.custom_pack_size = flt(row.get("pack_size"))
+				unit_val = cstr(row.get("unit") or "").strip()
+				if unit_val and frappe.db.has_column("Item", "custom_pack_unit"):
+					item_doc.custom_pack_unit = unit_val
 
 			# Defer remote images until after insert/save so we can materialize
 			# a local 256×256 thumb (same as Product Manager). Broken links
@@ -17176,6 +17390,43 @@ def import_catalog_csv_products(
 							live_item=live_item,
 						)
 						report["review_created"] += 1
+
+			# Buying / cost price (export round-trip → Standard Buying).
+			if source == "custom" and resolved_map.get("cost_price") and flt(row.get("cost_price")) > 0:
+				try:
+					from erpnext.erpnext_integrations.ecommerce_api.product_manager import (
+						_upsert_item_price_buying,
+					)
+
+					_upsert_item_price_buying(item_doc.item_code, flt(row.get("cost_price")))
+					report["price_updates"] += 1
+				except Exception as cost_exc:
+					report["warnings"].append(
+						{
+							"line_no": row["line_no"],
+							"message": f"Cost price write failed: {cost_exc}",
+						}
+					)
+
+			# Tags (pipe or comma separated) — custom / export round-trip.
+			if source == "custom" and resolved_map.get("tags"):
+				try:
+					from erpnext.erpnext_integrations.ecommerce_api.tags_api import set_tags_for_doc
+
+					raw_tags = cstr(row.get("tags") or "")
+					tag_list = [
+						p.strip()
+						for p in raw_tags.replace("|", ",").split(",")
+						if p.strip()
+					]
+					set_tags_for_doc("Item", item_doc.item_code, tags=tag_list, commit=False)
+				except Exception as tag_exc:
+					report["warnings"].append(
+						{
+							"line_no": row["line_no"],
+							"message": f"Tags write failed: {tag_exc}",
+						}
+					)
 
 			# Airtable Oferta (+ Cantidad) / custom offer_rate → Pricing Rule (Rate).
 			if import_promotions and (

@@ -3730,40 +3730,52 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
             writer.writerow(row)
         return {"csv": output.getvalue()}
 
+    # Canonical Migrar CSV headers — same names as custom import map fields
+    # so export → import round-trips without remapping.
     headers = [
-        "client_sku",
-        "source_title",
+        "item_code",
+        "item_name",
+        "item_group",
         "brand",
-        "source_category",
         "barcode",
-        "list_price",
-        "cost_price",
-        "cost_from_buying",
         "stock_uom",
         "pack_qty",
         "pack_size",
         "unit",
-        "is_active",
-        "normalized_title",
-        "review_notes",
+        "price",
+        "cost_price",
+        "status",
         "tags",
-        "image",
-        "last_synced",
-        "stock_qty",
+        "image_url",
     ]
 
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=headers, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        if isinstance(row.get("tags"), list):
-            row = dict(row)
-            row["tags"] = "|".join(row["tags"])
-        # Drop nested prices map from legacy full export (not in headers).
-        if "prices" in row:
-            row = dict(row)
-            row.pop("prices", None)
-        writer.writerow(row)
+        tags = row.get("tags")
+        if isinstance(tags, list):
+            tags_s = "|".join(cstr(t) for t in tags if t)
+        else:
+            tags_s = cstr(tags or "")
+        writer.writerow(
+            {
+                "item_code": row.get("client_sku") or row.get("item_code") or "",
+                "item_name": row.get("source_title") or row.get("item_name") or "",
+                "item_group": row.get("source_category") or row.get("item_group") or "",
+                "brand": row.get("brand") or "",
+                "barcode": row.get("barcode") or "",
+                "stock_uom": row.get("stock_uom") or "",
+                "pack_qty": row.get("pack_qty") if row.get("pack_qty") is not None else "",
+                "pack_size": row.get("pack_size") if row.get("pack_size") is not None else "",
+                "unit": row.get("unit") or "",
+                "price": row.get("list_price") if row.get("list_price") is not None else "",
+                "cost_price": row.get("cost_price") if row.get("cost_price") is not None else "",
+                "status": "En Stock" if cint(row.get("is_active", 1)) else "Agotado",
+                "tags": tags_s,
+                "image_url": row.get("image") or row.get("image_url") or "",
+            }
+        )
 
     return {"csv": output.getvalue()}
 

@@ -812,7 +812,7 @@
     {
       "id": "import_catalog_csv_reject_on_error_null",
       "source": "regression",
-      "bug": "reject_on_error null/\"\" must default off (permissive) without TypeError",
+      "bug": "reject_on_error null/\"\" must not TypeError; server always forces strict reject-all",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
       "args": {
         "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nEDGE-AT-ROE,Edge Reject Null,Products,,En Stock,10,11,WEIGHT,\n",
@@ -877,6 +877,37 @@
         "csv_text": "TAG,Producto,Clase,Efectivo,Transferencia\nEDGE-CU,Edge Custom,Products,10,11\n",
         "source": "custom",
         "column_map": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "preview_catalog_csv_custom_export_headers_guess",
+      "source": "regression",
+      "bug": "Migrar export headers (item_code/stock_uom/unit/price/cost_price/...) must auto-map; stock_uom ≠ unit",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.preview_catalog_csv_import",
+      "args": {
+        "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-RT-1,Round Trip,Products,,123,Nos,4,1,Kg,10.5,3,En Stock,promo:hot,\n",
+        "source": "custom",
+        "column_map": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "import_catalog_csv_always_rejects_bad_row",
+      "source": "regression",
+      "bug": "Even without reject_on_error flag, a bad row must abort the whole file (strict default)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\n,Missing Code,Products,,En Stock,10,11,WEIGHT,\nEDGE-AT-STRICT,Good Row,Products,,En Stock,12,13,WEIGHT,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 0,
+        "source": "airtable",
+        "image_mode": "none",
+        "file_name": "edge-always-reject.csv"
       },
       "expect": "ok"
     },
@@ -6157,6 +6188,18 @@
         "clear_trip": null
       },
       "expect": "no_500"
+    },
+    {
+      "id": "restore_pipeline_status_if_regressed_null",
+      "source": "regression",
+      "bug": "MAT remito must not wipe Preparado→Orden; restore helper must tolerate null/empty without TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._restore_pipeline_status_if_regressed",
+      "args": {
+        "so_name": null,
+        "previous_status": null,
+        "previous_docstatus": null
+      },
+      "expect": "ok"
     },
     {
       "id": "update_guest_preorder_logistics_driver_empty",

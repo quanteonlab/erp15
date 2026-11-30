@@ -2051,14 +2051,23 @@ def suite_5_9_master_data():
             assert api._delivery_facet(None, "Partial") == "Delivery (partial)"
             assert api._delivery_facet("In Transit", None) == "Delivery (on)"
             assert api._delivery_facet(None, None) == "Delivery (plan)"
-            # Remito alone must not force Delivery / MAT error.
+            # Remito alone must not force Delivery / MAT error — and must NOT
+            # regress Preparado/Delivery → Orden (ERPNext DN submit wipes custom status).
             # (Asignar MAT via update_guest_preorder_logistics also keeps pipeline —
             # only explicit set_guest_preorder_status / TMS claim / PoD advances.)
+            before_pipe = api._pipeline_base_status(
+                frappe.db.get_value("Sales Order", so_name, "status")
+            )
             remito = api.create_delivery_note_for_preorder(so_name)
             assert remito.get("delivery_note") or remito.get("planner_ready") is not None, remito
-            assert api._pipeline_base_status(
-                remito.get("display_status") or frappe.db.get_value("Sales Order", so_name, "status")
-            ) in ("Delivery", "Preparado", "Orden"), remito
+            after_pipe = api._pipeline_base_status(
+                remito.get("display_status")
+                or frappe.db.get_value("Sales Order", so_name, "status")
+            )
+            assert after_pipe == before_pipe, (
+                f"remito must preserve pipeline ({before_pipe}), got {after_pipe}: {remito}"
+            )
+            assert after_pipe != "Orden", remito
             # i061: remito create is idempotent; shortage is soft flag only (never blocks).
             remito2 = api.create_delivery_note_for_preorder(so_name)
             dn1 = remito.get("delivery_note")
