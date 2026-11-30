@@ -894,12 +894,13 @@ def _assignment_conflict_message(conflicts):
 
 
 def _release_dns_from_other_draft_trips(delivery_note_names, keep_trips=(), dry_run=False):
-	"""Assigning an order to a driver wins over a stale, unpublished plan.
+	"""Assigning an order to a driver wins over a stale not-started plan.
 
-	Removes the DNs from other *Draft*, unlocked trips where the stop was never
-	visited / attempted (a Draft trip with no stops left is deleted). Stops on
-	published (Scheduled / In Transit) or locked trips stay put — those still
-	raise the "Already assigned" error. Returns ``{trip_name: [dn, ...]}`` moved
+	Removes the DNs from other unlocked trips that have not started field work
+	(Draft or Scheduled) where the stop was never visited / attempted. Empty
+	source trips are deleted (Draft) or cancelled (Scheduled). Stops on
+	In Transit / Completed / locked trips stay put — those still raise
+	"Already assigned". Returns ``{trip_name: [dn, ...]}`` moved
 	(``dry_run`` only reports what would move).
 	"""
 	dns = [cstr(d).strip() for d in (delivery_note_names or []) if cstr(d).strip()]
@@ -912,7 +913,8 @@ def _release_dns_from_other_draft_trips(delivery_note_names, keep_trips=(), dry_
 		from `tabDelivery Stop` ds
 		inner join `tabDelivery Trip` dt on dt.name = ds.parent
 		where ds.delivery_note in %(dns)s
-		  and dt.docstatus = 0
+		  and dt.docstatus in (0, 1)
+		  and ifnull(dt.status, '') not in ('In Transit', 'Completed', 'Cancelled')
 		  and dt.name not in %(keep)s
 		  and ifnull(ds.visited, 0) = 0
 		  and ifnull(ds.custom_outcome, '') = ''
@@ -4436,8 +4438,9 @@ def create_trip(
 			primary["added"] = sum(cint(r.get("added") or 0) for r in results)
 			return primary
 
-	# Date+plate Confirm / Pedidos reassign: steal from other Draft unlocked MATs
-	# (same as publish_fleet_mat). If no matching day MAT exists, create one below.
+	# Date+plate Confirm / Pedidos reassign: steal from other Draft/Scheduled
+	# unlocked MATs (same as publish_fleet_mat). If no matching day MAT exists,
+	# create one below.
 	existing = []
 	if driver:
 		existing = _find_reusable_driver_day_trips(driver, day)
@@ -4491,15 +4494,18 @@ def create_trip(
 				optimize_trip(primary)
 			except Exception:
 				frappe.log_error(frappe.get_traceback(), "create_trip auto optimize_trip")
+		# Assignment to a driver/day is publish — no separate Publicar step.
+		auto = _auto_publish_assigned_trip(primary)
 		frappe.flags.ignore_permissions = True
 		trip = frappe.get_doc("Delivery Trip", primary)
 		frappe.flags.ignore_permissions = False
 		return {
 			"trip": trip.name,
-			"status": trip.status,
+			"status": trip.status or auto.get("status"),
 			"stop_count": len(trip.delivery_stops),
 			"added": added,
 			"reused": 1,
+			"published": cint(auto.get("published") or 0),
 		}
 
 	driver_doc = None
@@ -4544,7 +4550,17 @@ def create_trip(
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "create_trip auto optimize_trip")
 
-	return {"trip": trip.name, "status": trip.status, "stop_count": len(trip.delivery_stops)}
+	# Assignment to a driver/day is publish — no separate Publicar step.
+	auto = _auto_publish_assigned_trip(trip.name)
+	frappe.flags.ignore_permissions = True
+	trip = frappe.get_doc("Delivery Trip", trip.name)
+	frappe.flags.ignore_permissions = False
+	return {
+		"trip": trip.name,
+		"status": trip.status or auto.get("status"),
+		"stop_count": len(trip.delivery_stops),
+		"published": cint(auto.get("published") or 0),
+	}
 
 
 @frappe.whitelist(allow_guest=True)
@@ -4664,32 +4680,112 @@ def get_trip_map_data(trip_name):
 	}
 
 
+def _auto_publish_assigned_trip(trip_name):
+	"""Submit a Draft MAT to Scheduled once a driver is assigned for the day.
+
+	Assignment is the publish signal — no separate Publicar step. No-ops when
+	already submitted or when the trip still has no driver. Returns a small
+	status dict (``published`` 0|1).
+	"""
+	name = cstr(trip_name or "").strip()
+	if not name or name.lower() in ("null", "undefined", "none"):
+		return {"trip": name, "status": None, "published": 0}
+	if not frappe.db.exists("Delivery Trip", name):
+		return {"trip": name, "status": None, "published": 0}
+
+	frappe.flags.ignore_permissions = True
+	trip = frappe.get_doc("Delivery Trip", name)
+	frappe.flags.ignore_permissions = False
+
+	if cint(trip.docstatus) == 2:
+		return {"trip": name, "status": trip.status, "published": 0}
+	if cint(trip.docstatus) != 0:
+		return {"trip": name, "status": trip.status, "published": 0}
+	if not cstr(getattr(trip, "driver", None) or "").strip():
+		return {"trip": name, "status": trip.status, "published": 0}
+
+	pub = publish_trip(name)
+	return {
+		"trip": pub.get("trip") or name,
+		"status": pub.get("status") or "Scheduled",
+		"published": 1,
+	}
+
+
 @frappe.whitelist(allow_guest=True)
 def publish_trip(trip_name):
+	name = cstr(trip_name or "").strip()
+	if not name or name.lower() in ("null", "undefined", "none"):
+		frappe.throw(_("Trip is required"))
+
 	frappe.flags.ignore_permissions = True
-	trip = frappe.get_doc("Delivery Trip", trip_name)
+	trip = frappe.get_doc("Delivery Trip", name)
 	frappe.flags.ignore_permissions = False
+
+	if cint(trip.docstatus) == 2:
+		frappe.throw(_("Cancelled trips cannot be published."))
+	if cint(trip.docstatus) != 0:
+		return {"trip": trip.name, "status": trip.status}
 
 	if not trip.driver:
 		frappe.throw(_("Assign a driver before publishing the route."))
 
 	_ensure_trip_vehicle(trip)
-	if not cstr(getattr(trip, "vehicle", None) or "").strip():
-		frappe.throw(_("Assign a vehicle before publishing the route."))
+	_detach_cancelled_so_links_from_trip_dns(trip)
 	# Persist auto-filled Vehicle before submit (mandatory on Delivery Trip).
-	_save_trip_doc(trip)
+	# Missing fleet vehicles must not block assign→Scheduled.
+	trip.flags.ignore_permissions = True
+	if not cstr(getattr(trip, "vehicle", None) or "").strip():
+		trip.flags.ignore_mandatory = True
+	trip.save(ignore_permissions=True)
+	frappe.db.commit()
+
 	frappe.flags.ignore_permissions = True
-	trip = frappe.get_doc("Delivery Trip", trip_name)
+	trip = frappe.get_doc("Delivery Trip", name)
 	frappe.flags.ignore_permissions = False
 	# Delivery Trip.on_submit re-saves every DN; repair DN lines still pointing at
 	# a cancelled (amended) Sales Order so submit can't fail on CancelledLinkError.
 	_repair_dn_cancelled_so_links([st.delivery_note for st in trip.delivery_stops if st.delivery_note])
+	_detach_cancelled_so_links_from_trip_dns(trip)
 
-	# submit() takes no ignore_permissions kwarg - it only reads whatever is
-	# already set on the document instance's own flags.
 	trip.flags.ignore_permissions = True
-	trip.submit()
-	frappe.db.commit()
+	if not cstr(getattr(trip, "vehicle", None) or "").strip():
+		trip.flags.ignore_mandatory = True
+	# Core on_submit → DN.save() blows up on cancelled Against Sales Order;
+	# replace with db_set-based updater for this submit only.
+	trip.update_delivery_notes = lambda delete=False: _tms_update_delivery_notes_on_trip(trip, delete=delete)
+	try:
+		trip.submit()
+		frappe.db.commit()
+	except frappe.CancelledLinkError:
+		frappe.db.rollback()
+		_detach_cancelled_so_links_from_trip_dns(trip)
+		frappe.db.set_value(
+			"Delivery Trip",
+			name,
+			{"docstatus": 1, "status": "Scheduled"},
+			update_modified=True,
+		)
+		_tms_update_delivery_notes_on_trip(trip, delete=False)
+		frappe.db.commit()
+
+	frappe.flags.ignore_permissions = True
+	trip = frappe.get_doc("Delivery Trip", name)
+	frappe.flags.ignore_permissions = False
+
+	# Ensure Scheduled (not left as Draft after soft submit fallback).
+	try:
+		st = cstr(getattr(trip, "status", None) or "")
+		if st in ("", "Draft") and cint(trip.docstatus) == 1:
+			meta = frappe.get_meta("Delivery Trip")
+			status_field = meta.get_field("status")
+			options = (status_field.options or "") if status_field else ""
+			if "Scheduled" in options.split("\n"):
+				frappe.db.set_value("Delivery Trip", name, "status", "Scheduled")
+				frappe.db.commit()
+				trip.status = "Scheduled"
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "publish_trip status Scheduled")
 
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.webhook_api import emit_ecommerce_webhook
@@ -4720,12 +4816,14 @@ def publish_fleet_mat(
 	company=None,
 	pickup_warehouse=None,
 ):
-	"""Create or sync this driver's day MAT from assigned orders, then publish.
+	"""Create or sync this driver's day MAT from assigned orders (auto-publishes).
 
-	- No MAT yet → ``create_trip`` + ``publish_trip`` (Scheduled).
-	- Draft MAT → append missing stops, then publish.
-	- Already Scheduled / In Transit → append missing stops onto the same MAT
-	  (Flota package adds stay on the existing plan).
+	``create_trip`` already submits to Scheduled when a driver is set.
+	This remains for older Flota clients; assignment alone is enough.
+
+	- No MAT yet → ``create_trip`` (auto-publish to Scheduled).
+	- Draft MAT → append missing stops, then publish if still Draft.
+	- Already Scheduled / In Transit → append missing stops onto the same MAT.
 	"""
 	drv = cstr(driver or "").strip()
 	if not drv or drv.lower() in ("null", "undefined", "none"):
@@ -5384,15 +5482,18 @@ def add_stops_to_trip(trip_name, delivery_note_names, allow_steal=0, preorder_na
 
 	stolen_from = []
 	if conflicts and steal:
-		# Pull stops off other draft unlocked trips before attaching here.
+		# Pull stops off other not-started (Draft / Scheduled) unlocked trips.
 		by_src = {}
 		for dn in conflicts:
 			owner = _trip_owning_delivery_note(dn, exclude_trip=trip_name)
 			if not owner:
 				continue
-			if cint(owner.docstatus) != 0:
+			owner_st = cstr(owner.status or "").strip()
+			if owner_st in ("In Transit", "Completed", "Cancelled") or cint(owner.docstatus) == 2:
 				frappe.throw(
-					_("Cannot steal {0} — source trip {1} is not Draft.").format(dn, owner.parent)
+					_("Cannot steal {0} — source trip {1} is {2}.").format(
+						dn, owner.parent, owner_st or "cancelled"
+					)
 				)
 			if cint(owner.locked):
 				frappe.throw(
@@ -5418,33 +5519,47 @@ def add_stops_to_trip(trip_name, delivery_note_names, allow_steal=0, preorder_na
 
 @frappe.whitelist(allow_guest=True)
 def remove_stops_from_trip(trip_name, delivery_note_names):
+	name = cstr(trip_name or "").strip()
+	if not name or name.lower() in ("null", "undefined", "none"):
+		frappe.throw(_("Trip is required"))
 	delivery_note_names = frappe.parse_json(delivery_note_names) if isinstance(delivery_note_names, str) else (delivery_note_names or [])
 	if not delivery_note_names:
 		frappe.throw(_("Select at least one stop to remove."))
 
+	if not frappe.db.exists("Delivery Trip", name):
+		frappe.throw(_("Delivery Trip {0} not found").format(name), frappe.DoesNotExistError)
+
 	frappe.flags.ignore_permissions = True
-	trip = frappe.get_doc("Delivery Trip", trip_name)
+	trip = frappe.get_doc("Delivery Trip", name)
 	frappe.flags.ignore_permissions = False
-	if trip.docstatus != 0:
-		frappe.throw(_("Stops can only be removed from a Draft trip. Cancel the trip to free all its stops."))
+	status = cstr(trip.status or "").strip()
+	# Draft or Scheduled (assigned, not started). In Transit / Completed stay fixed.
+	if cint(trip.docstatus) == 2 or status in ("Cancelled", "Completed", "In Transit"):
+		frappe.throw(
+			_("Stops can only be removed from a Draft or Scheduled trip (not {0}).").format(
+				status or "cancelled"
+			)
+		)
 	_assert_trip_unlocked(trip, _("removing stops"))
 
 	names = set(delivery_note_names)
 	rows_to_remove = [s for s in trip.delivery_stops if s.delivery_note in names]
 	if not rows_to_remove:
 		# Already removed (offline outbox replay / another dispatcher) → no-op.
-		return get_trip_map_data(trip_name)
+		return get_trip_map_data(name)
 
 	if len(rows_to_remove) >= len(trip.delivery_stops or []):
-		# A Delivery Trip needs at least one stop: removing the last one deletes
-		# the (draft) trip instead of failing with MandatoryError.
-		frappe.delete_doc("Delivery Trip", trip_name, ignore_permissions=True, force=1)
-		frappe.db.commit()
-		return {
-			"trip": {"name": trip_name, "status": "Deleted", "docstatus": 2, "locked": False},
-			"stops": [],
-			"deleted": 1,
-		}
+		# A Delivery Trip needs at least one stop: emptying deletes Draft or
+		# cancels a submitted Scheduled plan.
+		if cint(trip.docstatus) == 0:
+			frappe.delete_doc("Delivery Trip", name, ignore_permissions=True, force=1)
+			frappe.db.commit()
+			return {
+				"trip": {"name": name, "status": "Deleted", "docstatus": 2, "locked": False},
+				"stops": [],
+				"deleted": 1,
+			}
+		return cancel_trip(name, force=1)
 
 	# Snapshot list - trip.remove() mutates trip.delivery_stops in place and
 	# renumbers idx for the remaining rows, so iterate the snapshot, not the
@@ -5452,9 +5567,13 @@ def remove_stops_from_trip(trip_name, delivery_note_names):
 	for row in rows_to_remove:
 		trip.remove(row)
 
+	if cint(trip.docstatus) == 1:
+		trip.flags.ignore_validate_update_after_submit = True
 	_save_trip_doc(trip)
+	if cint(trip.docstatus) == 1:
+		_tms_update_delivery_notes_on_trip(trip)
 
-	return get_trip_map_data(trip_name)
+	return get_trip_map_data(name)
 
 
 def _parse_delivery_note_order(delivery_note_names):
@@ -5536,14 +5655,19 @@ def _apply_trip_stop_order(trip, delivery_note_names):
 def reorder_trip_stops(trip_name, delivery_note_names=None):
 	"""Rewrite Delivery Stop ``idx`` to match ``delivery_note_names`` order (1-based).
 
-	Draft trips only (dispatcher). Dirty ``null`` / ``""`` / partial lists return
-	controlled errors. Drivers use ``driver_reorder_stops`` instead.
+	Draft or Scheduled (assigned, not started). Dirty ``null`` / ``""`` / partial
+	lists return controlled errors. Drivers use ``driver_reorder_stops`` instead.
 	"""
 	frappe.flags.ignore_permissions = True
 	trip = frappe.get_doc("Delivery Trip", trip_name)
 	frappe.flags.ignore_permissions = False
-	if trip.docstatus != 0:
-		frappe.throw(_("Stops can only be reordered on a Draft trip."))
+	status = cstr(trip.status or "").strip()
+	if cint(trip.docstatus) == 2 or status in ("Cancelled", "Completed", "In Transit"):
+		frappe.throw(
+			_("Stops can only be reordered on a Draft or Scheduled trip (not {0}).").format(
+				status or "cancelled"
+			)
+		)
 	_assert_trip_unlocked(trip, _("reordering stops"))
 
 	_apply_trip_stop_order(trip, delivery_note_names)
@@ -5620,6 +5744,10 @@ def update_trip_assignment(
 	if trip.docstatus == 1:
 		trip.flags.ignore_validate_update_after_submit = True
 	_save_trip_doc(trip)
+
+	# Assigning a driver on a Draft MAT auto-publishes to Scheduled.
+	if has_assign and cint(trip.docstatus) == 0 and cstr(getattr(trip, "driver", None) or "").strip():
+		_auto_publish_assigned_trip(trip_name)
 
 	return get_trip_map_data(trip_name)
 

@@ -8,12 +8,47 @@ from contextlib import contextmanager
 
 import frappe
 from frappe import _
-from frappe.utils import add_to_date, cint, cstr, format_datetime, now_datetime, strip_html
+from frappe.utils import (
+	add_to_date,
+	cint,
+	cstr,
+	format_datetime,
+	get_datetime,
+	get_system_timezone,
+	now_datetime,
+	strip_html,
+)
 
 from erpnext.erpnext_integrations.ecommerce_api.company_context import acting_user
 
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _creation_iso(dt) -> str:
+	"""Site-local instant as ISO-8601 **with offset** so browsers don't treat it as UTC/naive.
+
+	Frappe stores naive datetimes in the site timezone. ``str(creation)`` has no zone, so
+	``Date.parse`` in a non-Argentina browser shifts the instant and RelativeTime shows
+	\"dentro de N horas\" instead of \"hace …\".
+	"""
+	if not dt:
+		return ""
+	try:
+		from zoneinfo import ZoneInfo
+	except ImportError:  # pragma: no cover
+		from backports.zoneinfo import ZoneInfo  # type: ignore
+
+	d = get_datetime(dt)
+	if d is None:
+		return ""
+	tz_name = cstr(get_system_timezone() or "").strip() or "UTC"
+	tz = ZoneInfo(tz_name)
+	if d.tzinfo is None:
+		d = d.replace(tzinfo=tz)
+	else:
+		d = d.astimezone(tz)
+	return d.isoformat(timespec="milliseconds")
 
 
 def _clean_text(raw) -> str:
@@ -314,7 +349,7 @@ def get_doc_activity(doctype=None, name=None, limit=50):
 				"initials": _initials(who),
 				"summary": summary,
 				"content": content if kind == "comment" else "",
-				"creation": str(c.creation) if c.creation else "",
+				"creation": _creation_iso(c.creation),
 				"creation_fmt": format_datetime(c.creation) if c.creation else "",
 			}
 		)
@@ -358,7 +393,7 @@ def get_doc_activity(doctype=None, name=None, limit=50):
 				"initials": _initials(who),
 				"summary": _parse_version_summary(v.data),
 				"content": "",
-				"creation": str(v.creation) if v.creation else "",
+				"creation": _creation_iso(v.creation),
 				"creation_fmt": format_datetime(v.creation) if v.creation else "",
 			}
 		)
@@ -420,7 +455,7 @@ def add_doc_comment(doctype=None, name=None, content=None):
 			"initials": _initials(who),
 			"summary": text,
 			"content": text,
-			"creation": str(comment.creation) if comment.creation else "",
+			"creation": _creation_iso(comment.creation),
 			"creation_fmt": format_datetime(comment.creation) if comment.creation else "",
 		},
 	}

@@ -204,6 +204,21 @@ def _empty_armado_progress() -> dict:
 	return {"lines": {}, "boxes": {"count": 0, "by": "", "at": ""}, "events": []}
 
 
+def _clear_armado_progress(so_name: str) -> bool:
+	"""Wipe pack progress when Pedidos explicitly reverts Armado/Preparado → Orden.
+
+	Returns True when something was cleared. Does not touch Sales Order lines.
+	"""
+	so_name = cstr(so_name or "").strip()
+	if not so_name:
+		return False
+	scope = _armado_progress_scope(so_name)
+	if not frappe.db.exists("Table Extra Schema", scope):
+		return False
+	_save_armado_progress(so_name, _empty_armado_progress())
+	return True
+
+
 def _load_armado_progress(so_name: str) -> dict:
 	scope = _armado_progress_scope(so_name)
 	base = _empty_armado_progress()
@@ -485,6 +500,131 @@ def _freeze_requested_qty(entry: dict, seed_qty) -> None:
 	if seed_qty is None:
 		return
 	entry["requested_qty"] = flt(seed_qty)
+
+
+def _admin_revise_armado_max_qtys(so_name: str, max_by_key: dict) -> bool:
+	"""Pedidos admin: set armado denominator (max) after pack activity started.
+
+	Does not touch packed/SO qty. Marks ``admin_max_revised`` + awaiting_rearm so
+	the sheet shows Armado (cambios) until re-confirmed. Returns True if any max
+	actually changed.
+	"""
+	so_name = cstr(so_name or "").strip()
+	if not so_name or not isinstance(max_by_key, dict) or not max_by_key:
+		return False
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", so_name)
+	frappe.flags.ignore_permissions = False
+	rows = _so_armado_rows(so)
+	progress = _load_armado_progress(so_name)
+	if not _armado_has_activity(progress):
+		return False
+	lines = progress.setdefault("lines", {})
+	changed_any = False
+	for token, raw_max in max_by_key.items():
+		key = _resolve_progress_key(cstr(token), rows)
+		if not key:
+			# Allow item_code when unique.
+			matches = [r for r in rows if r.get("item_code") == cstr(token)]
+			if len(matches) == 1:
+				key = matches[0]["key"]
+			else:
+				continue
+		try:
+			new_max = flt(raw_max)
+		except (TypeError, ValueError):
+			continue
+		if new_max <= 0:
+			continue
+		entry = lines.get(key) if isinstance(lines.get(key), dict) else None
+		if entry is None:
+			row = next((r for r in rows if r["key"] == key), None)
+			entry = {
+				"item_code": (row or {}).get("item_code") or "",
+				"packed": 0,
+				"missing": 0,
+			}
+			lines[key] = entry
+		prev = entry.get("requested_qty")
+		if prev is not None and abs(flt(prev) - new_max) < 1e-9:
+			continue
+		entry["requested_qty"] = new_max
+		changed_any = True
+	if not changed_any:
+		return False
+	# Keep snapshot qty (packed) but refresh requested_qty so public ordered_qty updates.
+	snap = progress.get("snapshot") if isinstance(progress.get("snapshot"), list) else []
+	if snap:
+		for s in snap:
+			if not isinstance(s, dict):
+				continue
+			sk = cstr(s.get("key") or s.get("name") or "")
+			entry = lines.get(sk) if isinstance(lines.get(sk), dict) else None
+			if entry is not None and entry.get("requested_qty") is not None:
+				s["requested_qty"] = flt(entry.get("requested_qty"))
+	else:
+		progress["snapshot"] = []
+		for row in rows:
+			entry = lines.get(row["key"]) if isinstance(lines.get(row["key"]), dict) else {}
+			req = entry.get("requested_qty")
+			progress["snapshot"].append(
+				{
+					"key": row["key"],
+					"item_code": row["item_code"],
+					"qty": flt(row["qty"]),
+					"requested_qty": flt(req) if req is not None else flt(row["qty"]),
+					"idx": row["idx"],
+				}
+			)
+	progress["lines"] = lines
+	progress["admin_max_revised"] = 1
+	progress["awaiting_rearm"] = 1
+	progress["last_saved_at"] = cstr(frappe.utils.now())
+	_save_armado_progress(so_name, progress)
+	# Force demote Preparado/Delivery → Orden (SO qty fingerprint may be unchanged).
+	try:
+		_force_reopen_for_armado_rework(so_name)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"armado max reopen {so_name}")
+		_set_awaiting_rearm(so_name, True)
+	return True
+
+
+def _force_reopen_for_armado_rework(so_name: str) -> bool:
+	"""Demote Preparado/Delivery → Orden after admin max revise (skip fingerprint)."""
+	so_name = str(so_name or "").strip()
+	if not so_name or not frappe.db.exists("Sales Order", so_name):
+		return False
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", so_name)
+	frappe.flags.ignore_permissions = False
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_display_status,
+		_is_guest_preorder_sales_order,
+		set_guest_preorder_status,
+	)
+
+	disp = _display_status(so)
+	if disp not in ("Preparado", "Delivery"):
+		_set_awaiting_rearm(so_name, True)
+		return False
+	if not _is_guest_preorder_sales_order(so):
+		try:
+			so.db_set("status", "To Deliver and Bill", update_modified=True)
+			frappe.db.commit()
+			_set_awaiting_rearm(so_name, True)
+			return True
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"armado force reopen non-guest {so_name}")
+			return False
+	try:
+		set_guest_preorder_status(so_name, "Orden", source="armado", ensure_planner_remito=0)
+		frappe.db.commit()
+		_set_awaiting_rearm(so_name, True)
+		return True
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"armado force reopen {so_name}")
+		return False
 
 
 def _merge_armado_progress(
@@ -858,9 +998,15 @@ def _set_awaiting_rearm(so_name: str, on: bool) -> None:
 		return
 	progress = _load_armado_progress(so_name)
 	flag = 1 if on else 0
-	if cint(progress.get("awaiting_rearm")) == flag:
+	cur_await = cint(progress.get("awaiting_rearm"))
+	cur_max = cint(progress.get("admin_max_revised"))
+	if flag == 1 and cur_await == 1:
+		return
+	if flag == 0 and cur_await == 0 and cur_max == 0:
 		return
 	progress["awaiting_rearm"] = flag
+	if flag == 0:
+		progress["admin_max_revised"] = 0
 	_save_armado_progress(so_name, progress)
 
 
@@ -875,6 +1021,7 @@ def apply_armado_changed_display(row) -> dict | None:
 	progress = row.get("armado_progress") if isinstance(row.get("armado_progress"), dict) else {}
 	changed = cint(summary.get("changed")) or cint(progress.get("changed"))
 	awaiting = cint(summary.get("awaiting_rearm")) or cint(progress.get("awaiting_rearm"))
+	admin_max = cint(summary.get("admin_max_revised")) or cint(progress.get("admin_max_revised"))
 	disp = cstr(row.get("display_status") or row.get("status") or "")
 	if disp.startswith("Completado"):
 		base = "Completado"
@@ -884,8 +1031,8 @@ def apply_armado_changed_display(row) -> dict | None:
 		base = disp
 	if base in ("Consulta", "Archivado", "Cancelled", "Closed", "Completado"):
 		return row
-	# Fingerprint differs, or the sheet was demoted to Orden and not re-confirmed.
-	if changed or (awaiting and base == "Orden"):
+	# Fingerprint differs, admin raised max, or demoted to Orden and not re-confirmed.
+	if changed or admin_max or (awaiting and base == "Orden"):
 		row["display_status"] = ARMADO_CHANGED_DISPLAY
 	return row
 
@@ -1107,6 +1254,8 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 			armado_workers.append(label)
 		if last_saved_by and last_saved_by not in seen_workers:
 			armado_workers.append(last_saved_by)
+	admin_max = 1 if isinstance(progress, dict) and cint(progress.get("admin_max_revised")) else 0
+	fp_changed = 1 if _armado_changed_since_save(item_rows, progress) else 0
 	return {
 		"packed": packed,
 		"missing": missing,
@@ -1115,7 +1264,8 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 		"qty_total": qty_total,
 		"box_count": box_count,
 		"bucket": bucket,
-		"changed": 1 if _armado_changed_since_save(item_rows, progress) else 0,
+		"changed": 1 if fp_changed or admin_max else 0,
+		"admin_max_revised": admin_max,
 		"awaiting_rearm": 1 if isinstance(progress, dict) and cint(progress.get("awaiting_rearm")) else 0,
 		"amended_after_pack": amended,
 		"remito_desynced": remito_desynced,
@@ -1457,6 +1607,7 @@ def _armado_progress_public(so_name: str) -> dict | None:
 		"bucket": summary["bucket"],
 		"complete": 1 if summary["bucket"] == "ready" else 0,
 		"changed": summary.get("changed") or 0,
+		"admin_max_revised": summary.get("admin_max_revised") or 0,
 		"awaiting_rearm": summary.get("awaiting_rearm") or 0,
 		"amended_after_pack": summary.get("amended_after_pack") or 0,
 		"remito_desynced": summary.get("remito_desynced") or 0,

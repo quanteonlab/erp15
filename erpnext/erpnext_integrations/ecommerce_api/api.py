@@ -6725,6 +6725,39 @@ def create_guest_preorder(
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), f"Client access PIN failed for {so.name}")
 
+	# Walk-in Customer (Consumidor Final) cannot hold portal credentials. Stamp the
+	# PIN onto a Lead *before* returning so Cuenta / Mis pedidos resolve immediately
+	# — side effects also stamp later (idempotent).
+	pin_for_stamp = cstr((client_access or {}).get("pin") or "").strip()
+	e164_for_stamp = cstr((client_access or {}).get("phone_e164") or guest_phone or "").strip()
+	if pin_for_stamp and (want_orden or cint(send_client_pin)):
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.client_access_api import (
+				_stamp_party,
+			)
+			from erpnext.erpnext_integrations.ecommerce_api.preventa_api import (
+				sync_lead_from_guest_preorder,
+			)
+
+			sync_lead_from_guest_preorder(
+				so.name,
+				guest_name=guest_name,
+				guest_phone=guest_phone,
+				guest_email=guest_email,
+				seller_ref_user=seller_ref_user,
+			)
+			lead_name = frappe.db.get_value(
+				"Preventa Lead Consulta", {"sales_order": so.name}, "lead"
+			)
+			if lead_name:
+				_stamp_party("Lead", lead_name, pin_for_stamp, e164_for_stamp)
+				frappe.db.commit()
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"sync stamp client PIN on Lead failed for {so.name}",
+			)
+
 	promoted = None
 	if want_orden and resolved_rows:
 		frappe.flags.creating_guest_preorder = True
@@ -8623,6 +8656,7 @@ def set_guest_preorder_status(
 	pickup_location=None,
 	pickup_location_kind=None,
 	pickup_eta=None,
+	clear_armado=0,
 ):
 	"""
 	Unified status transition for the custom workflow.
@@ -8653,6 +8687,9 @@ def set_guest_preorder_status(
 	passed it is applied instead of the auto next-business-day and is forced
 	(``delivery_date_forced`` defaults to 1) so zone edits do not clobber it.
 	Dirty values (null / "" / "null") fall back to the auto default.
+
+	``clear_armado``: when truthy and target is Orden, wipe armado pack progress
+	(Pedidos confirmed "lose armado" modal). Ignored for ``source=armado`` demotes.
 	"""
 	target_status = _normalize_target_pipeline_status(target_status)
 	delivery_date_override = _coerce_optional_ymd(delivery_date)
@@ -8678,6 +8715,19 @@ def set_guest_preorder_status(
 	pipeline_source = _normalize_pipeline_source(source)
 	_require_guest_preorder_live_mutate(pipeline_source=pipeline_source)
 	allow_no_mat = cint(allow_no_mat)
+	try:
+		do_clear_armado = cint(clear_armado)
+	except (TypeError, ValueError):
+		do_clear_armado = 0
+	if isinstance(clear_armado, str) and clear_armado.strip().lower() in (
+		"1",
+		"true",
+		"yes",
+	):
+		do_clear_armado = 1
+	# Armado demote-for-rework must keep pack progress.
+	if pipeline_source == "armado":
+		do_clear_armado = 0
 
 	frappe.flags.ignore_permissions = True
 	so = frappe.get_doc("Sales Order", preorder_name)
@@ -8815,6 +8865,18 @@ def set_guest_preorder_status(
 		else:
 			_apply_orden_default_delivery_date(so)
 		so.reload()
+		# Pedidos confirmed lose-armado: wipe pack progress after status lands on Orden.
+		if do_clear_armado:
+			try:
+				from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
+					_clear_armado_progress,
+				)
+
+				_clear_armado_progress(preorder_name)
+			except Exception:
+				frappe.log_error(
+					frappe.get_traceback(), f"clear armado on Orden {preorder_name}"
+				)
 	detail = get_guest_preorder(preorder_name)
 	# Optional early remito (default off — planner keys off SO.delivery_date).
 	if target_status in ("Orden", "Preparado") and cint(ensure_planner_remito):
@@ -9523,6 +9585,60 @@ def update_guest_preorder_details(preorder_name, data=None):
 	return get_guest_preorder(current_name)
 
 
+def _armado_rewrite_items_for_admin_max(so, items):
+	"""After armado started: Pedidos max edits via ``requested_qty`` / ``max_qty``.
+
+	Armado kiosk still updates packed SO qty through the same whitelist — only an
+	explicit max field revises the denominator. UOM changes on existing lines are
+	rejected once pack activity exists.
+
+	Returns ``(items_for_so, max_changed)``.
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
+		_admin_revise_armado_max_qtys,
+		_armado_has_activity,
+		_load_armado_progress,
+	)
+
+	progress = _load_armado_progress(so.name)
+	if not _armado_has_activity(progress):
+		return items, False
+
+	by_code = {cstr(row.item_code): row for row in (so.items or [])}
+	max_by_key = {}
+	rewritten = []
+	for raw in items or []:
+		if not isinstance(raw, dict):
+			continue
+		item = dict(raw)
+		code = cstr(item.get("item_code") or "").strip()
+		row = by_code.get(code)
+		if row is not None:
+			incoming_uom = cstr(item.get("uom") or item.get("stock_uom") or "").strip()
+			if incoming_uom and incoming_uom != cstr(getattr(row, "uom", None) or "").strip():
+				frappe.throw(
+					_("After armado, unit cannot change — only the maximum quantity in Pedidos detail.")
+				)
+			# Never rewrite UOM from Pedidos after armado (kiosk omits uom or sends same).
+			item.pop("uom", None)
+			item.pop("stock_uom", None)
+			req = item.get("requested_qty")
+			if req is None:
+				req = item.get("max_qty")
+			if req is not None:
+				# Explicit Pedidos max — keep packed SO qty on this line.
+				max_by_key[cstr(row.name)] = flt(req)
+				item["qty"] = flt(row.qty)
+			item.pop("requested_qty", None)
+			item.pop("max_qty", None)
+		rewritten.append(item)
+
+	max_changed = False
+	if max_by_key:
+		max_changed = bool(_admin_revise_armado_max_qtys(so.name, max_by_key))
+	return rewritten, max_changed
+
+
 @frappe.whitelist()
 def update_guest_preorder_items(preorder_name, items, additional_discount_amount=0):
 	"""
@@ -9531,6 +9647,9 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 	Draft (docstatus=0) and submitted (docstatus=1) orders both edit in place —
 	same name, no cancel/amend. Archivado is only via explicit archive
 	(``cancel_guest_preorder`` / CSV Eliminar), not line edits.
+
+	After armado activity: qty edits revise the armado **maximum** (denominator),
+	not the unit / packed qty — sheet becomes Armado (cambios).
 
 	Returns the updated preorder detail (same ``preorder_name``).
 	"""
@@ -9554,6 +9673,8 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 	if not items:
 		frappe.throw(_("Items list cannot be empty"))
 
+	items, _max_changed = _armado_rewrite_items_for_admin_max(so, items)
+
 	# Draft + submitted: edit in place. Keep operator rate/qty/uom (WEIGHT) —
 	# do not re-price from rules. Submitted needs update-after-submit bypass.
 	measured_tw = _measured_total_weights_from_items(items)
@@ -9567,6 +9688,7 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 	so.reload()
 	_requeue_seller_amend_review(so.name, reason="seller_amend_items")
 	# Pedidos table edit after armado → drop Preparado so Armado shows it under Para armar.
+	# (Max-only revises already force-reopened inside _admin_revise_armado_max_qtys.)
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
 			_reopen_changed_preparado,
@@ -16382,6 +16504,24 @@ CUSTOM_CATALOG_MAP_FIELDS = (
 	"image_url",
 )
 
+# SilkOS Migrar → Export products CSV (product_manager.export_rows). Identity map.
+SISTEM_CATALOG_COLUMN_MAP = {
+	"item_code": "item_code",
+	"item_name": "item_name",
+	"item_group": "item_group",
+	"brand": "brand",
+	"barcode": "barcode",
+	"stock_uom": "stock_uom",
+	"pack_qty": "pack_qty",
+	"pack_size": "pack_size",
+	"unit": "unit",
+	"price": "price",
+	"cost_price": "cost_price",
+	"status": "status",
+	"tags": "tags",
+	"image_url": "image_url",
+}
+
 # Case-insensitive header aliases used to auto-guess a custom map.
 # Includes Migrar → Export headers so export → import round-trips without remapping.
 _CUSTOM_FIELD_ALIASES = {
@@ -16714,6 +16854,14 @@ def _parse_custom_catalog_csv(csv_text, column_map=None):
 		column_map = _guess_column_map(headers)
 	parsed, total, headers = _parse_mapped_catalog_csv(csv_text, column_map)
 	return parsed, total, headers, column_map
+
+
+def _parse_sistem_catalog_csv(csv_text):
+	"""SilkOS Migrar export format — fixed headers, no column remapping UI."""
+	parsed, total, headers = _parse_mapped_catalog_csv(
+		csv_text, dict(SISTEM_CATALOG_COLUMN_MAP)
+	)
+	return parsed, total, headers, dict(SISTEM_CATALOG_COLUMN_MAP)
 
 
 def _ensure_price_list(price_list_name):
@@ -17138,15 +17286,19 @@ def get_catalog_csv_column_guide():
 def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None):
 	"""Preview parsed CSV rows.
 
+	source="sistem": Migrar → Export products CSV (fixed headers).
 	source="mingsheng": stable column indexes (header names ignored).
 	source="airtable": fixed Airtable Productos headers.
 	source="custom": real header row + column_map (logical field → CSV header).
 	"""
 	headers = []
 	resolved_map = None
-	if source == "airtable":
+	src = cstr(source or "mingsheng").strip().lower() or "mingsheng"
+	if src == "airtable":
 		parsed_rows, total_rows = _parse_airtable_catalog_csv(csv_text)
-	elif source == "custom":
+	elif src == "sistem":
+		parsed_rows, total_rows, headers, resolved_map = _parse_sistem_catalog_csv(csv_text)
+	elif src == "custom":
 		parsed_rows, total_rows, headers, resolved_map = _parse_custom_catalog_csv(
 			csv_text, column_map
 		)
@@ -17160,12 +17312,13 @@ def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None):
 		"valid_rows": len(valid_rows),
 		"invalid_rows": len(invalid_rows),
 		"preview": parsed_rows[:25],
-		"guide": CATALOG_CSV_COLUMN_GUIDE if source == "mingsheng" else None,
+		"guide": CATALOG_CSV_COLUMN_GUIDE if src == "mingsheng" else None,
 	}
-	if source == "custom":
+	if src in ("custom", "sistem"):
 		out["headers"] = headers
 		out["column_map"] = resolved_map or {}
-		out["mappable_fields"] = list(CUSTOM_CATALOG_MAP_FIELDS)
+		if src == "custom":
+			out["mappable_fields"] = list(CUSTOM_CATALOG_MAP_FIELDS)
 	return out
 
 
@@ -17192,6 +17345,7 @@ def import_catalog_csv_products(
 ):
 	"""
 	Create/update Item + Item Price records from catalog CSV (permissive).
+	source="sistem": Migrar → Export products CSV (fixed headers / round-trip).
 	source="mingsheng" (default): CSV header text is ignored, only stable
 	column order is used. source="airtable": a real header row (TAG/Producto/
 	Clase/Efectivo/Transferencia/...) is read by name. Efectivo writes to
@@ -17226,19 +17380,25 @@ def import_catalog_csv_products(
 	# (Param kept for dirty clients / old MCP callers; non-truthy values are ignored.)
 	reject_on_error = 1
 	resolved_map = {}
-	if source in ("airtable", "custom"):
+	src = cstr(source or "mingsheng").strip().lower() or "mingsheng"
+	source = src
+	if src in ("airtable", "custom", "sistem"):
 		# Dirty clients may send null/"" — keep catalog + payment lists usable.
 		price_list = (cstr(price_list) or "").strip() or "Standard Selling"
 		cash_price_list = (cstr(cash_price_list) or "").strip() or "Efectivo"
 		transfer_price_list = (cstr(transfer_price_list) or "").strip()
-		if source == "airtable" and not transfer_price_list:
+		if src == "airtable" and not transfer_price_list:
 			transfer_price_list = "Transferencia"
 		_ensure_price_list(price_list)
 		_ensure_price_list(cash_price_list)
 		if transfer_price_list:
 			_ensure_price_list(transfer_price_list)
-		if source == "airtable":
+		if src == "airtable":
 			parsed_rows, total_rows = _parse_airtable_catalog_csv(csv_text)
+		elif src == "sistem":
+			parsed_rows, total_rows, _headers, resolved_map = _parse_sistem_catalog_csv(
+				csv_text
+			)
 		else:
 			parsed_rows, total_rows, _headers, resolved_map = _parse_custom_catalog_csv(
 				csv_text, column_map
@@ -17660,7 +17820,7 @@ def import_catalog_csv_products(
 
 			# Primary catalog / POS price:
 			# - airtable: Efectivo (cash_price) → price_list (+ cash_price_list)
-			# - mingsheng / custom: price column → price_list (+ optional transfer list)
+			# - sistem / mingsheng / custom: price column → price_list (+ optional transfer list)
 			if source == "airtable":
 				# Transferencia only lands on the payment-method list.
 				if transfer_price_list and flt(row.get("price")) > 0:

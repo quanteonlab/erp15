@@ -1687,7 +1687,10 @@ def suite_5_9_master_data():
             frappe.db.commit()
 
     def check_consulta_mints_client_pin_when_opted_in():
-        """Catalog “Crear cuenta” → send_client_pin=1 mints a portal PIN on Consulta."""
+        """Catalog “Crear cuenta” → send_client_pin=1 mints a portal PIN on Consulta.
+
+        PIN must resolve immediately (Lead stamped in-request, not only via side effects).
+        """
         so_name = None
         phone = f"+54911{frappe.generate_hash(length=8)}"
         # Keep E.164-ish length; digits only after country.
@@ -1711,7 +1714,17 @@ def suite_5_9_master_data():
             so_name = out.get("preorder_name") or out.get("name")
             assert so_name, out
             access = out.get("client_access") or {}
-            assert access.get("pin"), access
+            pin = cstr(access.get("pin") or "").strip()
+            assert pin, access
+            from erpnext.erpnext_integrations.ecommerce_api.client_access_api import (
+                resolve_client_access_pin,
+            )
+
+            ident = resolve_client_access_pin(pin)
+            assert isinstance(ident, dict) and ident.get("ok"), ident
+            assert ident.get("kind") in ("client", "lead") or ident.get("lead") or ident.get(
+                "customer"
+            ), ident
         finally:
             if so_name and frappe.db.exists("Sales Order", so_name):
                 frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
@@ -3229,6 +3242,62 @@ def suite_5_11_pos_session():
                 isinstance(ev, dict) and (ev.get("before") or ev.get("after"))
                 for ev in events
             ), "expected before/after on at least one progress event"
+            # Pedidos admin: qty edit after armado revises max (denominator), not packed/unit.
+            so_packed = frappe.get_doc("Sales Order", so_name)
+            packed0 = flt(so_packed.items[0].qty)
+            uom0 = cstr(so_packed.items[0].uom)
+            code0 = so_packed.items[0].item_code
+            admin_items = [
+                {
+                    "item_code": r.item_code,
+                    "qty": flt(r.qty),
+                    "rate": flt(r.rate),
+                    "uom": cstr(r.uom),
+                    "requested_qty": 9 if r.item_code == code0 else None,
+                }
+                for r in so_packed.items
+            ]
+            for row in admin_items:
+                if row["item_code"] == code0:
+                    row["requested_qty"] = 9
+            detail_max = api.update_guest_preorder_items(so_name, admin_items)
+            assert detail_max.get("display_status") == "Armado (cambios)", detail_max.get(
+                "display_status"
+            )
+            so_after_max = frappe.get_doc("Sales Order", so_name)
+            assert flt(so_after_max.items[0].qty) == packed0, (
+                f"packed qty must stay {packed0}, got {so_after_max.items[0].qty}"
+            )
+            assert cstr(so_after_max.items[0].uom) == uom0, so_after_max.items[0].uom
+            pub_max = oka._armado_progress_public(so_name) or {}
+            by_max = {l["line_key"]: l for l in pub_max.get("lines") or []}
+            line0 = next(i for i in so_after_max.items if i.item_code == code0)
+            assert abs(flt(by_max[line0.name]["ordered_qty"]) - 9) < 0.001, by_max.get(line0.name)
+            assert abs(flt(by_max[line0.name].get("requested_qty")) - 9) < 0.001, by_max.get(
+                line0.name
+            )
+            # UOM change after armado must be rejected.
+            try:
+                api.update_guest_preorder_items(
+                    so_name,
+                    [
+                        {
+                            "item_code": code0,
+                            "qty": packed0,
+                            "rate": 10,
+                            "uom": "Kg" if uom0 != "Kg" else "Nos",
+                        }
+                    ]
+                    + [
+                        {"item_code": r.item_code, "qty": flt(r.qty), "rate": flt(r.rate)}
+                        for r in so_after_max.items
+                        if r.item_code != code0
+                    ],
+                )
+                assert False, "UOM change after armado must fail"
+            except Exception as exc:
+                msg = cstr(exc).lower()
+                assert "unit" in msg or "unidad" in msg or "maximum" in msg or "máximo" in msg or "armado" in msg, msg
             # Regression: scheduled MAT departure_time alone must NOT lock weight revision.
             # Only In Transit / Completed means the truck left / finished.
             from erpnext.erpnext_integrations.ecommerce_api import api as eapi

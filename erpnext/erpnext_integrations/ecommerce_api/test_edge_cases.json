@@ -893,6 +893,29 @@
       "expect": "ok"
     },
     {
+      "id": "preview_catalog_csv_sistem_export_headers",
+      "source": "regression",
+      "bug": "source=sistem reads Migrar export headers by fixed map (no remapping UI); dirty source aliases ok",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.preview_catalog_csv_import",
+      "args": {
+        "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-SIST-1,Sistem Row,Products,,456,Nos,1,1,Kg,12,4,En Stock,,\n",
+        "source": "sistem",
+        "column_map": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "preview_catalog_csv_sistem_null_source_dirty",
+      "source": "regression",
+      "bug": "preview_catalog_csv_import with null/empty source must not TypeError (falls back to mingsheng)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.preview_catalog_csv_import",
+      "args": {
+        "csv_text": "",
+        "source": null
+      },
+      "expect": "ok"
+    },
+    {
       "id": "import_catalog_csv_always_rejects_bad_row",
       "source": "regression",
       "bug": "Even without reject_on_error flag, a bad row must abort the whole file (strict default)",
@@ -2209,6 +2232,20 @@
         "send_client_pin": 1
       },
       "expect": "no_500"
+    },
+    {
+      "id": "create_guest_preorder_send_client_pin_mints_and_stamps_lead",
+      "source": "regression",
+      "bug": "Crear cuenta: send_client_pin=1 with AR phone must return client_access.pin and stamp Lead so resolve works before side effects",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [],
+        "guest_notes": "edge create account mint pin",
+        "guest_name": "Edge Create Account",
+        "guest_phone": "+5491177001122",
+        "send_client_pin": 1
+      },
+      "expect": "ok"
     },
     {
       "id": "create_guest_preorder_empty_no_notes",
@@ -9928,6 +9965,69 @@
         "allow_no_mat": 1
       },
       "expect": "no_500"
+    },
+    {
+      "id": "update_guest_preorder_items_armado_max_dirty",
+      "source": "regression",
+      "bug": "After armado, Pedidos qty edit revises max (requested_qty) not unit; dirty requested_qty/null items stay controlled",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_guest_preorder_items",
+      "args": {
+        "preorder_name": null,
+        "items": [
+          {
+            "item_code": null,
+            "qty": "",
+            "requested_qty": "undefined",
+            "uom": null
+          }
+        ],
+        "additional_discount_amount": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "set_guest_preorder_status_clear_armado_dirty",
+      "source": "regression",
+      "bug": "Armado→Orden with clear_armado dirty flags stays controlled (lose-armado modal path)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.set_guest_preorder_status",
+      "args": {
+        "preorder_name": null,
+        "target_status": "Orden",
+        "clear_armado": "undefined",
+        "source": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "tms_publish_trip_null_name",
+      "source": "regression",
+      "bug": "publish_trip with null/empty name is controlled ValidationError (assign auto-publishes; no separate Publicar UI)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.publish_trip",
+      "args": {
+        "trip_name": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "tms_publish_trip_dirty_name",
+      "source": "regression",
+      "bug": "publish_trip with dirty trip_name string is controlled error, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.publish_trip",
+      "args": {
+        "trip_name": "undefined"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "tms_remove_stops_null_trip",
+      "source": "regression",
+      "bug": "remove_stops_from_trip allows Draft/Scheduled reassign; null trip stays controlled",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.remove_stops_from_trip",
+      "args": {
+        "trip_name": null,
+        "delivery_note_names": null
+      },
+      "expect": "fail"
     }
   ]
 }
