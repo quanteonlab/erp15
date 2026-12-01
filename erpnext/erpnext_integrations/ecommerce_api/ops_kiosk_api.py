@@ -1739,11 +1739,14 @@ def _truthy_flag(raw) -> bool:
 
 @frappe.whitelist(allow_guest=True)
 def resolve_armado_ean13(code=None):
-	"""Map a scanned armado/caja EAN-13 → Sales Order name (any pipeline stage).
+	"""Map a scanned armado/caja EAN-13 → Sales Order (+ customer / remito for review).
 
 	Caja labels are printed at Empaque (Preparado+). Lookup must not be Orden-only.
 	"""
-	from erpnext.erpnext_integrations.ecommerce_api.api import _display_status_from_row
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_delivery_note_for_sales_order,
+		_display_status_from_row,
+	)
 
 	code = str(code or "").strip()
 	if not is_armado_ean13(code):
@@ -1756,7 +1759,16 @@ def resolve_armado_ean13(code=None):
 			"docstatus": ["in", [0, 1]],
 			"modified": [">=", frappe.utils.add_days(today(), -180)],
 		},
-		fields=["name", "docstatus", "status", "grand_total", "advance_paid"],
+		fields=[
+			"name",
+			"docstatus",
+			"status",
+			"grand_total",
+			"advance_paid",
+			"customer",
+			"customer_name",
+			"delivery_date",
+		],
 		order_by="modified desc",
 		limit_page_length=2500,
 		ignore_permissions=True,
@@ -1767,11 +1779,16 @@ def resolve_armado_ean13(code=None):
 		disp = _display_status_from_row(
 			row.docstatus, row.status, row.grand_total, row.advance_paid
 		)
+		dn = _delivery_note_for_sales_order(row.name)
 		return {
 			"ok": True,
 			"match": row.name,
 			"ean13": code,
 			"display_status": disp,
+			"customer": row.customer,
+			"customer_name": row.customer_name or row.customer,
+			"delivery_date": str(row.delivery_date or "")[:10] or None,
+			"delivery_note": dn,
 		}
 	return {"ok": False, "match": None, "ean13": code}
 

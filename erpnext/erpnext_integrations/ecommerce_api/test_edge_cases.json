@@ -8099,6 +8099,41 @@
       "bug": "issue_preorder_invoice file_b64/file_name nullish strings must not 500 before name validation"
     },
     {
+      "id": "sales_invoice_remarks_is_borrador_null",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._sales_invoice_remarks_is_borrador",
+      "args": {
+        "remarks": null
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "borrador remark detect null is falsey not 500"
+    },
+    {
+      "id": "billed_qty_by_so_detail_null_so",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._billed_qty_by_so_detail",
+      "args": {
+        "sales_order": null,
+        "exclude_borrador": "1"
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "billed qty map null SO + exclude_borrador must return empty dict"
+    },
+    {
+      "id": "treasury_so_sale_mode_white_wins",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._so_sale_mode",
+      "args": {
+        "so_name": "",
+        "si_remarks": {
+          "SI-BLACK": "sale_mode:BLACK | is_borrador:1",
+          "SI-WHITE": "sale_mode:WHITE | invoice_mode:factura_a | upgraded_from_borrador:1"
+        }
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "after borrador→factura upgrade, WHITE must win so cobros move to Cuenta A"
+    },
+    {
       "id": "get_preorder_invoice_settings_ok",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.get_preorder_invoice_settings",
       "args": {},
@@ -9728,6 +9763,19 @@
       },
       "source": "regression",
       "bug": "Retail product EAN (not 290…) must not resolve as an armado order"
+    },
+    {
+      "id": "resolve_armado_ean13_empty_string",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.resolve_armado_ean13",
+      "args": {
+        "code": ""
+      },
+      "expect": {
+        "ok": false,
+        "match": null
+      },
+      "source": "regression",
+      "bug": "Empty EAN from driver Solicitar entrega must return controlled miss (not 500)"
     },
     {
       "id": "create_guest_preorder_client_pin_null",

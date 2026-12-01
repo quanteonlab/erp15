@@ -483,11 +483,20 @@ def _daily_mop_rows(company: str | None, start, end, kind: str, sip=None) -> lis
 
 
 def _so_sale_mode(so_name: str, si_remarks: dict[str, str] | None = None) -> str:
-	"""Infer WHITE/BLACK for a pedido from linked SI remarks (if any)."""
+	"""Infer WHITE/BLACK for a pedido from linked SI remarks (if any).
+
+	WHITE wins when both exist — Borrador→Factura upgrade moves cobros B→A
+	without recording a new payment.
+	"""
+	modes = set()
 	for rem in (si_remarks or {}).values():
 		mode = _sale_mode_from_remarks(rem)
 		if mode:
-			return mode
+			modes.add(mode)
+	if "WHITE" in modes:
+		return "WHITE"
+	if "BLACK" in modes:
+		return "BLACK"
 	return ""
 
 
@@ -496,7 +505,8 @@ def _pe_so_cobro_rows(company: str | None, start, end) -> list[dict]:
 
 	Dated by PE posting_date so today's delivery collect shows today — not on the
 	old SO transaction_date. Routes WHITE→A / BLACK→B when SI remarks carry
-	sale_mode; else MoP (cash→A, card/transfer→B).
+	sale_mode (WHITE wins after Borrador→Factura upgrade so the same cobro moves
+	B→A with no new Payment Entry); else MoP (cash→A, card/transfer→B).
 	"""
 	co_sql, values = _company_clause("pe", company)
 	values.update({"start": start, "end": end})

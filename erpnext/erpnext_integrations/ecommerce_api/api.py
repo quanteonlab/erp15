@@ -12758,32 +12758,73 @@ def _submitted_sales_invoices_for_sales_order(sales_order):
 	return [cstr(r[0]) for r in (rows or []) if r and r[0]]
 
 
-def _billed_qty_by_so_detail(sales_order) -> dict:
-	"""Map Sales Order Item name → billed qty from submitted Sales Invoices."""
+def _sales_invoice_remarks_is_borrador(remarks) -> bool:
+	"""True when SI remarks stamp Cuenta B / Borrador (BLACK), not Factura A/B/C."""
+	raw = cstr(remarks or "").lower()
+	if not raw:
+		return False
+	if "sale_mode:black" in raw or "invoice_mode:negro" in raw:
+		return True
+	if "is_borrador:1" in raw:
+		return True
+	return False
+
+
+def _sales_invoice_is_borrador(si_name) -> bool:
+	name = cstr(si_name or "").strip()
+	if not name or not frappe.db.exists("Sales Invoice", name):
+		return False
+	return _sales_invoice_remarks_is_borrador(
+		frappe.db.get_value("Sales Invoice", name, "remarks")
+	)
+
+
+def _billed_qty_by_so_detail(sales_order, exclude_borrador=False) -> dict:
+	"""Map Sales Order Item name → billed qty from submitted Sales Invoices.
+
+	``exclude_borrador=True`` skips BLACK / Borrador SIs so Factura A/B/C can
+	upgrade the same qty after an informal draft invoice.
+	"""
 	so = cstr(sales_order or "").strip()
 	if not so:
 		return {}
 	rows = frappe.db.sql(
 		"""
-		SELECT sii.so_detail, SUM(sii.qty)
+		SELECT sii.so_detail, sii.qty, si.remarks
 		FROM `tabSales Invoice Item` sii
 		INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
 		WHERE sii.sales_order = %s AND si.docstatus = 1 AND IFNULL(sii.so_detail, '') != ''
-		GROUP BY sii.so_detail
 		""",
 		(so,),
 	)
-	return {cstr(r[0]): flt(r[1]) for r in (rows or []) if r and r[0]}
+	out = {}
+	for r in rows or []:
+		if not r or not r[0]:
+			continue
+		if exclude_borrador and _sales_invoice_remarks_is_borrador(r[2]):
+			continue
+		key = cstr(r[0])
+		out[key] = flt(out.get(key) or 0) + flt(r[1])
+	return out
 
 
 def _preorder_invoice_lines(so) -> list:
-	"""Ordered / billed / remaining lines for multi-invoice UI."""
-	billed = _billed_qty_by_so_detail(so.name)
+	"""Ordered / billed / remaining lines for multi-invoice UI.
+
+	``remaining_qty`` / ``draft_remaining_qty``: not yet on any SI (incl. Borrador).
+	``formal_remaining_qty``: not yet on a Factura A/B/C (Borrador does not consume).
+	"""
+	billed = _billed_qty_by_so_detail(so.name, exclude_borrador=False)
+	formal_billed = _billed_qty_by_so_detail(so.name, exclude_borrador=True)
 	out = []
 	for it in so.get("items") or []:
 		ordered = flt(it.qty)
 		billed_qty = flt(billed.get(it.name) or 0)
-		remaining = max(0.0, ordered - billed_qty)
+		formal_billed_qty = flt(formal_billed.get(it.name) or 0)
+		draft_remaining = max(0.0, ordered - billed_qty)
+		formal_remaining = max(0.0, ordered - formal_billed_qty)
+		# UI / completa default: allow formal upgrade after Borrador.
+		remaining = max(draft_remaining, formal_remaining)
 		rate = flt(it.rate)
 		out.append(
 			{
@@ -12792,6 +12833,9 @@ def _preorder_invoice_lines(so) -> list:
 				"item_name": it.item_name or it.item_code,
 				"qty": ordered,
 				"billed_qty": billed_qty,
+				"formal_billed_qty": formal_billed_qty,
+				"draft_remaining_qty": draft_remaining,
+				"formal_remaining_qty": formal_remaining,
 				"remaining_qty": remaining,
 				"rate": rate,
 				"amount": flt(it.amount),
@@ -13187,26 +13231,266 @@ def _apply_partial_lines_to_si(si, lines: list):
 		pass
 
 
+def _dn_detail_by_so_detail(sales_order, delivery_note=None) -> dict:
+	"""Map SO item name → DN item name for SI links."""
+	so_name = cstr(sales_order or "").strip()
+	dn_name = cstr(delivery_note or "").strip() or _delivery_note_for_sales_order(so_name)
+	if not so_name or not dn_name:
+		return {}
+	rows = frappe.get_all(
+		"Delivery Note Item",
+		filters={"parent": dn_name, "against_sales_order": so_name},
+		fields=["name", "so_detail"],
+		ignore_permissions=True,
+	)
+	out = {}
+	for r in rows or []:
+		detail = cstr(r.get("so_detail") or "").strip()
+		if detail:
+			out[detail] = cstr(r.get("name") or "").strip()
+	return out
+
+
+def _build_preorder_sales_invoice(so, lines):
+	"""Create a draft SI from SO lines — used to upgrade Borrador → Factura A/B/C.
+
+	Stock ``make_sales_invoice`` refuses when DN/SO qty is already billed by a
+	BLACK SI; formal invoices still need those lines.
+	"""
+	if not lines:
+		frappe.throw(_("Select at least one line with qty > 0"))
+	dn = _delivery_note_for_sales_order(so.name)
+	dn_by_so = _dn_detail_by_so_detail(so.name, dn)
+	by_detail = {}
+	by_code = {}
+	for row in lines:
+		qty = flt(row.get("qty"))
+		if qty <= 0:
+			continue
+		detail = cstr(row.get("so_detail") or "").strip()
+		code = cstr(row.get("item_code") or "").strip()
+		if detail:
+			by_detail[detail] = by_detail.get(detail, 0) + qty
+		elif code:
+			by_code[code] = by_code.get(code, 0) + qty
+
+	si = frappe.new_doc("Sales Invoice")
+	si.flags.ignore_permissions = True
+	si.customer = so.customer
+	si.company = so.company
+	si.currency = so.currency
+	si.selling_price_list = getattr(so, "selling_price_list", None)
+	si.conversion_rate = getattr(so, "conversion_rate", None) or 1
+	si.set_warehouse = getattr(so, "set_warehouse", None)
+	si.ignore_pricing_rule = 1
+	if hasattr(si, "update_stock"):
+		si.update_stock = 0
+	if hasattr(si, "is_pos"):
+		si.is_pos = 0
+
+	for it in so.get("items") or []:
+		detail = cstr(it.name)
+		code = cstr(it.item_code)
+		want = None
+		if detail in by_detail:
+			want = by_detail.pop(detail)
+		elif code in by_code:
+			want = by_code.pop(code)
+		if want is None:
+			continue
+		row = {
+			"item_code": it.item_code,
+			"item_name": it.item_name,
+			"description": getattr(it, "description", None) or it.item_name,
+			"qty": want,
+			"uom": it.uom,
+			"stock_uom": getattr(it, "stock_uom", None) or it.uom,
+			"conversion_factor": getattr(it, "conversion_factor", None) or 1,
+			"rate": flt(it.rate),
+			"sales_order": so.name,
+			"so_detail": it.name,
+		}
+		dn_detail = dn_by_so.get(detail)
+		if dn and dn_detail:
+			row["delivery_note"] = dn
+			row["dn_detail"] = dn_detail
+		si.append("items", row)
+
+	if by_detail or by_code:
+		missing = list(by_detail.keys()) + list(by_code.keys())
+		frappe.throw(_("No Sales Order lines for: {0}").format(", ".join(missing[:8])))
+	if not si.get("items"):
+		frappe.throw(_("No invoice lines left after selection"))
+	si.run_method("set_missing_values")
+	try:
+		si.calculate_taxes_and_totals()
+	except Exception:
+		pass
+	return si
+
+
+def _make_si_from_dn_or_so(so):
+	"""Stock mapper — throws when DN/SO qty is already fully billed."""
+	dn = _delivery_note_for_sales_order(so.name)
+	if dn:
+		from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
+
+		return make_sales_invoice(dn)
+	from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
+
+	return make_sales_invoice(so.name)
+
+
+def _borrador_si_names_for_so(sales_order) -> list:
+	"""Submitted Borrador (BLACK) Sales Invoices linked to this SO."""
+	so = cstr(sales_order or "").strip()
+	if not so:
+		return []
+	names = _sales_invoices_for_sales_order(so)
+	return [n for n in names if _sales_invoice_is_borrador(n)]
+
+
+def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
+	"""Credit overlapping Borrador SIs — upgrade, not a second cobro.
+
+	No Payment Entry is created. Existing SO cobros stay; treasury routes them
+	to Cuenta A once WHITE is present. Credit notes clear the BLACK receivable
+	so the customer is not double-invoiced.
+	"""
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+	want_by_detail = {}
+	for row in lines or []:
+		detail = cstr(row.get("so_detail") or "").strip()
+		qty = flt(row.get("qty"))
+		if detail and qty > 0:
+			want_by_detail[detail] = want_by_detail.get(detail, 0) + qty
+	if not want_by_detail:
+		return []
+
+	credited = []
+	white_name = cstr(getattr(white_si, "name", None) or "")
+	for bor_name in _borrador_si_names_for_so(so.name):
+		frappe.flags.ignore_permissions = True
+		try:
+			bor = frappe.get_doc("Sales Invoice", bor_name)
+		finally:
+			frappe.flags.ignore_permissions = False
+		if cint(bor.docstatus) != 1 or cint(getattr(bor, "is_return", 0) or 0):
+			continue
+		overlap = False
+		for it in bor.get("items") or []:
+			if cstr(getattr(it, "so_detail", None) or "") in want_by_detail:
+				overlap = True
+				break
+		if not overlap:
+			continue
+		try:
+			cn = make_return_doc("Sales Invoice", bor_name)
+			cn.flags.ignore_permissions = True
+			keep = []
+			for it in list(cn.get("items") or []):
+				detail = cstr(getattr(it, "so_detail", None) or "").strip()
+				want = flt(want_by_detail.get(detail) or 0)
+				if want <= 0:
+					continue
+				# Return docs use negative qty; cap to upgraded amount.
+				max_ret = abs(flt(it.qty))
+				ret_qty = min(max_ret, want)
+				if ret_qty <= 1e-9:
+					continue
+				it.qty = -ret_qty
+				want_by_detail[detail] = max(0.0, want - ret_qty)
+				keep.append(it)
+			if not keep:
+				continue
+			cn.set("items", keep)
+			prev = cstr(getattr(cn, "remarks", None) or "")
+			tag = f"upgrade_credit_for:{white_name} | upgraded_from_borrador:1 | no_new_payment:1"
+			cn.remarks = f"{prev} | {tag}".strip(" |") if prev else tag
+			if cn.get("payments"):
+				cn.set("payments", [])
+			if hasattr(cn, "is_pos"):
+				cn.is_pos = 0
+			cn.run_method("calculate_taxes_and_totals")
+			cn.insert(ignore_permissions=True)
+			cn.submit()
+			credited.append(cn.name)
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"Borrador credit after upgrade failed for {bor_name} → {white_name}",
+			)
+	if credited:
+		frappe.db.commit()
+	return credited
+
+
 def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment_pct=None):
 	"""Build + submit SI from SO (prefer DN when present).
 
 	``lines`` optional: [{so_detail|item_code, qty}] for partial invoicing.
 	``adjustment_pct``: +surcharge / −discount (user convention); None → settings default for mode.
+
+	Factura A/B/C may upgrade qty already billed on a Borrador (BLACK) SI — stock
+	``make_sales_invoice`` rejects that, so we build the SI from SO lines instead.
+	Upgrade does **not** record a new payment: allocates existing SO advances, credits
+	the Borrador receivable, and treasury moves cobros B→A via WHITE preference.
 	"""
-	dn = _delivery_note_for_sales_order(so.name)
-	if dn:
-		from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
-
-		si = make_sales_invoice(dn)
-	else:
-		from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
-
-		si = make_sales_invoice(so.name)
-
-	if lines is not None:
-		_apply_partial_lines_to_si(si, lines)
-
 	mode_u = _normalize_invoice_mode(mode) or "negro"
+	fiscal = mode_u in ("factura_a", "factura_b", "factura_c")
+
+	si = None
+	if lines is None:
+		# Caller must resolve lines first for upgrade path; keep mapper for full issue.
+		lines = _resolve_preorder_issue_lines(so, None, mode=mode_u)
+
+	draft_map = _billed_qty_by_so_detail(so.name, exclude_borrador=False)
+	formal_map = _billed_qty_by_so_detail(so.name, exclude_borrador=True)
+	needs_upgrade = False
+	if fiscal:
+		for row in lines or []:
+			detail = cstr(row.get("so_detail") or "").strip()
+			if not detail:
+				continue
+			ordered = 0.0
+			for it in so.get("items") or []:
+				if cstr(it.name) == detail:
+					ordered = flt(it.qty)
+					break
+			draft_left = max(0.0, ordered - flt(draft_map.get(detail) or 0))
+			formal_left = max(0.0, ordered - flt(formal_map.get(detail) or 0))
+			want = flt(row.get("qty"))
+			if want > draft_left + 1e-9 and want <= formal_left + 1e-9:
+				needs_upgrade = True
+				break
+
+	built_after_reject = False
+	if not needs_upgrade:
+		try:
+			si = _make_si_from_dn_or_so(so)
+			if lines is not None:
+				_apply_partial_lines_to_si(si, lines)
+		except Exception as e:
+			msg = cstr(e)
+			if not (
+				fiscal
+				and (
+					"already been Invoiced" in msg
+					or "already been invoiced" in msg.lower()
+					or "Invoiced/Returned" in msg
+				)
+			):
+				raise
+			si = None
+			built_after_reject = True
+
+	if si is None:
+		si = _build_preorder_sales_invoice(so, lines)
+		built_after_reject = built_after_reject or needs_upgrade
+
+	is_upgrade = bool(fiscal and (needs_upgrade or built_after_reject) and _borrador_si_names_for_so(so.name))
+
 	if adjustment_pct is None:
 		adj = _adj_pct_for_mode(mode_u)
 	else:
@@ -13221,6 +13505,8 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		f"sale_mode:{sale_mode} | invoice_mode:{mode_u} | is_borrador:{is_borrador}"
 		f" | adj_pct:{adj}"
 	)
+	if is_upgrade:
+		tag = f"{tag} | upgraded_from_borrador:1 | no_new_payment:1"
 	if sale_mode == "BLACK":
 		try:
 			from erpnext.erpnext_integrations.ecommerce_api.tax_api import (
@@ -13234,14 +13520,31 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		except Exception:
 			tag = f"{tag} | iva_inclusive_rate:21"
 	si.remarks = f"{prev} | {tag}".strip(" |") if prev else tag
+	# Never record a cobro on the SI itself (upgrade or borrador paper).
+	if si.get("payments"):
+		si.set("payments", [])
 	if hasattr(si, "is_pos"):
 		si.is_pos = 0
+	if is_upgrade and hasattr(si, "allocate_advances_automatically"):
+		si.allocate_advances_automatically = 1
+	try:
+		# Reuse pedido Payment Entries already on the SO — no new PE.
+		si.set_advances()
+	except Exception:
+		pass
 	si.insert(ignore_permissions=True)
 	si.flags.ignore_permissions = True
 	si.submit()
 	frappe.db.commit()
+
+	credited = []
+	if is_upgrade:
+		credited = _settle_borrador_after_formal_upgrade(so, si, lines)
+
 	# Stash for callers (issue_preorder_invoice response).
 	si.flags.invoice_adj_pct = adj
+	si.flags.upgraded_from_borrador = 1 if is_upgrade else 0
+	si.flags.borrador_credit_notes = credited
 	return si
 
 
@@ -13313,16 +13616,28 @@ def get_preorder_invoice_state(preorder_name=None):
 		si_names = list(si_names) + [latest]
 
 	lines = _preorder_invoice_lines(so)
-	remaining_lines = [r for r in lines if flt(r.get("remaining_qty")) > 1e-9]
+	# Keep Facturar open while formal qty remains (Borrador → Factura A upgrade).
+	remaining_lines = [
+		r
+		for r in lines
+		if flt(r.get("formal_remaining_qty")) > 1e-9 or flt(r.get("draft_remaining_qty")) > 1e-9
+	]
 	remaining_amount = sum(flt(r.get("remaining_amount")) for r in remaining_lines)
 	has_si = bool(si_names) or bool(latest)
+	has_formal_si = any(not _sales_invoice_is_borrador(n) for n in (si_names or []) if n)
+	if latest and not _sales_invoice_is_borrador(latest):
+		has_formal_si = True
 	external_done = cstr(rec.get("source") or "").strip() == "external" and bool(rec.get("invoiced"))
-	fully = (not remaining_lines and has_si) or external_done or (
-		bool(rec.get("invoiced")) and not bool(rec.get("partial")) and has_si and not remaining_lines
+	formal_left = any(flt(r.get("formal_remaining_qty")) > 1e-9 for r in lines)
+	draft_left = any(flt(r.get("draft_remaining_qty")) > 1e-9 for r in lines)
+	# Fully done only when formal qty is exhausted (or external mark) — Borrador alone is not enough.
+	fully = (not formal_left and has_formal_si) or external_done or (
+		bool(rec.get("invoiced"))
+		and not bool(rec.get("partial"))
+		and has_formal_si
+		and not formal_left
+		and not draft_left
 	)
-	# Legacy single-SI mark without line tracking → treat as fully invoiced.
-	if bool(rec.get("invoiced")) and not bool(rec.get("partial")) and has_si and not remaining_lines:
-		fully = True
 	if bool(rec.get("invoiced")) and not bool(rec.get("partial")) and has_si and remaining_lines:
 		# Record said fully but qty remains (data drift) — prefer qty truth.
 		fully = False
@@ -13418,17 +13733,32 @@ def get_preorder_invoice_state(preorder_name=None):
 	}
 
 
-def _resolve_preorder_issue_lines(so, items):
+def _avail_qty_for_invoice_mode(row, mode) -> float:
+	"""Borrador consumes draft remaining; Factura A/B/C can upgrade past BLACK."""
+	mode_u = _normalize_invoice_mode(mode) or "negro"
+	if mode_u in ("factura_a", "factura_b", "factura_c"):
+		return flt(row.get("formal_remaining_qty"))
+	return flt(row.get("draft_remaining_qty"))
+
+
+def _resolve_preorder_issue_lines(so, items, mode=None):
 	"""Build [{so_detail, item_code, qty}] from optional items arg; None → all remaining."""
+	mode_u = _normalize_invoice_mode(mode) or "negro"
 	lines_all = _preorder_invoice_lines(so)
-	remaining = [r for r in lines_all if flt(r.get("remaining_qty")) > 1e-9]
+	remaining = []
+	for r in lines_all:
+		avail = _avail_qty_for_invoice_mode(r, mode_u)
+		r = dict(r)
+		r["_avail_qty"] = avail
+		if avail > 1e-9:
+			remaining.append(r)
 	if not remaining:
 		frappe.throw(_("Nothing left to invoice on this Sales Order"))
 
 	parsed = _parse_invoice_lines_arg(items)
 	if parsed is None:
 		return [
-			{"so_detail": r["so_detail"], "item_code": r["item_code"], "qty": r["remaining_qty"]}
+			{"so_detail": r["so_detail"], "item_code": r["item_code"], "qty": r["_avail_qty"]}
 			for r in remaining
 		]
 
@@ -13454,7 +13784,7 @@ def _resolve_preorder_issue_lines(so, items):
 			target = cands[0] if cands else None
 		if not target:
 			frappe.throw(_("No remaining qty for item {0}").format(detail or code or "?"))
-		max_qty = flt(target.get("remaining_qty"))
+		max_qty = flt(target.get("_avail_qty"))
 		if qty > max_qty + 1e-9:
 			frappe.throw(
 				_("Qty {0} exceeds remaining {1} for {2}").format(
@@ -13462,7 +13792,7 @@ def _resolve_preorder_issue_lines(so, items):
 				)
 			)
 		# Consume so the same line cannot be over-allocated in one payload.
-		target["remaining_qty"] = max_qty - qty
+		target["_avail_qty"] = max_qty - qty
 		issue_lines.append(
 			{
 				"so_detail": target.get("so_detail"),
@@ -13514,8 +13844,6 @@ def issue_preorder_invoice(
 	if cstr(existing.get("source") or "").strip() == "external" and existing.get("invoiced"):
 		frappe.throw(_("Already invoiced externally — use reprint."))
 
-	issue_lines = _resolve_preorder_issue_lines(so, items)
-
 	mode_u = _normalize_invoice_mode(mode)
 	if not mode_u:
 		# Default: Factura A preference → factura_a, else borrador.
@@ -13525,6 +13853,8 @@ def issue_preorder_invoice(
 			mode_u = "factura_a"
 		else:
 			mode_u = "negro"
+
+	issue_lines = _resolve_preorder_issue_lines(so, items, mode=mode_u)
 
 	# Resolve adj: explicit number (incl. 0) wins; null/empty → settings default.
 	adj_arg = adjustment_pct
@@ -13628,9 +13958,12 @@ def issue_preorder_invoice(
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"archivo file failed for {si.name}")
 
-	# Refresh remaining after submit.
+	# Refresh remaining after submit — formal left means upgrade still possible.
 	lines_after = _preorder_invoice_lines(so)
-	still_remaining = any(flt(r.get("remaining_qty")) > 1e-9 for r in lines_after)
+	still_remaining = any(
+		flt(r.get("formal_remaining_qty")) > 1e-9 or flt(r.get("draft_remaining_qty")) > 1e-9
+		for r in lines_after
+	)
 	partial = still_remaining
 	fully = not still_remaining
 
@@ -13669,6 +14002,8 @@ def issue_preorder_invoice(
 	if silkos_electronic_archivo and silkos_electronic_archivo not in prev_archivos:
 		prev_archivos.append(silkos_electronic_archivo)
 
+	upgraded = cint(getattr(si.flags, "upgraded_from_borrador", 0) or 0)
+	borrador_credits = list(getattr(si.flags, "borrador_credit_notes", None) or [])
 	rec = {
 		"invoiced": fully,
 		"partial": partial,
@@ -13691,6 +14026,10 @@ def issue_preorder_invoice(
 		"note": cstr(note or "").strip() or None,
 		"adjustment_pct": applied_adj,
 		"afip_warning": afip_result.get("warning"),
+		# Upgrade ≠ new cobro: existing SO payments stay; Cuentas moves B→A via WHITE.
+		"upgraded_from_borrador": upgraded,
+		"borrador_credit_notes": borrador_credits or None,
+		"no_new_payment": 1 if upgraded else 0,
 	}
 	_set_billing_record(preorder_name, rec)
 	frappe.db.commit()
@@ -13708,6 +14047,8 @@ def issue_preorder_invoice(
 		"billing_status": "partially_invoiced" if partial else "invoiced",
 		"fully_invoiced": fully,
 		"partially_invoiced": partial,
+		"upgraded_from_borrador": upgraded,
+		"borrador_credit_notes": borrador_credits,
 		"detail": detail,
 		"afip_warning": afip_result.get("warning"),
 	}

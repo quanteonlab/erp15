@@ -1380,6 +1380,8 @@ def suite_5_9_master_data():
             hit = oka.resolve_armado_ean13(oka.armado_ean13_for_order(so))
             assert hit.get("ok") is True, hit
             assert hit.get("match") == so, hit
+            assert hit.get("customer"), hit
+            assert "delivery_note" in hit, hit
 
     def check_weight_line_bills_rate_times_kg():
         """WEIGHT + peso unitario: grand_total / payment outstanding = rate × kg (not qty×rate)."""
