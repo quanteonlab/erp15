@@ -13486,10 +13486,15 @@ def issue_preorder_invoice(
 	note=None,
 	items=None,
 	adjustment_pct=None,
+	file_b64=None,
+	file_name=None,
 ):
 	"""Create+submit SI (Borrador / Factura A|B|C). ``items`` = partial lines; omit = all remaining.
 
 	``adjustment_pct`` optional override (+surcharge / −discount). Omit/null → settings default for mode.
+	``file_b64`` / ``file_name``: optional PDF from the Facturación plantilla preview (same layout
+	the user saw). When provided, Documentos stores that as the mode-titled paper and also files
+	the ERPNext desk print as ``SilkOS Electronic · {SI}``.
 	"""
 	preorder_name = cstr(preorder_name or "").strip()
 	if not preorder_name or preorder_name.lower() in ("null", "undefined", "none"):
@@ -13568,7 +13573,16 @@ def issue_preorder_invoice(
 	elif frappe.db.exists("ECommerce Print Template", tmpl_id):
 		tmpl_name = frappe.db.get_value("ECommerce Print Template", tmpl_id, "template_name")
 
+	# Coerce dirty Flutter/Next payloads — empty/"null" means no client PDF.
+	pdf_b64 = file_b64
+	if isinstance(pdf_b64, str) and pdf_b64.strip().lower() in ("", "null", "undefined", "none"):
+		pdf_b64 = None
+	pdf_name = cstr(file_name or "").strip() or None
+	if pdf_name and pdf_name.lower() in ("null", "undefined", "none"):
+		pdf_name = None
+
 	archivo_meta = {}
+	silkos_electronic_meta = {}
 	try:
 		mode_label = {
 			"negro": "Borrador",
@@ -13581,6 +13595,8 @@ def issue_preorder_invoice(
 			company=si.company,
 			sales_order=preorder_name,
 			sales_invoice=si.name,
+			file_b64=pdf_b64,
+			file_name=pdf_name,
 			note=cstr(note or "").strip() or f"mode:{mode_u} | pedido:{preorder_name}",
 			kind="sales_invoice",
 			party_type="Customer",
@@ -13588,6 +13604,27 @@ def issue_preorder_invoice(
 			amount=flt(si.grand_total),
 			currency=getattr(si, "currency", None) or so.currency,
 		)
+		# Keep the ERPNext desk/print PDF under a stable Documentos name when the
+		# primary paper is the SilkOS plantilla preview the user already saw.
+		if pdf_b64:
+			try:
+				silkos_electronic_meta = _file_archivo_sales_doc(
+					title=_("SilkOS Electronic · {0}").format(si.name),
+					company=si.company,
+					sales_order=preorder_name,
+					sales_invoice=si.name,
+					note=f"silkos_electronic | mode:{mode_u} | pedido:{preorder_name}",
+					kind="sales_invoice",
+					party_type="Customer",
+					party=so.customer,
+					amount=flt(si.grand_total),
+					currency=getattr(si, "currency", None) or so.currency,
+				)
+			except Exception:
+				frappe.log_error(
+					frappe.get_traceback(),
+					f"SilkOS Electronic archivo failed for {si.name}",
+				)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"archivo file failed for {si.name}")
 
@@ -13628,6 +13665,9 @@ def issue_preorder_invoice(
 	new_archivo = archivo_meta.get("archivo_entry")
 	if new_archivo and new_archivo not in prev_archivos:
 		prev_archivos.append(new_archivo)
+	silkos_electronic_archivo = silkos_electronic_meta.get("archivo_entry")
+	if silkos_electronic_archivo and silkos_electronic_archivo not in prev_archivos:
+		prev_archivos.append(silkos_electronic_archivo)
 
 	rec = {
 		"invoiced": fully,
@@ -13640,6 +13680,9 @@ def issue_preorder_invoice(
 		"template_name": tmpl_name,
 		"archivo_entry": new_archivo or existing.get("archivo_entry"),
 		"archivo_entries": prev_archivos,
+		"silkos_electronic_archivo": silkos_electronic_archivo or existing.get(
+			"silkos_electronic_archivo"
+		),
 		"file_url": archivo_meta.get("file_url") or existing.get("file_url"),
 		"file_name": archivo_meta.get("file_name") or existing.get("file_name"),
 		"month_binder": archivo_meta.get("month_binder") or existing.get("month_binder"),
@@ -13659,6 +13702,7 @@ def issue_preorder_invoice(
 		"sales_invoice": si.name,
 		"sales_invoices": prev_invoices,
 		"archivo_entry": new_archivo,
+		"silkos_electronic_archivo": silkos_electronic_archivo,
 		"file_url": archivo_meta.get("file_url"),
 		"adjustment_pct": applied_adj,
 		"billing_status": "partially_invoiced" if partial else "invoiced",

@@ -8086,6 +8086,19 @@
       "bug": "issue_preorder_invoice null name is controlled error"
     },
     {
+      "id": "issue_preorder_invoice_nullish_file_b64",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.issue_preorder_invoice",
+      "args": {
+        "preorder_name": "",
+        "mode": "negro",
+        "file_b64": "null",
+        "file_name": "undefined"
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "issue_preorder_invoice file_b64/file_name nullish strings must not 500 before name validation"
+    },
+    {
       "id": "get_preorder_invoice_settings_ok",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.get_preorder_invoice_settings",
       "args": {},
