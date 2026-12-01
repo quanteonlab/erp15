@@ -6401,6 +6401,10 @@ def create_guest_preorder(
 	if missing:
 		frappe.throw(_("Item(s) not found: {0}").format(", ".join(missing)), frappe.ValidationError)
 
+	# Same SKU must never become two Sales Order Item rows (Armado / Pedidos show
+	# one line per product). Dirty carts or edge payloads with repeated codes merge.
+	resolved_rows = _collapse_preorder_lines_by_item_code(resolved_rows)
+
 	# Orden requires Items to submit — seed random sellable lines when the cart
 	# is empty (notes-only / dirty null items) so create→Orden never 417s.
 	# PIN-client catalog checkout must send a real cart (never seed).
@@ -7480,6 +7484,20 @@ def get_guest_preorder(preorder_name):
 	if not _is_guest_preorder_sales_order(so):
 		frappe.throw(_("Not a Guest Preorder"))
 	_require_guest_preorder_visible(so)
+	# Same SKU must never appear twice in Pedidos/Armado — heal legacy dup child rows.
+	_codes = [cstr(r.item_code) for r in (so.items or [])]
+	if len(_codes) != len(set(_codes)):
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
+				_heal_duplicate_so_item_rows,
+			)
+
+			healed = _heal_duplicate_so_item_rows(preorder_name)
+			if healed is not None:
+				so = healed
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"heal dup items on get {preorder_name}")
+			so = frappe.get_doc("Sales Order", preorder_name)
 	_repair_guest_preorder_weight_totals(so)
 
 	tag_raw = getattr(so, "remarks", None) or getattr(so, "terms", None) or ""
@@ -9719,17 +9737,98 @@ def _set_line_rate(row, rate, price_list_rate=None) -> None:
 	row.discount_amount = 0
 
 
+def _collapse_preorder_lines_by_item_code(items):
+	"""Merge payload lines that share ``item_code`` (sum qty + measured kg).
+
+	One Sales Order Item per SKU — duplicate cart/API rows must not become two
+	Armado / Pedidos lines for the same product.
+	"""
+	if not items:
+		return []
+	merged: dict[str, dict] = {}
+	order: list[str] = []
+	for raw in items:
+		if not isinstance(raw, dict):
+			continue
+		code = cstr(raw.get("item_code") or "").strip()
+		if not code:
+			continue
+		qty = flt(raw.get("qty", 1))
+		tw_raw = raw.get("total_weight")
+		tw_f = None
+		if tw_raw not in (None, ""):
+			tw_try = flt(tw_raw)
+			if tw_try > 0:
+				tw_f = tw_try
+		if code not in merged:
+			row = dict(raw)
+			row["item_code"] = code
+			row["qty"] = qty
+			if tw_f is not None:
+				row["total_weight"] = tw_f
+			elif "total_weight" in row and row.get("total_weight") in (None, "", 0, 0.0):
+				row.pop("total_weight", None)
+			merged[code] = row
+			order.append(code)
+			continue
+		hit = merged[code]
+		hit["qty"] = flt(hit.get("qty")) + qty
+		if tw_f is not None:
+			prev = hit.get("total_weight")
+			hit["total_weight"] = (flt(prev) if prev not in (None, "") else 0) + tw_f
+		if not flt(hit.get("rate")) and flt(raw.get("rate")):
+			hit["rate"] = flt(raw.get("rate"))
+		if not cstr(hit.get("uom") or hit.get("stock_uom") or "").strip():
+			uom = raw.get("uom") or raw.get("stock_uom")
+			if uom not in (None, ""):
+				hit["uom"] = uom
+	return [merged[c] for c in order]
+
+
+def _collapse_duplicate_sales_order_item_rows(so) -> dict:
+	"""Keep one child row per ``item_code``; sum qty and measured ``total_weight``.
+
+	Returns ``{removed_child_name: survivor_child_name}`` for armado progress remap.
+	Does not save — caller saves when needed.
+	"""
+	remap: dict[str, str] = {}
+	by_code: dict[str, object] = {}
+	to_remove = []
+	for row in list(so.items or []):
+		code = cstr(getattr(row, "item_code", None) or "").strip()
+		if not code:
+			continue
+		keep = by_code.get(code)
+		if keep is None:
+			by_code[code] = row
+			continue
+		keep.qty = flt(getattr(keep, "qty", 0)) + flt(getattr(row, "qty", 0))
+		tw = flt(getattr(row, "total_weight", None) or 0)
+		if tw > 0:
+			keep.total_weight = flt(getattr(keep, "total_weight", None) or 0) + tw
+		removed_name = cstr(getattr(row, "name", None) or "").strip()
+		keep_name = cstr(getattr(keep, "name", None) or "").strip()
+		if removed_name and keep_name:
+			remap[removed_name] = keep_name
+		to_remove.append(row)
+	for row in to_remove:
+		so.remove(row)
+	return remap
+
+
 def _apply_item_changes(so, items, additional_discount_amount):
 	"""Apply item list changes to a Sales Order document (not yet saved)."""
+	items = _collapse_preorder_lines_by_item_code(items)
 	new_item_map = {i["item_code"]: i for i in items}
 
-	# Remove rows not in the new list
-	so.items = [row for row in so.items if row.item_code in new_item_map]
+	# Drop SKUs not in the new list and collapse any pre-existing duplicate rows.
+	_collapse_duplicate_sales_order_item_rows(so)
+	so.items = [row for row in so.items if cstr(row.item_code) in new_item_map]
 
-	# Update existing rows
-	existing_codes = {row.item_code for row in so.items}
+	# Update existing rows (one per item_code after collapse)
+	existing_codes = {cstr(row.item_code) for row in so.items}
 	for row in so.items:
-		override = new_item_map[row.item_code]
+		override = new_item_map[cstr(row.item_code)]
 		if override.get("rate") is not None and abs(flt(override.get("rate")) - flt(row.rate)) >= 0.0001:
 			_set_line_rate(row, override.get("rate"))
 		row.qty = flt(override.get("qty", row.qty))
@@ -13122,6 +13221,18 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		f"sale_mode:{sale_mode} | invoice_mode:{mode_u} | is_borrador:{is_borrador}"
 		f" | adj_pct:{adj}"
 	)
+	if sale_mode == "BLACK":
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tax_api import (
+				get_org_tax_settings,
+				iva_inclusive_stamp_tag,
+			)
+
+			co = cstr(getattr(si, "company", None) or getattr(so, "company", None) or "")
+			b_rate = flt((get_org_tax_settings(co) or {}).get("cuenta_b_default_rate"))
+			tag = f"{tag} | {iva_inclusive_stamp_tag(b_rate)}"
+		except Exception:
+			tag = f"{tag} | iva_inclusive_rate:21"
 	si.remarks = f"{prev} | {tag}".strip(" |") if prev else tag
 	if hasattr(si, "is_pos"):
 		si.is_pos = 0
@@ -14719,6 +14830,19 @@ def create_pos_sale(
 		f" | is_return:{is_return}"
 		f" | payments:{pay_summary}"
 	)
+	# p19: freeze Cuenta B inclusive IVA rate on BLACK sales so history stays stable
+	# when the org default changes later.
+	if sale_mode == "BLACK":
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tax_api import (
+				get_org_tax_settings,
+				iva_inclusive_stamp_tag,
+			)
+
+			b_rate = flt((get_org_tax_settings(company) or {}).get("cuenta_b_default_rate"))
+			remarks_tag += f" | {iva_inclusive_stamp_tag(b_rate)}"
+		except Exception:
+			remarks_tag += " | iva_inclusive_rate:21"
 	if cash_received:
 		remarks_tag += f" | cash_received:{cash_received}"
 	if reactivated:

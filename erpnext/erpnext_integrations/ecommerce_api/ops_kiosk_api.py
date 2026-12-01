@@ -270,6 +270,115 @@ def _save_armado_progress(so_name: str, progress: dict) -> None:
 	frappe.db.commit()
 
 
+def _merge_armado_progress_line_keys(progress: dict, remap: dict) -> bool:
+	"""Fold progress for removed duplicate SO child rows into the survivor key."""
+	if not isinstance(progress, dict) or not remap:
+		return False
+	lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+	changed = False
+	for removed, survivor in remap.items():
+		removed = cstr(removed or "").strip()
+		survivor = cstr(survivor or "").strip()
+		if not removed or not survivor or removed == survivor:
+			continue
+		src = lines.get(removed) if isinstance(lines.get(removed), dict) else None
+		if not src:
+			continue
+		dst = lines.get(survivor) if isinstance(lines.get(survivor), dict) else None
+		if not isinstance(dst, dict):
+			lines[survivor] = dict(src)
+			dst = lines[survivor]
+			changed = True
+		else:
+			dst["qty"] = flt(dst.get("qty")) + flt(src.get("qty"))
+			req_a = dst.get("requested_qty")
+			req_b = src.get("requested_qty")
+			if req_a is not None or req_b is not None:
+				dst["requested_qty"] = flt(req_a or 0) + flt(req_b or 0)
+			tw_a = flt(dst.get("total_weight") or 0)
+			tw_b = flt(src.get("total_weight") or 0)
+			if tw_a or tw_b:
+				dst["total_weight"] = tw_a + tw_b
+			# Packed if either side was packed (qty already summed).
+			if src.get("packed") and not dst.get("missing"):
+				dst["packed"] = True
+			if src.get("missing") and not dst.get("packed"):
+				dst["missing"] = True
+			changed = True
+		lines.pop(removed, None)
+		changed = True
+	# Snapshot rows keyed like progress lines
+	snap = progress.get("snapshot") if isinstance(progress.get("snapshot"), list) else []
+	if snap and remap:
+		kept = []
+		by_key = {}
+		for s in snap:
+			if not isinstance(s, dict):
+				continue
+			key = cstr(s.get("key") or s.get("name") or "").strip()
+			if key in remap:
+				key = remap[key]
+				s = dict(s)
+				s["key"] = key
+				if s.get("name"):
+					s["name"] = key
+				changed = True
+			prev = by_key.get(key)
+			if prev is None:
+				by_key[key] = dict(s)
+				kept.append(key)
+				continue
+			prev["qty"] = flt(prev.get("qty")) + flt(s.get("qty"))
+			req_a = prev.get("requested_qty")
+			req_b = s.get("requested_qty")
+			if req_a is not None or req_b is not None:
+				prev["requested_qty"] = flt(req_a or 0) + flt(req_b or 0)
+			changed = True
+		progress["snapshot"] = [by_key[k] for k in kept if k in by_key]
+	progress["lines"] = lines
+	return changed
+
+
+def _heal_duplicate_so_item_rows(so_name: str):
+	"""Collapse same-SKU Sales Order Item rows + remap armado progress. Returns SO doc."""
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_calculate_guest_preorder_totals,
+		_collapse_duplicate_sales_order_item_rows,
+		_is_guest_preorder_sales_order,
+		_save_guest_preorder_so,
+	)
+
+	so_name = cstr(so_name or "").strip()
+	if not so_name or not frappe.db.exists("Sales Order", so_name):
+		return None
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", so_name)
+	codes = [cstr(r.item_code) for r in (so.items or [])]
+	if len(codes) == len(set(codes)):
+		return so
+	remap = _collapse_duplicate_sales_order_item_rows(so)
+	try:
+		_calculate_guest_preorder_totals(so)
+		if _is_guest_preorder_sales_order(so):
+			_save_guest_preorder_so(so)
+		else:
+			if cint(so.docstatus) == 1:
+				so.flags.ignore_validate_update_after_submit = True
+			so.flags.ignore_permissions = True
+			so.save(ignore_permissions=True)
+		frappe.db.commit()
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"heal duplicate SO items {so_name}")
+		frappe.flags.ignore_permissions = True
+		return frappe.get_doc("Sales Order", so_name)
+	if remap:
+		progress = _load_armado_progress(so_name)
+		if _merge_armado_progress_line_keys(progress, remap):
+			_save_armado_progress(so_name, progress)
+	frappe.flags.ignore_permissions = True
+	return frappe.get_doc("Sales Order", so_name)
+
+
 def _normalize_weight_source(raw) -> str:
 	"""``scale`` (automático / balanza) or ``manual`` (typed). Empty if unknown."""
 	s = cstr(raw or "").strip().lower()
@@ -2094,8 +2203,12 @@ def get_armado_order(preorder_name=None):
 	from erpnext.erpnext_integrations.ecommerce_api.api import get_guest_preorder
 	from erpnext.erpnext_integrations.ecommerce_api.print_templates_api import _floor_sku_locations
 
+	# Legacy orders may have two Sales Order Item rows for the same SKU (create
+	# used to append duplicates). Collapse before the sheet is rendered.
 	frappe.flags.ignore_permissions = True
-	so = frappe.get_doc("Sales Order", preorder_name)
+	so = _heal_duplicate_so_item_rows(preorder_name) or frappe.get_doc(
+		"Sales Order", preorder_name
+	)
 	detail = None
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.api import _is_guest_preorder_sales_order
@@ -2481,7 +2594,9 @@ def update_armado_items(
 	)
 
 	frappe.flags.ignore_permissions = True
-	so = frappe.get_doc("Sales Order", preorder_name)
+	so = _heal_duplicate_so_item_rows(preorder_name) or frappe.get_doc(
+		"Sales Order", preorder_name
+	)
 	_require_armado_not_in_route(preorder_name, identity)
 	disp_before = _display_status(so)
 	base_before = "Completado" if str(disp_before).startswith("Completado") else disp_before
@@ -2492,6 +2607,11 @@ def update_armado_items(
 	requested_seed = {r["key"]: flt(r["qty"]) for r in _so_armado_rows(so)}
 
 	if has_items:
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			_collapse_preorder_lines_by_item_code,
+		)
+
+		items = _collapse_preorder_lines_by_item_code(items)
 		if _is_guest_preorder_sales_order(so):
 			update_guest_preorder_items(preorder_name, items)
 		else:

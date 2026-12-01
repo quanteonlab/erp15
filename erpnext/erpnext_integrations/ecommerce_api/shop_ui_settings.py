@@ -625,6 +625,38 @@ def rename_company_transfer_info(old_company: str, new_company: str) -> None:
 	_save_raw(_normalize_bundle(current))
 
 
+def _normalize_taxes(raw) -> dict:
+	"""Country-org IVA profile (p19). Kept opaque here; tax_api normalizes rates."""
+	src = raw if isinstance(raw, dict) else {}
+	by_company = {}
+	incoming = src.get("byCompany") if isinstance(src.get("byCompany"), dict) else {}
+	for company, row in incoming.items():
+		name = str(company or "").strip()
+		if not name or not isinstance(row, dict):
+			continue
+		by_company[name[:140]] = {
+			"tax_profile": str(row.get("tax_profile") or "AR").strip().upper()[:8] or "AR",
+			"tax_regime": str(row.get("tax_regime") or "responsable_inscripto").strip().lower()[:40],
+			"inclusive_prices": 1 if row.get("inclusive_prices") in (1, True, "1", "true") else 0,
+			"cuenta_b_default_rate": row.get("cuenta_b_default_rate", 21),
+			"compras_default_rate": row.get("compras_default_rate", 21),
+			"cuenta_a_force_tax": 1 if row.get("cuenta_a_force_tax") in (1, True, "1", "true") else 0,
+		}
+	out = {"byCompany": by_company}
+	# Legacy site-wide keys (pre-byCompany) — keep if present and no byCompany yet.
+	for key in (
+		"tax_profile",
+		"tax_regime",
+		"inclusive_prices",
+		"cuenta_b_default_rate",
+		"compras_default_rate",
+		"cuenta_a_force_tax",
+	):
+		if key in src and key not in ("byCompany",):
+			out[key] = src[key]
+	return out
+
+
 def _normalize_bundle(data: dict | None) -> dict:
 	src = data if isinstance(data, dict) else {}
 	return {
@@ -635,6 +667,7 @@ def _normalize_bundle(data: dict | None) -> dict:
 		"locale": _normalize_locale(src.get("locale")),
 		"printers": _normalize_printers(src.get("printers")),
 		"payments": _normalize_payments(src.get("payments")),
+		"taxes": _normalize_taxes(src.get("taxes")),
 	}
 
 
@@ -724,6 +757,16 @@ def save_shop_ui_settings(settings=None):
 					**((current.get("payments") or {}).get("byCompany") or {}),
 					**((incoming.get("payments") or {}).get("byCompany") or {}),
 				}
+			}
+		),
+		"taxes": _normalize_taxes(
+			{
+				**(current.get("taxes") or {}),
+				**(incoming.get("taxes") or {}),
+				"byCompany": {
+					**((current.get("taxes") or {}).get("byCompany") or {}),
+					**((incoming.get("taxes") or {}).get("byCompany") or {}),
+				},
 			}
 		),
 		"opsKiosk": {

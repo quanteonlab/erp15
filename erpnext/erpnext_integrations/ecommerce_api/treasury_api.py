@@ -1,7 +1,11 @@
 """i056 — two-bucket treasury ledger (Cuenta A / Cuenta B).
 
-Auto rows are derived on read (cierres, tarjeta, transferencia MoP, paid
-pedidos/compras). A↔B transfers are stored on Treasury Ledger Entry.
+Cuenta A ≈ WHITE / facturación; Cuenta B ≈ BLACK / borrador (POS sale_mode),
+with MoP fallback (cash→A, card/transfer→B) when sale_mode is missing.
+
+Auto rows are derived on read: POS day totals, Payment Entry cobros on
+pedidos (incl. partial / delivery), leftover fully-paid SOs, paid compras.
+A↔B transfers / overrides live on Treasury Ledger Entry.
 """
 
 from __future__ import annotations
@@ -10,7 +14,7 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, flt, getdate, nowdate
+from frappe.utils import add_days, cint, cstr, flt, getdate, nowdate
 
 from erpnext.erpnext_integrations.ecommerce_api.company_context import resolve_company
 from erpnext.erpnext_integrations.ecommerce_api.ops_kv import idempotent_request
@@ -93,8 +97,32 @@ def _mop_kind(name: str | None) -> str:
 	return "other"
 
 
+def _sale_mode_from_remarks(remarks: str | None) -> str:
+	"""WHITE / BLACK from SI remarks tags (POS + factura vs borrador)."""
+	s = (remarks or "").upper()
+	if "SALE_MODE:BLACK" in s or "IS_BORRADOR:1" in s:
+		return "BLACK"
+	if "SALE_MODE:WHITE" in s:
+		return "WHITE"
+	return ""
+
+
 def _account_for_mop(kind: str) -> str:
+	"""Fallback when sale_mode is unknown: cash → A, card/transfer/other → B."""
 	return "A" if kind == "cash" else "B"
+
+
+def _account_for_flow(sale_mode: str | None = None, mop: str | None = None) -> str:
+	"""Cuenta A = WHITE / facturación; Cuenta B = BLACK / borrador / no factura.
+
+	Matches POS «Cuenta A/B» toggles. MoP only used when sale_mode is missing.
+	"""
+	mode = (sale_mode or "").strip().upper()
+	if mode == "BLACK":
+		return "B"
+	if mode == "WHITE":
+		return "A"
+	return _account_for_mop(mop or "other")
 
 
 def _company(company=None) -> str:
@@ -268,10 +296,6 @@ def _pos_label(mop: str, day) -> str:
 	return f"{POS_LABEL.get(mop, 'POS')} {d.day:02d}/{d.month:02d}/{d.year}"
 
 
-def _pos_day_key(mop: str, day) -> str:
-	return f"pos:{mop}:{day}"
-
-
 def _pos_invoices(company: str | None, start, end) -> list[dict]:
 	co_sql, values = _company_clause("si", company)
 	values.update(
@@ -384,6 +408,7 @@ def _pos_sale_slices(company: str | None, start, end) -> list[dict]:
 		parts = slices.get(inv.name) or {}
 		if not parts:
 			parts = {"cash": flt(inv.grand_total)}
+		sale_mode = _sale_mode_from_remarks(inv.remarks)
 		for mop, amt in parts.items():
 			if mop not in POS_MOPS or abs(amt) < PAID_EPS:
 				continue
@@ -395,6 +420,7 @@ def _pos_sale_slices(company: str | None, start, end) -> list[dict]:
 					"customer": inv.customer,
 					"customer_name": (inv.customer_name or inv.customer or "").strip(),
 					"mop": mop,
+					"sale_mode": sale_mode,
 					"amount": flt(amt, 2),
 					"warehouse": inv.warehouse or "",
 				}
@@ -402,33 +428,47 @@ def _pos_sale_slices(company: str | None, start, end) -> list[dict]:
 	return out
 
 
+def _pos_day_key(mop: str, day, account: str | None = None) -> str:
+	base = f"pos:{mop}:{day}"
+	acc = _code(account) if account else ""
+	return f"{base}:{acc}" if acc else base
+
+
 def _pos_day_rows(company: str | None, start, end) -> list[dict]:
-	"""One POS CASH/CARD/TRANSFER row per date, minus split sales."""
+	"""POS CASH/CARD/TRANSFER rows per date × Cuenta (WHITE→A / BLACK→B)."""
 	co = company or ""
 	splits = _pos_split_map(co) if co else {}
-	by_day: dict[tuple[str, str], float] = defaultdict(float)
-	inv_by_day: dict[tuple[str, str], list] = defaultdict(list)
+	by_day: dict[tuple[str, str, str], float] = defaultdict(float)
+	inv_by_day: dict[tuple[str, str, str], list] = defaultdict(list)
+	modes_by_day: dict[tuple[str, str, str], set[str]] = defaultdict(set)
 	for s in _pos_sale_slices(company, start, end):
 		if s["invoice"] in splits:
 			continue
-		by_day[(s["mop"], s["date"])] += s["amount"]
-		inv_by_day[(s["mop"], s["date"])].append(("Sales Invoice", s["invoice"], s["amount"]))
+		mode = (s.get("sale_mode") or "").strip().upper()
+		acc = _account_for_flow(mode, s["mop"])
+		key = (s["mop"], s["date"], acc)
+		by_day[key] += s["amount"]
+		inv_by_day[key].append(("Sales Invoice", s["invoice"], s["amount"]))
+		if mode:
+			modes_by_day[key].add(mode)
 	out = []
-	for (mop, day), amt in by_day.items():
+	for (mop, day, acc), amt in by_day.items():
 		if abs(amt) < PAID_EPS:
 			continue
+		modes = sorted(modes_by_day.get((mop, day, acc)) or [])
+		mode_note = "+".join(modes) if modes else "auto"
 		row = _row(
-			account=_account_for_mop(mop),
+			account=acc,
 			date=day,
 			kind=POS_KIND[mop],
 			amount=amt,
 			label=_pos_label(mop, day),
-			source_key=_pos_day_key(mop, day),
+			source_key=_pos_day_key(mop, day, acc),
 			ref_doctype="Sales Invoice",
 			ref_name=None,
-			note=mop,
+			note=f"{mop}|{mode_note}",
 		)
-		row["_slices"] = inv_by_day[(mop, day)]
+		row["_slices"] = inv_by_day[(mop, day, acc)]
 		out.append(row)
 	return out
 
@@ -442,7 +482,131 @@ def _daily_mop_rows(company: str | None, start, end, kind: str, sip=None) -> lis
 	return [r for r in _pos_day_rows(company, start, end) if r["kind"] == want]
 
 
+def _so_sale_mode(so_name: str, si_remarks: dict[str, str] | None = None) -> str:
+	"""Infer WHITE/BLACK for a pedido from linked SI remarks (if any)."""
+	for rem in (si_remarks or {}).values():
+		mode = _sale_mode_from_remarks(rem)
+		if mode:
+			return mode
+	return ""
+
+
+def _pe_so_cobro_rows(company: str | None, start, end) -> list[dict]:
+	"""Payment Entry Receive → Sales Order cobros (incl. partial / delivery).
+
+	Dated by PE posting_date so today's delivery collect shows today — not on the
+	old SO transaction_date. Routes WHITE→A / BLACK→B when SI remarks carry
+	sale_mode; else MoP (cash→A, card/transfer→B).
+	"""
+	co_sql, values = _company_clause("pe", company)
+	values.update({"start": start, "end": end})
+	refs = frappe.db.sql(
+		f"""
+		SELECT
+			pe.name AS pe_name,
+			pe.posting_date AS posting_date,
+			pe.mode_of_payment AS mop,
+			pe.party_name AS party_name,
+			per.reference_name AS so_name,
+			per.allocated_amount AS amount
+		FROM `tabPayment Entry` pe
+		INNER JOIN `tabPayment Entry Reference` per ON per.parent = pe.name
+		WHERE pe.docstatus = 1
+		  AND pe.payment_type = 'Receive'
+		  AND per.reference_doctype = 'Sales Order'
+		  AND pe.posting_date BETWEEN %(start)s AND %(end)s
+		  AND {co_sql}
+		  AND ABS(IFNULL(per.allocated_amount, 0)) >= {PAID_EPS}
+		ORDER BY pe.posting_date ASC, pe.name ASC
+		""",
+		values,
+		as_dict=True,
+	)
+	if not refs:
+		return []
+
+	so_names = list({r.so_name for r in refs if r.so_name})
+	so_meta: dict[str, dict] = {}
+	if so_names:
+		for so in frappe.get_all(
+			"Sales Order",
+			filters={"name": ["in", so_names]},
+			fields=["name", "customer_name"],
+			ignore_permissions=True,
+			limit_page_length=5000,
+		) or []:
+			so_meta[so.name] = so
+
+	so_to_si: dict[str, set[str]] = defaultdict(set)
+	for r in frappe.get_all(
+		"Sales Invoice Item",
+		filters={"sales_order": ["in", so_names], "docstatus": 1},
+		fields=["sales_order", "parent"],
+		ignore_permissions=True,
+		limit_page_length=20000,
+	) or []:
+		if r.parent:
+			so_to_si[r.sales_order].add(r.parent)
+	all_si = list({n for names in so_to_si.values() for n in names})
+	si_remarks: dict[str, str] = {}
+	if all_si:
+		for si in frappe.get_all(
+			"Sales Invoice",
+			filters={"name": ["in", all_si], "docstatus": 1},
+			fields=["name", "remarks"],
+			ignore_permissions=True,
+			limit_page_length=20000,
+		) or []:
+			si_remarks[si.name] = si.remarks or ""
+
+	out = []
+	for r in refs:
+		so_name = r.so_name
+		# Skip cobros whose SI is walk-in POS (already in daily POS rows).
+		si_names = list(so_to_si.get(so_name) or [])
+		if si_names and all("pos_session:" in si_remarks.get(n, "") for n in si_names):
+			continue
+		amt = flt(r.amount, 2)
+		if abs(amt) < PAID_EPS:
+			continue
+		mop = _mop_kind(r.mop)
+		if mop not in POS_MOPS:
+			mop = "cash"
+		mode = _so_sale_mode(
+			so_name,
+			{n: si_remarks[n] for n in si_names if n in si_remarks},
+		)
+		meta = so_meta.get(so_name) or {}
+		label = (meta.get("customer_name") or r.party_name or so_name or "").strip() or so_name
+		row = _row(
+			account=_account_for_flow(mode, mop),
+			date=str(r.posting_date),
+			kind="pedido",
+			amount=amt,
+			label=label,
+			source_key=f"pe:{r.pe_name}:{so_name}",
+			ref_doctype="Payment Entry",
+			ref_name=r.pe_name,
+			note=f"{mop}|{mode or '—'}",
+		)
+		row["_slices"] = [("Sales Order", so_name, amt), ("Payment Entry", r.pe_name, amt)]
+		out.append(row)
+	return out
+
+
 def _so_paid_rows(company: str | None, start, end) -> list[dict]:
+	"""Legacy full-pay SO rows — only when no PE cobro covers the order yet.
+
+	Kept for advance_paid bumps without a Payment Entry (rare). Prefer
+	``_pe_so_cobro_rows`` for real cobros.
+	"""
+	covered_so = {
+		x[1]
+		for s in _pe_so_cobro_rows(company, getdate("2000-01-01"), end)
+		for x in (s.get("_slices") or [])
+		if x[0] == "Sales Order"
+	}
+
 	filters: dict = {
 		"docstatus": 1,
 		"status": ["not in", ["Cancelled", "Closed", "On Hold"]],
@@ -497,6 +661,8 @@ def _so_paid_rows(company: str | None, start, end) -> list[dict]:
 
 	out = []
 	for so in orders:
+		if so.name in covered_so:
+			continue
 		si_names = list(so_to_si.get(so.name) or [])
 		paid = flt(so.per_billed) >= 99.99 or flt(so.advance_paid) + PAID_EPS >= flt(so.grand_total)
 		if si_names:
@@ -504,7 +670,6 @@ def _so_paid_rows(company: str | None, start, end) -> list[dict]:
 			paid = (paid or not open_si) and not open_si
 		if not paid:
 			continue
-		# Skip walk-in POS invoices tagged to a cash session (already in cierre/tarjeta).
 		if si_names and all("pos_session:" in remarks.get(n, "") for n in si_names):
 			continue
 		slices: dict[str, float] = defaultdict(float)
@@ -515,11 +680,12 @@ def _so_paid_rows(company: str | None, start, end) -> list[dict]:
 			slices["cash"] = flt(so.grand_total)
 		day = so.transaction_date
 		label = (so.customer_name or so.name or "").strip() or so.name
+		mode = _so_sale_mode(so.name, {n: remarks[n] for n in si_names if n in remarks})
 		for mop_kind, amt in slices.items():
 			if abs(amt) < PAID_EPS:
 				continue
 			row = _row(
-				account=_account_for_mop(mop_kind),
+				account=_account_for_flow(mode, mop_kind),
 				date=day,
 				kind="pedido",
 				amount=amt,
@@ -527,6 +693,7 @@ def _so_paid_rows(company: str | None, start, end) -> list[dict]:
 				source_key=f"so:{so.name}:{mop_kind}",
 				ref_doctype="Sales Order",
 				ref_name=so.name,
+				note=f"{mop_kind}|{mode or '—'}",
 			)
 			row["_slices"] = [("Sales Order", so.name, amt)]
 			out.append(row)
@@ -687,14 +854,95 @@ def _stored_rows(company: str, start, end) -> list[dict]:
 	return out
 
 
-def _attach_tax(rows: list[dict], company: str) -> list[dict]:
-	"""Split each row's amount into ``net`` + ``tax`` (the IVA contained in it).
+def _tax_override_scope(company: str) -> str:
+	return f"ops.treasury.tax::{company}"
 
-	Tax follows the sign of the amount: IVA cobrado on sales (+), IVA pagado on purchases (−). A row's tax is the
-	document's tax share of each payment slice. ``tax_known`` is False when nothing taxable could be determined
-	(no tax assigned to the items, or a manual movement) so the UI shows "—" rather than a fake 0.
+
+def _load_tax_overrides(company: str) -> dict[str, dict]:
+	"""Manual IVA overrides keyed by treasury ``source_key`` (a cobrar / compras)."""
+	scope = _tax_override_scope(company)
+	if not company or not frappe.db.exists("Table Extra Schema", scope):
+		return {}
+	try:
+		frappe.flags.ignore_permissions = True
+		doc = frappe.get_doc("Table Extra Schema", scope)
+		data = frappe.parse_json(doc.columns_json or "{}") or {}
+	except Exception:
+		return {}
+	rows = data.get("overrides") if isinstance(data, dict) else None
+	if not isinstance(rows, dict):
+		return {}
+	out = {}
+	for key, val in rows.items():
+		k = _as_str(key)
+		if not k or not isinstance(val, dict):
+			continue
+		out[k] = val
+	return out
+
+
+def _save_tax_overrides(company: str, overrides: dict) -> None:
+	scope = _tax_override_scope(company)
+	payload = frappe.as_json({"overrides": overrides or {}})
+	frappe.flags.ignore_permissions = True
+	if frappe.db.exists("Table Extra Schema", scope):
+		doc = frappe.get_doc("Table Extra Schema", scope)
+		doc.columns_json = payload
+		doc.save(ignore_permissions=True)
+	else:
+		doc = frappe.get_doc(
+			{"doctype": "Table Extra Schema", "scope": scope, "columns_json": payload}
+		)
+		doc.insert(ignore_permissions=True)
+	frappe.db.commit()
+
+
+def _apply_override_tax(amount: float, ov: dict) -> dict:
+	from erpnext.erpnext_integrations.ecommerce_api.tax_api import inclusive_tax
+
+	amt = flt(amount)
+	if ov.get("tax_amount") is not None and cstr(ov.get("tax_amount")).strip() != "":
+		tax = flt(ov.get("tax_amount"))
+		# Keep tax sign aligned with the paid amount.
+		if amt < 0 and tax > 0:
+			tax = -abs(tax)
+		elif amt > 0 and tax < 0:
+			tax = abs(tax)
+		tax = flt(tax, 2)
+		return {
+			"tax": tax,
+			"net": flt(amt - tax, 2),
+			"tax_known": True,
+			"tax_rate": ov.get("tax_rate"),
+			"tax_override": True,
+			"tax_source": "manual",
+		}
+	rate = flt(ov.get("tax_rate"))
+	split = inclusive_tax(amt, rate)
+	return {
+		"tax": split["tax"],
+		"net": split["net"],
+		"tax_known": True,
+		"tax_rate": split["rate"],
+		"tax_override": True,
+		"tax_source": "manual",
+	}
+
+
+def _attach_tax(rows: list[dict], company: str) -> list[dict]:
+	"""Split each row's amount into ``net`` + ``tax`` (IVA contained in the paid amount).
+
+	Order (p19): manual override → document/item/stamp via ``implied_doc_tax`` →
+	compras default (kind=compra) → Cuenta B profile default → unknown (Cuenta A quiet).
 	"""
-	from erpnext.erpnext_integrations.ecommerce_api.tax_api import implied_doc_tax
+	from erpnext.erpnext_integrations.ecommerce_api.tax_api import (
+		get_org_tax_settings,
+		implied_doc_tax,
+		inclusive_tax,
+	)
+
+	profile = get_org_tax_settings(company)
+	overrides = _load_tax_overrides(company)
 
 	wanted: dict[str, set] = defaultdict(set)
 	for r in rows:
@@ -707,19 +955,67 @@ def _attach_tax(rows: list[dict], company: str) -> list[dict]:
 		except Exception:
 			frappe.log_error(title=f"treasury tax {dt}")
 			docs[dt] = {}
+
+	b_rate = flt(profile.get("cuenta_b_default_rate"))
+	compra_rate = flt(profile.get("compras_default_rate"))
+
 	for r in rows:
-		tax, known = 0.0, False
+		amount = flt(r.get("amount"))
+		key = _as_str(r.get("source_key"))
+		ov = overrides.get(key) if key else None
+		if ov:
+			r.update(_apply_override_tax(amount, ov))
+			r.pop("_slices", None)
+			continue
+
+		tax, known, rate_used, source = 0.0, False, None, None
 		for dt, name, amt in r.pop("_slices", None) or []:
 			info = (docs.get(dt) or {}).get(name)
-			if not info or not info["known"]:
+			if not info or not info.get("known"):
 				continue
 			known = True
 			total = flt(info["total"])
 			share = (flt(amt) / total) if abs(total) > 1e-9 else 0.0
 			tax += flt(info["tax"]) * share
-		r["tax"] = flt(tax, 2)
-		r["net"] = flt(flt(r.get("amount")) - tax, 2)
-		r["tax_known"] = known
+			if info.get("rate") is not None:
+				rate_used = info.get("rate")
+			source = info.get("source") or source
+		if known:
+			r["tax"] = flt(tax, 2)
+			r["net"] = flt(amount - tax, 2)
+			r["tax_known"] = True
+			r["tax_rate"] = rate_used
+			r["tax_override"] = False
+			r["tax_source"] = source or "document"
+			continue
+
+		kind = _as_str(r.get("kind"))
+		account = _as_str(r.get("account")).upper()
+		if kind == "compra":
+			split = inclusive_tax(amount, compra_rate)
+			r["tax"] = split["tax"]
+			r["net"] = split["net"]
+			r["tax_known"] = True
+			r["tax_rate"] = split["rate"]
+			r["tax_override"] = False
+			r["tax_source"] = "profile"
+			continue
+		if account == "B" and kind in GANANCIAS_KINDS:
+			split = inclusive_tax(amount, b_rate)
+			r["tax"] = split["tax"]
+			r["net"] = split["net"]
+			r["tax_known"] = True
+			r["tax_rate"] = split["rate"]
+			r["tax_override"] = False
+			r["tax_source"] = "profile"
+			continue
+
+		r["tax"] = 0.0
+		r["net"] = flt(amount, 2)
+		r["tax_known"] = False
+		r["tax_rate"] = None
+		r["tax_override"] = False
+		r["tax_source"] = None
 	return rows
 
 
@@ -742,6 +1038,7 @@ def _auto_rows(company: str | None, start, end) -> list[dict]:
 	out: list[dict] = []
 	for label, fn in (
 		("pos", lambda: _pos_day_rows(company, start, end)),
+		("pedido_pe", lambda: _pe_so_cobro_rows(company, start, end)),
 		("pedido", lambda: _so_paid_rows(company, start, end)),
 		("compra", lambda: _po_paid_rows(company, start, end)),
 	):
@@ -946,6 +1243,59 @@ def transfer_treasury(from_code=None, to_code=None, amount=None, date=None, note
 		"date": str(day),
 		"entries": created,
 	}
+
+
+@frappe.whitelist(allow_guest=True)
+@idempotent_request
+def set_treasury_row_tax(
+	source_key=None, tax_rate=None, tax_amount=None, clear=None, company=None
+):
+	"""Override IVA on a Cuenta row (a cobrar / compras / POS day). Clear → profile default.
+
+	``tax_rate`` preferred (inclusive back-calc). ``tax_amount`` absolute tax in the
+	same sign convention as the row amount. Does not change cash ``amount``.
+	"""
+	co = _require_company(company)
+	key = _as_str(source_key)
+	if not key:
+		frappe.throw(_("source_key is required"), frappe.ValidationError)
+	if key.startswith("xfer:") or key.startswith("opening:"):
+		frappe.throw(_("Cannot set tax on a transfer or opening row"), frappe.ValidationError)
+
+	overrides = _load_tax_overrides(co)
+	rate_empty = tax_rate is None or cstr(tax_rate).strip().lower() in (
+		"",
+		"null",
+		"undefined",
+		"none",
+	)
+	amt_empty = tax_amount is None or cstr(tax_amount).strip().lower() in (
+		"",
+		"null",
+		"undefined",
+		"none",
+	)
+	if cint(clear) == 1 or (rate_empty and amt_empty):
+		overrides.pop(key, None)
+		_save_tax_overrides(co, overrides)
+		return {"ok": True, "source_key": key, "cleared": True}
+
+	entry: dict = {"tax_source": "manual"}
+	if not rate_empty:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tax_api import _clean_rate
+
+			entry["tax_rate"] = _clean_rate(tax_rate)
+		except Exception:
+			frappe.throw(_("Tax rate must be between 0 and 100"), frappe.ValidationError)
+	if not amt_empty:
+		try:
+			entry["tax_amount"] = flt(tax_amount)
+		except Exception:
+			frappe.throw(_("Invalid tax amount"), frappe.ValidationError)
+	overrides[key] = entry
+	_save_tax_overrides(co, overrides)
+	return {"ok": True, "source_key": key, "override": entry, "cleared": False}
 
 
 @frappe.whitelist(allow_guest=True)

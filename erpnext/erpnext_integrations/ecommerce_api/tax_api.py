@@ -14,6 +14,9 @@ Reads use ``ignore_permissions=True`` (API-key user). Writes need an acting staf
 
 from __future__ import annotations
 
+import json
+import re
+
 import frappe
 from frappe import _
 from frappe.utils import cint, cstr, flt, today
@@ -35,9 +38,127 @@ AR_CATALOG: tuple[dict, ...] = (
 	{"title": "Exento", "rate": 0.0, "kind": "exento"},
 	{"title": "No gravado", "rate": 0.0, "kind": "no_gravado"},
 )
-CATALOGS = {"AR": AR_CATALOG}
+UY_CATALOG: tuple[dict, ...] = (
+	{"title": "IVA 22%", "rate": 22.0, "kind": "iva"},
+	{"title": "IVA 10%", "rate": 10.0, "kind": "iva"},
+	{"title": "IVA 0%", "rate": 0.0, "kind": "iva"},
+	{"title": "Exento", "rate": 0.0, "kind": "exento"},
+)
+CL_CATALOG: tuple[dict, ...] = (
+	{"title": "IVA 19%", "rate": 19.0, "kind": "iva"},
+	{"title": "IVA 0%", "rate": 0.0, "kind": "iva"},
+	{"title": "Exento", "rate": 0.0, "kind": "exento"},
+)
+PY_CATALOG: tuple[dict, ...] = (
+	{"title": "IVA 10%", "rate": 10.0, "kind": "iva"},
+	{"title": "IVA 5%", "rate": 5.0, "kind": "iva"},
+	{"title": "Exento", "rate": 0.0, "kind": "exento"},
+)
+BO_CATALOG: tuple[dict, ...] = (
+	{"title": "IVA 13%", "rate": 13.0, "kind": "iva"},
+	{"title": "Exento", "rate": 0.0, "kind": "exento"},
+)
+PE_CATALOG: tuple[dict, ...] = (
+	{"title": "IGV 18%", "rate": 18.0, "kind": "iva"},
+	{"title": "IGV 0%", "rate": 0.0, "kind": "iva"},
+	{"title": "Exento", "rate": 0.0, "kind": "exento"},
+)
+CO_CATALOG: tuple[dict, ...] = (
+	{"title": "IVA 19%", "rate": 19.0, "kind": "iva"},
+	{"title": "IVA 5%", "rate": 5.0, "kind": "iva"},
+	{"title": "IVA 0%", "rate": 0.0, "kind": "iva"},
+	{"title": "Exento", "rate": 0.0, "kind": "exento"},
+)
+BR_CATALOG: tuple[dict, ...] = (
+	{"title": "Manual", "rate": 0.0, "kind": "other"},
+)
+
+CATALOGS = {
+	"AR": AR_CATALOG,
+	"UY": UY_CATALOG,
+	"CL": CL_CATALOG,
+	"PY": PY_CATALOG,
+	"BO": BO_CATALOG,
+	"PE": PE_CATALOG,
+	"CO": CO_CATALOG,
+	"BR": BR_CATALOG,
+}
 DEFAULT_COUNTRY = "AR"
-_CATALOG_KIND = {c["title"]: c["kind"] for c in AR_CATALOG}
+
+# Country-org defaults for Cuentas B / compras (inclusive back-calc). See p19.
+COUNTRY_PROFILES: dict[str, dict] = {
+	"AR": {
+		"tax_profile": "AR",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 21.0,
+		"compras_default_rate": 21.0,
+		"cuenta_a_force_tax": False,
+	},
+	"UY": {
+		"tax_profile": "UY",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 22.0,
+		"compras_default_rate": 22.0,
+		"cuenta_a_force_tax": False,
+	},
+	"CL": {
+		"tax_profile": "CL",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 19.0,
+		"compras_default_rate": 19.0,
+		"cuenta_a_force_tax": False,
+	},
+	"PY": {
+		"tax_profile": "PY",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 10.0,
+		"compras_default_rate": 10.0,
+		"cuenta_a_force_tax": False,
+	},
+	"BO": {
+		"tax_profile": "BO",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 13.0,
+		"compras_default_rate": 13.0,
+		"cuenta_a_force_tax": False,
+	},
+	"PE": {
+		"tax_profile": "PE",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 18.0,
+		"compras_default_rate": 18.0,
+		"cuenta_a_force_tax": False,
+	},
+	"CO": {
+		"tax_profile": "CO",
+		"tax_regime": "responsable_inscripto",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 19.0,
+		"compras_default_rate": 19.0,
+		"cuenta_a_force_tax": False,
+	},
+	"BR": {
+		"tax_profile": "BR",
+		"tax_regime": "manual",
+		"inclusive_prices": True,
+		"cuenta_b_default_rate": 0.0,
+		"compras_default_rate": 0.0,
+		"cuenta_a_force_tax": False,
+	},
+}
+REGIME_OVERRIDES = {
+	"monotributo": {"cuenta_b_default_rate": 0.0, "compras_default_rate": 0.0},
+	"exento": {"cuenta_b_default_rate": 0.0, "compras_default_rate": 0.0},
+}
+_CATALOG_KIND = {c["title"]: c["kind"] for pack in CATALOGS.values() for c in pack}
+_IVA_STAMP_RE = re.compile(r"iva_inclusive_rate\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+TAX_SETTINGS_SCOPE = "settings.shop_ui"  # same store as shop_ui; nested key ``taxes``
 
 
 def _company(company=None) -> str:
@@ -69,6 +190,147 @@ def _clean_rate(raw) -> float:
 	if rate < 0 or rate > 100:
 		frappe.throw(_("Tax rate must be between 0 and 100"), frappe.ValidationError)
 	return round(rate, 4)
+
+
+def inclusive_tax(amount, rate) -> dict:
+	"""Split a paid (tax-inclusive) amount: ``tax = amount × r/(100+r)``, ``net = amount − tax``.
+
+	Sign of ``tax`` follows ``amount`` (sales +, purchases −). Rate 0 → tax 0, known split.
+	"""
+	amt = flt(amount)
+	r = flt(rate)
+	if r < 0:
+		r = 0.0
+	if r > 100:
+		r = 100.0
+	if abs(amt) < 1e-12 or r <= 0:
+		return {"tax": 0.0, "net": flt(amt, 2), "rate": r}
+	tax = amt * r / (100.0 + r)
+	tax = flt(tax, 2)
+	return {"tax": tax, "net": flt(amt - tax, 2), "rate": r}
+
+
+def parse_iva_inclusive_rate(remarks) -> float | None:
+	"""Read ``iva_inclusive_rate:21`` stamp from document remarks (None if absent)."""
+	m = _IVA_STAMP_RE.search(cstr(remarks or ""))
+	if not m:
+		return None
+	try:
+		return round(flt(m.group(1)), 4)
+	except Exception:
+		return None
+
+
+def iva_inclusive_stamp_tag(rate) -> str:
+	return f"iva_inclusive_rate:{flt(rate):g}"
+
+
+def _default_org_tax_settings(profile: str = DEFAULT_COUNTRY, regime: str | None = None) -> dict:
+	iso = cstr(profile or DEFAULT_COUNTRY).upper() or DEFAULT_COUNTRY
+	base = dict(COUNTRY_PROFILES.get(iso) or COUNTRY_PROFILES[DEFAULT_COUNTRY])
+	base["tax_profile"] = iso if iso in COUNTRY_PROFILES else DEFAULT_COUNTRY
+	reg = cstr(regime or base.get("tax_regime") or "responsable_inscripto").strip().lower()
+	base["tax_regime"] = reg
+	ov = REGIME_OVERRIDES.get(reg)
+	if ov:
+		base.update(ov)
+	return base
+
+
+def _normalize_org_tax_settings(raw) -> dict:
+	src = raw if isinstance(raw, dict) else {}
+	iso = cstr(src.get("tax_profile") or src.get("country") or DEFAULT_COUNTRY).upper()
+	if iso not in COUNTRY_PROFILES:
+		iso = DEFAULT_COUNTRY
+	base = _default_org_tax_settings(iso, src.get("tax_regime"))
+	# Explicit rates win over pack/regime defaults when provided.
+	if src.get("cuenta_b_default_rate") is not None and cstr(src.get("cuenta_b_default_rate")).strip() != "":
+		try:
+			base["cuenta_b_default_rate"] = _clean_rate(src.get("cuenta_b_default_rate"))
+		except Exception:
+			pass
+	if src.get("compras_default_rate") is not None and cstr(src.get("compras_default_rate")).strip() != "":
+		try:
+			base["compras_default_rate"] = _clean_rate(src.get("compras_default_rate"))
+		except Exception:
+			pass
+	if "inclusive_prices" in src:
+		base["inclusive_prices"] = bool(cint(src.get("inclusive_prices")))
+	if "cuenta_a_force_tax" in src:
+		base["cuenta_a_force_tax"] = bool(cint(src.get("cuenta_a_force_tax")))
+	return base
+
+
+def get_org_tax_settings(company=None) -> dict:
+	"""Country-org tax knobs (Cuenta B / compras defaults). Stored under shop_ui ``taxes``."""
+	co = resolve_company(company)
+	raw = {}
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import _load_raw
+
+		bundle = _load_raw() or {}
+		taxes = bundle.get("taxes") if isinstance(bundle, dict) else {}
+		if isinstance(taxes, dict):
+			by = taxes.get("byCompany") if isinstance(taxes.get("byCompany"), dict) else {}
+			if co and isinstance(by, dict) and co in by and isinstance(by[co], dict):
+				raw = by[co]
+			else:
+				raw = {k: v for k, v in taxes.items() if k != "byCompany"}
+	except Exception:
+		raw = {}
+	out = _normalize_org_tax_settings(raw)
+	out["company"] = co or ""
+	out["profiles"] = sorted(COUNTRY_PROFILES.keys())
+	return out
+
+
+def save_org_tax_settings(settings=None, company=None):
+	"""Persist org tax profile into shop_ui settings.taxes (byCompany)."""
+	_require_staff("tools.settings")
+	if isinstance(settings, str):
+		try:
+			settings = json.loads(settings)
+		except Exception:
+			settings = {}
+	incoming = settings if isinstance(settings, dict) else {}
+	co = _company(company)
+	normalized = _normalize_org_tax_settings(incoming)
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import (
+		_load_raw,
+		_normalize_bundle,
+		_save_raw,
+	)
+
+	current = _load_raw()
+	current = current if isinstance(current, dict) else {}
+	taxes = current.get("taxes") if isinstance(current.get("taxes"), dict) else {}
+	by_company = dict(taxes.get("byCompany") or {})
+	by_company[co] = {
+		"tax_profile": normalized["tax_profile"],
+		"tax_regime": normalized["tax_regime"],
+		"inclusive_prices": 1 if normalized.get("inclusive_prices") else 0,
+		"cuenta_b_default_rate": normalized["cuenta_b_default_rate"],
+		"compras_default_rate": normalized["compras_default_rate"],
+		"cuenta_a_force_tax": 1 if normalized.get("cuenta_a_force_tax") else 0,
+	}
+	current["taxes"] = {**{k: v for k, v in taxes.items() if k != "byCompany"}, "byCompany": by_company}
+	_save_raw(_normalize_bundle(current))
+	try:
+		seed_tax_catalog(co, normalized["tax_profile"])
+		frappe.db.commit()
+	except Exception:
+		frappe.log_error(title=f"tax catalog seed on save {co}")
+	return {"ok": True, **get_org_tax_settings(co)}
+
+
+@frappe.whitelist(allow_guest=True)
+def get_tax_org_settings(company=None):
+	return get_org_tax_settings(company)
+
+
+@frappe.whitelist()
+def save_tax_org_settings(settings=None, company=None):
+	return save_org_tax_settings(settings, company)
 
 
 # ── accounts ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -423,53 +685,84 @@ _LINE_TABLES = {
 
 
 def implied_doc_tax(doctype: str, names, company=None) -> dict[str, dict]:
-	"""Tax contained in each document's total → ``{name: {tax, total, known}}``.
+	"""Tax contained in each document's total → ``{name: {tax, total, known, rate?, source?}}``.
 
-	* A document with real tax rows (``total_taxes_and_charges`` ≠ 0) reports ERPNext's own figure.
-	* Otherwise tax is derived backwards from each line: ``amount × r / (100 + r)`` using the item's rate.
-	  ``known`` is False when no line has a tax assigned (so the UI can show "—" instead of a misleading 0).
-	* BLACK sales (``sale_mode:BLACK`` in remarks) carry no tax.
+	Derivation (p19):
+	1. Real ERPNext tax rows (``total_taxes_and_charges`` ≠ 0).
+	2. Per-line Item Tax inclusive back-calc.
+	3. Remarks stamp ``iva_inclusive_rate:N`` (BLACK/POS freeze).
+	4. Otherwise ``known=False`` — treasury applies Cuenta B / compras profile defaults.
 	"""
 	line_table = _LINE_TABLES.get(doctype)
 	docs = [n for n in {cstr(n) for n in names or []} if n]
-	if not line_table or not docs:
+	if not docs:
 		return {}
+	# Payment Entry / other non-line docs: stamp or taxes only on the head.
 	has_remarks = frappe.db.has_column(doctype, "remarks")
+	has_taxes_col = frappe.db.has_column(doctype, "total_taxes_and_charges")
 	ph = ", ".join(["%s"] * len(docs))
+	tax_sel = (
+		", IFNULL(total_taxes_and_charges, 0) AS taxes" if has_taxes_col else ", 0 AS taxes"
+	)
+	rem_sel = ", IFNULL(remarks, '') AS remarks" if has_remarks else ", '' AS remarks"
 	heads = {
 		h.name: h
 		for h in frappe.db.sql(
-			f"""SELECT name, grand_total, IFNULL(total_taxes_and_charges, 0) AS taxes
-			    {", IFNULL(remarks, '') AS remarks" if has_remarks else ", '' AS remarks"}
+			f"""SELECT name, grand_total{tax_sel}{rem_sel}
 			    FROM `tab{doctype}` WHERE name IN ({ph})""",
 			tuple(docs),
 			as_dict=True,
 		)
 	}
-	lines = frappe.db.sql(
-		f"SELECT parent, item_code, IFNULL(amount, 0) AS amount FROM `tab{line_table}` WHERE parent IN ({ph})",
-		tuple(docs),
-		as_dict=True,
-	)
-	rates = item_tax_map([ln.item_code for ln in lines], company)
 	acc: dict[str, dict] = {}
-	for ln in lines:
-		cur = acc.setdefault(ln.parent, {"tax": 0.0, "known": False})
-		info = rates.get(ln.item_code)
-		if info is None:
-			continue
-		cur["known"] = True
-		r = flt(info["tax_rate"])
-		if r > 0:
-			cur["tax"] += flt(ln.amount) * r / (100.0 + r)
+	if line_table:
+		lines = frappe.db.sql(
+			f"SELECT parent, item_code, IFNULL(amount, 0) AS amount FROM `tab{line_table}` WHERE parent IN ({ph})",
+			tuple(docs),
+			as_dict=True,
+		)
+		rates = item_tax_map([ln.item_code for ln in lines], company)
+		for ln in lines:
+			cur = acc.setdefault(ln.parent, {"tax": 0.0, "known": False, "rate": None})
+			info = rates.get(ln.item_code)
+			if info is None:
+				continue
+			cur["known"] = True
+			r = flt(info["tax_rate"])
+			cur["rate"] = r if cur["rate"] is None else cur["rate"]
+			if r > 0:
+				cur["tax"] += flt(ln.amount) * r / (100.0 + r)
 	out: dict[str, dict] = {}
 	for name, head in heads.items():
 		total = flt(head.grand_total)
-		if "sale_mode:BLACK" in cstr(head.remarks):
-			out[name] = {"tax": 0.0, "total": total, "known": True}
-		elif flt(head.taxes):
-			out[name] = {"tax": flt(head.taxes), "total": total, "known": True}
-		else:
-			cur = acc.get(name) or {"tax": 0.0, "known": False}
-			out[name] = {"tax": round(cur["tax"], 2), "total": total, "known": cur["known"]}
+		if flt(head.taxes):
+			out[name] = {
+				"tax": flt(head.taxes),
+				"total": total,
+				"known": True,
+				"source": "document",
+			}
+			continue
+		cur = acc.get(name) or {"tax": 0.0, "known": False, "rate": None}
+		if cur.get("known"):
+			out[name] = {
+				"tax": round(flt(cur["tax"]), 2),
+				"total": total,
+				"known": True,
+				"rate": cur.get("rate"),
+				"source": "item",
+			}
+			continue
+		stamped = parse_iva_inclusive_rate(head.remarks)
+		if stamped is not None:
+			split = inclusive_tax(total, stamped)
+			out[name] = {
+				"tax": split["tax"],
+				"total": total,
+				"known": True,
+				"rate": stamped,
+				"source": "stamp",
+			}
+			continue
+		out[name] = {"tax": 0.0, "total": total, "known": False}
 	return out

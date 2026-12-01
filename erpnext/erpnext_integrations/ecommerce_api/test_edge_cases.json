@@ -2370,7 +2370,7 @@
     {
       "id": "create_guest_preorder_duplicate_sku_lines",
       "source": "regression",
-      "bug": "two cart lines of the same SKU (add twice) must not HTTP 417 Item Price added/duplicate on Standard Selling",
+      "bug": "two cart lines of the same SKU must collapse to one SO Item (qty summed) — never two Armado rows; also must not HTTP 417 Item Price",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
       "args": {
         "items": [
@@ -2387,6 +2387,31 @@
         ],
         "guest_name": "Agustin",
         "guest_notes": "edge duplicate sku lines",
+        "price_list": "Standard Selling",
+        "customer": "Consumidor Final"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "create_guest_preorder_duplicate_sku_collapsed_qty",
+      "source": "regression",
+      "bug": "Armado showed Lomito twice (F0025×2 child rows); create with duplicate SKU payload must return one line qty=2",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [
+          {
+            "item_code": "F0025",
+            "qty": 1,
+            "rate": 100
+          },
+          {
+            "item_code": "F0025",
+            "qty": 3,
+            "rate": 100
+          }
+        ],
+        "guest_name": "Edge Collapse Sku",
+        "guest_notes": "edge collapse duplicate sku",
         "price_list": "Standard Selling",
         "customer": "Consumidor Final"
       },
@@ -8421,6 +8446,36 @@
       "expect": "ok"
     },
     {
+      "id": "treasury_set_row_tax_null_key",
+      "source": "regression",
+      "bug": "p19 set_treasury_row_tax null source_key is controlled ValidationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api.set_treasury_row_tax",
+      "args": {
+        "source_key": null,
+        "tax_rate": 21
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "treasury_set_row_tax_bad_rate",
+      "source": "regression",
+      "bug": "p19 set_treasury_row_tax rate>100 is controlled ValidationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api.set_treasury_row_tax",
+      "args": {
+        "source_key": "pe:EDGE-TAX:SO",
+        "tax_rate": 250
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "tax_org_settings_get_ok",
+      "source": "regression",
+      "bug": "p19 get_tax_org_settings returns AR defaults without crash",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tax_api.get_tax_org_settings",
+      "args": {},
+      "expect": "ok"
+    },
+    {
       "id": "treasury_rename_null_code",
       "source": "regression",
       "bug": "rename_treasury_account null code is controlled ValidationError",
@@ -8485,6 +8540,29 @@
       "args": {
         "from_date": "2026-12-31",
         "to_date": "2026-01-01"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "treasury_account_for_flow_sale_mode",
+      "source": "regression",
+      "bug": "WHITE→A BLACK→B; mop fallback only when sale_mode missing — never TypeError on nulls",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._account_for_flow",
+      "args": {
+        "sale_mode": null,
+        "mop": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "treasury_pe_so_cobro_rows_null_company",
+      "source": "regression",
+      "bug": "PE→SO cobro helper with null company + wide dates must not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._pe_so_cobro_rows",
+      "args": {
+        "company": null,
+        "start": "2020-01-01",
+        "end": "2030-01-01"
       },
       "expect": "ok"
     },
