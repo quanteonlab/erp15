@@ -323,6 +323,7 @@ def _get_current_driver():
 
 	Prefer kiosk ``ops_pin`` (Entregas QR / PIN gate) so a desk admin session on
 	the same browser does not steal the route list. Fall back to acting user.
+	Admin / desk PIN falls through to the desk session (fleet monitor).
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api.company_context import acting_user, is_desk_admin
 
@@ -331,19 +332,25 @@ def _get_current_driver():
 		from erpnext.erpnext_integrations.ecommerce_api.employee_api import resolve_ops_pin
 
 		identity = resolve_ops_pin(pin=ops_pin) or {}
-		if not identity.get("authorized") or identity.get("kind") != "employee":
+		if not identity.get("authorized"):
 			frappe.throw(_("Invalid delivery PIN"), frappe.AuthenticationError)
-		perms = identity.get("permissions") or []
-		if "ops.delivery" not in perms and "*" not in perms:
-			frappe.throw(_("This PIN cannot access deliveries"), frappe.PermissionError)
-		emp = cstr(identity.get("employee") or "").strip()
-		driver = _driver_from_employee(emp)
-		if driver:
-			_ensure_driver_group_membership(emp)
-			return driver
-		# Employee with delivery perm but no Driver doc yet — create one.
-		user_id = cstr(identity.get("user_id") or "").strip() or "Guest"
-		return _ensure_driver_for_employee(emp, user_id)
+		# Desk/admin PIN → continue as acting desk user (can monitor any MAT).
+		if identity.get("kind") == "admin" or "*" in (identity.get("permissions") or []):
+			pass  # fall through to acting_user / desk admin driver
+		elif identity.get("kind") != "employee":
+			frappe.throw(_("Invalid delivery PIN"), frappe.AuthenticationError)
+		else:
+			perms = identity.get("permissions") or []
+			if "ops.delivery" not in perms and "*" not in perms:
+				frappe.throw(_("This PIN cannot access deliveries"), frappe.PermissionError)
+			emp = cstr(identity.get("employee") or "").strip()
+			driver = _driver_from_employee(emp)
+			if driver:
+				_ensure_driver_group_membership(emp)
+				return driver
+			# Employee with delivery perm but no Driver doc yet — create one.
+			user_id = cstr(identity.get("user_id") or "").strip() or "Guest"
+			return _ensure_driver_for_employee(emp, user_id)
 
 	user = acting_user()
 	if not user or user == "Guest":
@@ -492,7 +499,15 @@ def _require_owned_trip(trip_name, driver):
 	frappe.flags.ignore_permissions = False
 
 	if trip.driver != driver.name:
-		frappe.throw(_("You are not assigned to this trip"), frappe.PermissionError)
+		# Desk admin / System Manager may open any MAT (Rutas → Entregas monitor).
+		# Field drivers still only see their own routes.
+		from erpnext.erpnext_integrations.ecommerce_api.company_context import (
+			acting_user,
+			is_desk_admin,
+		)
+
+		if not is_desk_admin(acting_user()) and not _is_desk_admin_user():
+			frappe.throw(_("You are not assigned to this trip"), frappe.PermissionError)
 
 	return trip
 
@@ -1092,10 +1107,66 @@ def _stops_payload(trip, geo_by_address=None):
 			if so not in bucket:
 				bucket.append(so)
 
-	return [
+	stops = [
 		_stop_out(s, geo_by_address, customer_meta, address_meta, tracking_by_dn, so_by_dn)
 		for s in ordered
 	]
+	_stamp_stops_cargo_and_boxes(stops)
+	return stops
+
+
+def _stamp_stops_cargo_and_boxes(stops):
+	"""Attach ``cargo_checked`` + armado ``box_count`` onto stop payloads."""
+	dn_names = []
+	so_names = []
+	for s in stops or []:
+		dn = cstr(s.get("delivery_note") or "").strip()
+		if dn:
+			dn_names.append(dn)
+		so = cstr(s.get("sales_order") or "").strip()
+		if not so:
+			sos = s.get("sales_orders") or []
+			so = cstr(sos[0] if isinstance(sos, (list, tuple)) and sos else "").strip()
+		if so:
+			so_names.append(so)
+	dn_names = list(dict.fromkeys(dn_names))
+	so_names = list(dict.fromkeys(so_names))
+	planned_by_dn = {}
+	if dn_names:
+		for row in frappe.get_all(
+			"Delivery Note Item",
+			filters={"parent": ["in", dn_names]},
+			fields=["parent", "idx", "item_code", "qty"],
+			order_by="idx asc",
+			ignore_permissions=True,
+		):
+			dn = cstr(row.parent or "").strip()
+			code = cstr(row.item_code or "").strip()
+			if not dn or not code:
+				continue
+			planned_by_dn.setdefault(dn, []).append(
+				{"idx": cint(row.idx), "item_code": code, "qty": flt(row.qty)}
+			)
+	try:
+		boxes_by_so = _armado_box_counts_by_so(so_names) if so_names else {}
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "stamp stops box_count")
+		boxes_by_so = {}
+	for s in stops or []:
+		dn = cstr(s.get("delivery_note") or "").strip()
+		so = cstr(s.get("sales_order") or "").strip()
+		if not so:
+			sos = s.get("sales_orders") or []
+			so = cstr(sos[0] if isinstance(sos, (list, tuple)) and sos else "").strip()
+		box_count = cint(boxes_by_so.get(so) or 0)
+		if box_count < 0:
+			box_count = 0
+		if box_count > 99:
+			box_count = 99
+		s["box_count"] = box_count
+		s["cargo_checked"] = (
+			1 if (dn and _cargo_check_complete_for_dn(dn, planned_by_dn.get(dn) or [])) else 0
+		)
 
 
 def _valid_map_coord(value):
@@ -1122,16 +1193,17 @@ def _stop_out(stop, address_geo=None, customer_meta=None, address_meta=None, tra
 	cust = customer_meta.get(stop.customer) or {}
 	addr = address_meta.get(stop.address) or {}
 	addr_line = addr.get("address_line1") or None
-	# Prefer optimized route coords; fall back to address geocode (never keep 0,0 placeholders).
+	# Prefer live Address geocode (Pedidos may update street/pin after MAT attach),
+	# then optimized stop coords, then geo cache.
 	lat = (
-		_valid_map_coord(getattr(stop, "lat", None))
+		_valid_map_coord(addr.get("custom_latitude"))
 		or _valid_map_coord(geo.get("custom_latitude"))
-		or _valid_map_coord(addr.get("custom_latitude"))
+		or _valid_map_coord(getattr(stop, "lat", None))
 	)
 	lng = (
-		_valid_map_coord(getattr(stop, "lng", None))
+		_valid_map_coord(addr.get("custom_longitude"))
 		or _valid_map_coord(geo.get("custom_longitude"))
-		or _valid_map_coord(addr.get("custom_longitude"))
+		or _valid_map_coord(getattr(stop, "lng", None))
 	)
 	dn = cstr(stop.delivery_note or "").strip()
 	tracking_code = tracking_by_dn.get(dn) if dn else None
@@ -1150,13 +1222,19 @@ def _stop_out(stop, address_geo=None, customer_meta=None, address_meta=None, tra
 		if s:
 			phone = s
 			break
+	live_address = (
+		_clean_address_display(addr_line)
+		if addr_line
+		else _clean_address_display(stop.customer_address)
+	)
 	return {
 		"idx": stop.idx,
 		"customer": stop.customer,
 		"customer_name": cust.get("customer_name") or stop.customer,
-		"customer_address": _clean_address_display(stop.customer_address),
+		# Same live street for both keys — older clients read customer_address only.
+		"customer_address": live_address,
 		"address": stop.address,
-		"address_line": _clean_address_display(addr_line) if addr_line else _clean_address_display(stop.customer_address),
+		"address_line": live_address,
 		"preferred_hours": cust.get("custom_preferred_hours") or None,
 		"preferred_hour_slots": cstr(cust.get("custom_preferred_hour_slots") or "").strip() or None,
 		"comments": cust.get("customer_details") or None,
@@ -2378,6 +2456,18 @@ def update_pending_delivery_address(
 		lat=lat_f if has_coords else None,
 		lng=lng_f if has_coords else None,
 	)
+	# Keep MAT stops / remito in sync so Entregas refresh shows the new street.
+	try:
+		sync_trip_stops_from_order(
+			sales_order=so,
+			delivery_note=dn,
+			address_name=addr_name,
+			street=street,
+			lat=lat_f if has_coords else None,
+			lng=lng_f if has_coords else None,
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "sync_trip_stops_from_order address edit")
 	frappe.db.commit()
 	display_bits = [street]
 	if city_raw and city_raw.lower() not in ("null", "undefined", "none"):
@@ -3675,6 +3765,200 @@ def _sync_delivery_stop_geo(address_name, lat, lng):
 		(lat_f, lng_f, addr),
 	)
 	return 1
+
+
+def _address_display_html(address_name=None, street=None, city=None):
+	"""HTML-ish address blob ERPNext stores on DN / Delivery Stop.customer_address."""
+	addr = cstr(address_name or "").strip()
+	line = cstr(street or "").strip()
+	city_s = cstr(city or "").strip()
+	if addr and frappe.db.exists("Address", addr):
+		row = frappe.db.get_value(
+			"Address",
+			addr,
+			["address_line1", "address_line2", "city", "state", "country"],
+			as_dict=True,
+		) or {}
+		line = line or cstr(row.get("address_line1") or "").strip()
+		city_s = city_s or cstr(row.get("city") or "").strip()
+		bits = [
+			line,
+			cstr(row.get("address_line2") or "").strip(),
+			city_s if city_s not in ("", "-") else "",
+			cstr(row.get("state") or "").strip(),
+			cstr(row.get("country") or "").strip(),
+		]
+		return "<br>\n".join(b for b in bits if b) + ("<br>\n" if any(bits) else "")
+	bits = [line, city_s if city_s not in ("", "-") else ""]
+	return "<br>\n".join(b for b in bits if b) + ("<br>\n" if any(bits) else "")
+
+
+def sync_trip_stops_from_order(
+	sales_order=None,
+	delivery_note=None,
+	address_name=None,
+	street=None,
+	lat=None,
+	lng=None,
+	customer=None,
+):
+	"""Push Pedidos address/client edits onto live Delivery Stop (+ DN) rows.
+
+	Driver refresh reads stops; without this, MAT keeps the snapshot from when
+	the remito was first attached.
+	"""
+	if not frappe.db.has_table("Delivery Stop"):
+		return {"updated": 0}
+
+	so = cstr(sales_order or "").strip() or None
+	dn = cstr(delivery_note or "").strip() or None
+	addr = cstr(address_name or "").strip() or None
+	for raw in (so, dn, addr):
+		if raw and raw.lower() in ("null", "undefined", "none"):
+			if raw == so:
+				so = None
+			elif raw == dn:
+				dn = None
+			else:
+				addr = None
+
+	if so and not dn:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.api import _delivery_note_for_sales_order
+
+			dn = _delivery_note_for_sales_order(so) or None
+		except Exception:
+			dn = None
+
+	if so and not addr and frappe.db.exists("Sales Order", so):
+		addr = (
+			frappe.db.get_value("Sales Order", so, "shipping_address_name")
+			or frappe.db.get_value("Sales Order", so, "customer_address")
+			or None
+		)
+	if dn and not addr and frappe.db.exists("Delivery Note", dn):
+		addr = (
+			frappe.db.get_value("Delivery Note", dn, "shipping_address_name")
+			or frappe.db.get_value("Delivery Note", dn, "customer_address")
+			or None
+		)
+
+	cust = cstr(customer or "").strip() or None
+	if so and not cust and frappe.db.exists("Sales Order", so):
+		cust = cstr(frappe.db.get_value("Sales Order", so, "customer") or "").strip() or None
+	if dn and not cust and frappe.db.exists("Delivery Note", dn):
+		cust = cstr(frappe.db.get_value("Delivery Note", dn, "customer") or "").strip() or None
+
+	street_s = cstr(street or "").strip() or None
+	city_s = None
+	lat_f = None
+	lng_f = None
+	if addr and frappe.db.exists("Address", addr):
+		row = frappe.db.get_value(
+			"Address",
+			addr,
+			["address_line1", "city", "custom_latitude", "custom_longitude"],
+			as_dict=True,
+		) or {}
+		street_s = street_s or cstr(row.get("address_line1") or "").strip() or None
+		city_s = cstr(row.get("city") or "").strip() or None
+		if lat in (None, "", "null", "undefined", "none"):
+			lat_f = _valid_map_coord(row.get("custom_latitude"))
+		if lng in (None, "", "null", "undefined", "none"):
+			lng_f = _valid_map_coord(row.get("custom_longitude"))
+	if lat_f is None and lat not in (None, "", "null", "undefined", "none"):
+		lat_f = _valid_map_coord(lat)
+	if lng_f is None and lng not in (None, "", "null", "undefined", "none"):
+		lng_f = _valid_map_coord(lng)
+
+	# Pedidos text-only address edits leave 0,0 — geocode so Entregas map gets a pin.
+	geocoded = False
+	if (lat_f is None or lng_f is None) and (street_s or addr):
+		try:
+			query = ", ".join(
+				b
+				for b in (
+					street_s,
+					city_s if city_s not in (None, "", "-") else None,
+					"Buenos Aires",
+					"Argentina",
+				)
+				if b
+			)
+			location, _provider = _geocode_address_str(query, "ar")
+			if location and _valid_map_coord(location.get("lat")) and _valid_map_coord(location.get("lng")):
+				lat_f = float(location["lat"])
+				lng_f = float(location["lng"])
+				geocoded = True
+				if addr and frappe.db.exists("Address", addr):
+					addr_geo = {"custom_latitude": lat_f, "custom_longitude": lng_f}
+					if frappe.db.has_column("Address", "custom_geocoded_on"):
+						addr_geo["custom_geocoded_on"] = now_datetime()
+					frappe.db.set_value("Address", addr, addr_geo, update_modified=False)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "sync_trip_stops_from_order geocode")
+
+	display = _address_display_html(addr, street=street_s, city=city_s)
+	updated = 0
+
+	# Match stops by DN first, else by Address link.
+	filters = []
+	if dn:
+		filters.append({"delivery_note": dn})
+	if addr:
+		filters.append({"address": addr})
+	seen = set()
+	for f in filters:
+		for row in frappe.get_all(
+			"Delivery Stop",
+			filters=f,
+			fields=["name", "parent", "delivery_note", "address"],
+			ignore_permissions=True,
+		):
+			if row.name in seen:
+				continue
+			seen.add(row.name)
+			vals = {}
+			if display:
+				vals["customer_address"] = display
+			if addr:
+				vals["address"] = addr
+			if cust:
+				vals["customer"] = cust
+			if lat_f is not None:
+				vals["lat"] = lat_f
+			if lng_f is not None:
+				vals["lng"] = lng_f
+			if vals:
+				frappe.db.set_value("Delivery Stop", row.name, vals, update_modified=False)
+				updated += 1
+
+	if dn and frappe.db.exists("Delivery Note", dn):
+		dn_vals = {}
+		if addr and frappe.db.has_column("Delivery Note", "shipping_address_name"):
+			dn_vals["shipping_address_name"] = addr
+		if addr and frappe.db.has_column("Delivery Note", "customer_address"):
+			# Link field on some sites; HTML on others — set shipping_address HTML when present.
+			pass
+		if display and frappe.db.has_column("Delivery Note", "shipping_address"):
+			dn_vals["shipping_address"] = display
+		if cust:
+			dn_vals["customer"] = cust
+			cname = frappe.db.get_value("Customer", cust, "customer_name") or cust
+			if frappe.db.has_column("Delivery Note", "customer_name"):
+				dn_vals["customer_name"] = cname
+		if dn_vals:
+			frappe.db.set_value("Delivery Note", dn, dn_vals, update_modified=True)
+
+	return {
+		"updated": updated,
+		"delivery_note": dn,
+		"address_name": addr,
+		"customer": cust,
+		"lat": lat_f,
+		"lng": lng_f,
+		"geocoded": 1 if geocoded else 0,
+	}
 
 
 _nominatim_last_call = [0.0]
@@ -6957,6 +7241,9 @@ TMS_SETTINGS_DEFAULTS = {
 	# Auto-create Sales Invoice credit notes (+ DN returns) from driver returns / partials.
 	"auto_credit_note_on_return": True,
 	"auto_credit_note_on_partial": True,
+	# On-the-spot suggested returns: auto-approve CN when amount ≤ this % of remito/order.
+	# 0 = always Pending Approval; 100 = up to full order value.
+	"suggest_return_auto_approve_pct": 0.0,
 	# i039 auto groups — días de venta + whether visit tags include Man/Med/Tar/Noc
 	"auto_group_working_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
 	"auto_group_use_time_slots": False,
@@ -7149,6 +7436,7 @@ def save_tms_settings(
 	tracking_code_length=None,
 	auto_credit_note_on_return=None,
 	auto_credit_note_on_partial=None,
+	suggest_return_auto_approve_pct=None,
 	auto_group_working_days=None,
 	auto_group_use_time_slots=None,
 	auto_group_excluded_slots=None,
@@ -7180,6 +7468,7 @@ def save_tms_settings(
 			"tracking_code_length": tracking_code_length,
 			"auto_credit_note_on_return": auto_credit_note_on_return,
 			"auto_credit_note_on_partial": auto_credit_note_on_partial,
+			"suggest_return_auto_approve_pct": suggest_return_auto_approve_pct,
 			"auto_group_working_days": auto_group_working_days,
 			"auto_group_use_time_slots": auto_group_use_time_slots,
 			"auto_group_excluded_slots": auto_group_excluded_slots,
@@ -7223,7 +7512,12 @@ def _persist_tms_settings(raw, commit=True):
 		"drive_buffer_minutes_per_leg",
 		"nearby_driver_max_km",
 	}
-	float_keys = {"late_payment_penalty_pct", "transfer_surcharge_pct", "factura_a_with_transfer_surcharge_pct"}
+	float_keys = {
+		"late_payment_penalty_pct",
+		"transfer_surcharge_pct",
+		"factura_a_with_transfer_surcharge_pct",
+		"suggest_return_auto_approve_pct",
+	}
 	for key, value in raw.items():
 		if value is None:
 			continue
@@ -12874,53 +13168,80 @@ def seed_tms_demo(reset=False):
 
 @frappe.whitelist()
 def driver_get_my_trips(date=None):
-	"""List this driver's trips for ``date`` (default today), plus open In Transit.
+	"""List this driver's trips.
 
-	Pass ``date=YYYY-MM-DD`` to jump to a plan day (incl. future). ``ops_pin`` in
-	the body selects the kiosk driver when the desk session is someone else.
+	- ``date=all`` / omitted / empty → active routes (Draft / Scheduled / In Transit).
+	- ``date=YYYY-MM-DD`` → only trips whose departure falls on that day (strict).
+
+	``ops_pin`` selects the kiosk driver when the desk session is someone else.
+	Desk admins see the whole fleet (monitor mid-route adds from Rutas).
 	"""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import (
+		acting_user,
+		is_desk_admin,
+	)
+
 	driver = _get_current_driver()
+	fleet_view = bool(is_desk_admin(acting_user()) or _is_desk_admin_user())
 
-	raw_date = date
-	if isinstance(raw_date, str) and raw_date.strip().lower() in ("", "null", "undefined", "none"):
-		raw_date = None
-	try:
-		day = getdate(raw_date) if raw_date else getdate()
-	except Exception:
-		day = getdate()
+	raw = cstr(date or "").strip().lower()
+	if raw in ("", "null", "undefined", "none", "all", "*"):
+		all_days = True
+		day = None
+	else:
+		all_days = False
+		try:
+			day = getdate(raw)
+		except Exception:
+			all_days = True
+			day = None
 
-	day_trips = frappe.get_all(
-		"Delivery Trip",
-		filters={
-			"driver": driver.name,
+	fields = ["name", "status", "departure_time", "vehicle", "total_distance", "driver"]
+	if all_days:
+		filters = {
 			"docstatus": ["!=", 2],
-			"departure_time": ["between", [f"{day} 00:00:00", f"{day} 23:59:59"]],
-		},
-		fields=["name", "status", "departure_time", "vehicle", "total_distance"],
+			"status": ["in", ["Draft", "Scheduled", "In Transit", ""]],
+		}
+		if not fleet_view:
+			filters["driver"] = driver.name
+		trips = frappe.get_all(
+			"Delivery Trip",
+			filters=filters,
+			fields=fields,
+			order_by="departure_time desc",
+			ignore_permissions=True,
+			limit_page_length=200,
+		)
+		return {
+			"driver": driver,
+			"trips": trips or [],
+			"date": "all",
+			"all": 1,
+			"today": str(getdate()),
+			"fleet_view": 1 if fleet_view else 0,
+		}
+
+	day_filters = {
+		"docstatus": ["!=", 2],
+		"departure_time": ["between", [f"{day} 00:00:00", f"{day} 23:59:59"]],
+	}
+	if not fleet_view:
+		day_filters["driver"] = driver.name
+	# Strict day filter — do not merge unrelated In Transit from other dates.
+	trips = frappe.get_all(
+		"Delivery Trip",
+		filters=day_filters,
+		fields=fields,
 		order_by="departure_time asc",
 		ignore_permissions=True,
 	)
-	# Keep active routes visible when browsing another day.
-	open_trips = frappe.get_all(
-		"Delivery Trip",
-		filters={
-			"driver": driver.name,
-			"docstatus": ["!=", 2],
-			"status": "In Transit",
-		},
-		fields=["name", "status", "departure_time", "vehicle", "total_distance"],
-		order_by="departure_time asc",
-		ignore_permissions=True,
-	)
-	by_name = {t.name: t for t in (day_trips or [])}
-	for t in open_trips or []:
-		by_name.setdefault(t.name, t)
-	trips = sorted(by_name.values(), key=lambda r: str(r.get("departure_time") or ""))
 	return {
 		"driver": driver,
-		"trips": trips,
+		"trips": trips or [],
 		"date": str(day),
+		"all": 0,
 		"today": str(getdate()),
+		"fleet_view": 1 if fleet_view else 0,
 	}
 
 
@@ -12957,6 +13278,45 @@ def driver_get_trip_stops(trip_name):
 		"stops": stops,
 		"preferred_hours_options": preferred_hours,
 	}
+
+
+def _cargo_check_complete_for_dn(delivery_note, planned_items):
+	"""True when every planned DN line is fully ticked in the truck cargo checklist."""
+	dn = cstr(delivery_note or "").strip()
+	if not dn or not planned_items:
+		return False
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
+			CARGO_CHECK_SCOPE,
+			_clean_cargo_qtys,
+		)
+		from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_get
+
+		_row, data = kv_get(CARGO_CHECK_SCOPE, dn)
+		qtys = _clean_cargo_qtys((data or {}).get("qtys"))
+	except Exception:
+		return False
+	if not qtys:
+		return False
+	for i, it in enumerate(planned_items or []):
+		if not isinstance(it, dict):
+			continue
+		code = cstr(it.get("item_code") or "").strip()
+		if not code:
+			continue
+		idx = cint(it.get("idx") or 0)
+		row = idx if idx > 0 else i + 1
+		expected = flt(it.get("qty"))
+		if expected <= 0:
+			continue
+		key = f"{dn}::{row}::{code}"
+		legacy = f"{dn}::{code}"
+		got = qtys.get(key)
+		if got is None:
+			got = qtys.get(legacy)
+		if got is None or flt(got) + 1e-9 < expected:
+			return False
+	return True
 
 
 @frappe.whitelist()
@@ -13048,6 +13408,20 @@ def _build_trip_delivery_summary(trip):
 				}
 			)
 
+	so_names = []
+	for s in stops:
+		so = cstr(s.get("sales_order") or "").strip()
+		if not so:
+			sos = s.get("sales_orders") or []
+			so = cstr(sos[0] if isinstance(sos, (list, tuple)) and sos else "").strip()
+		if so:
+			so_names.append(so)
+	try:
+		boxes_by_so = _armado_box_counts_by_so(so_names)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "trip summary boxes")
+		boxes_by_so = {}
+
 	summary_stops = []
 	total_planned = 0.0
 	total_delivered = 0.0
@@ -13055,6 +13429,11 @@ def _build_trip_delivery_summary(trip):
 	total_amount_due = 0.0
 	total_amount_collected = 0.0
 	total_balance = 0.0
+	total_cash_collected = 0.0
+	total_non_cash_collected = 0.0
+	total_nota_credito = 0.0
+	collected_by_method = {}
+	total_boxes = 0
 	for s in stops:
 		dn = cstr(s.get("delivery_note") or "").strip()
 		planned = list(dn_items_by_name.get(dn) or [])
@@ -13107,10 +13486,35 @@ def _build_trip_delivery_summary(trip):
 			balance = amount_due - amount_collected
 		else:
 			balance = flt(balance)
+		pay_split = _split_stop_payments(
+			pod.get("payments") or s.get("payments"),
+			amount_collected=amount_collected if amount_collected else None,
+			payment_method=pod.get("payment_method") or s.get("payment_method"),
+		)
+		nota_credito = flt(s.get("nota_credito") or 0)
 		if visited and outcome in ("Delivered", "Partial"):
 			total_amount_due += amount_due
 			total_amount_collected += amount_collected
 			total_balance += balance
+			total_cash_collected += flt(pay_split.get("cash") or 0)
+			total_non_cash_collected += flt(pay_split.get("non_cash") or 0)
+			total_nota_credito += nota_credito
+			for method, amt in (pay_split.get("by_method") or {}).items():
+				collected_by_method[method] = round(
+					flt(collected_by_method.get(method) or 0) + flt(amt), 2
+				)
+
+		so = cstr(s.get("sales_order") or "").strip()
+		if not so:
+			sos = s.get("sales_orders") or []
+			so = cstr(sos[0] if isinstance(sos, (list, tuple)) and sos else "").strip()
+		box_count = cint(boxes_by_so.get(so) or s.get("box_count") or 0)
+		if box_count < 0:
+			box_count = 0
+		if box_count > 99:
+			box_count = 99
+		total_boxes += box_count
+		cargo_checked = 1 if (dn and _cargo_check_complete_for_dn(dn, planned)) else 0
 
 		summary_stops.append(
 			{
@@ -13129,7 +13533,12 @@ def _build_trip_delivery_summary(trip):
 				"requires_factura_a": bool(pod.get("requires_factura_a")),
 				"factura_a_status": pod.get("factura_a_status"),
 				"surcharge_amount": pod.get("surcharge_amount"),
-				"payments": pod.get("payments") or [],
+				"payments": pay_split.get("payments") or pod.get("payments") or [],
+				"cash_collected": pay_split.get("cash") or 0,
+				"non_cash_collected": pay_split.get("non_cash") or 0,
+				"nota_credito": round(nota_credito, 2),
+				"box_count": box_count,
+				"cargo_checked": cargo_checked,
 			}
 		)
 
@@ -13152,6 +13561,11 @@ def _build_trip_delivery_summary(trip):
 			"amount_due": total_amount_due,
 			"amount_collected": total_amount_collected,
 			"balance": total_balance,
+			"cash_collected": total_cash_collected,
+			"non_cash_collected": total_non_cash_collected,
+			"nota_credito": total_nota_credito,
+			"collected_by_method": collected_by_method,
+			"boxes": total_boxes,
 		},
 	}
 
@@ -13628,6 +14042,50 @@ _TRANSFER_METHODS = {
 
 def _is_transfer_method(method) -> bool:
 	return cstr(method or "").strip().lower() in _TRANSFER_METHODS
+
+
+_CASH_METHODS = frozenset(
+	{
+		"",
+		"cash",
+		"efectivo",
+		"contado",
+		"cash payment",
+	}
+)
+
+
+def _is_cash_method(method) -> bool:
+	return cstr(method or "").strip().lower() in _CASH_METHODS
+
+
+def _split_stop_payments(payments=None, amount_collected=None, payment_method=None):
+	"""Return ``{cash, non_cash, by_method}`` for car-return settlement.
+
+	Cash is what the driver should hand back; Transfer / Other / NC are not.
+	"""
+	rows = _normalize_delivery_payments(
+		payments, amount_collected=amount_collected, payment_method=payment_method
+	)
+	cash = 0.0
+	non_cash = 0.0
+	by_method = {}
+	for p in rows:
+		amt = flt(p.get("amount") or 0)
+		if amt <= 0:
+			continue
+		method = cstr(p.get("method") or "Cash").strip() or "Cash"
+		by_method[method] = round(flt(by_method.get(method) or 0) + amt, 2)
+		if _is_cash_method(method):
+			cash += amt
+		else:
+			non_cash += amt
+	return {
+		"cash": round(cash, 2),
+		"non_cash": round(non_cash, 2),
+		"by_method": by_method,
+		"payments": rows,
+	}
 
 
 def _normalize_delivery_payments(payments=None, amount_collected=None, payment_method=None):
@@ -15108,7 +15566,8 @@ def list_cliente_debe_stops(date=None):
 	filters = {"custom_cliente_debe": 1}
 	trip_filters = {"docstatus": 1}
 	raw_date = cstr(date or "").strip()
-	if raw_date and raw_date.lower() not in ("null", "undefined", "none"):
+	# ``all`` / empty → every unpaid completed stop (Conductor planDate=All).
+	if raw_date and raw_date.lower() not in ("null", "undefined", "none", "all", "*"):
 		try:
 			day = getdate(raw_date)
 			trip_filters["departure_time"] = ["between", [f"{day} 00:00:00", f"{day} 23:59:59"]]
@@ -15739,6 +16198,258 @@ def _normalize_return_lines(lines):
 	if not normalized:
 		frappe.throw(_("Add at least one returned item."))
 	return normalized
+
+
+def _stop_order_base_amount(stop):
+	"""Remito / order grand total used as 100% for suggest-return auto-approve."""
+	dn = cstr(getattr(stop, "delivery_note", None) or "").strip()
+	if dn and frappe.db.exists("Delivery Note", dn):
+		return max(0.0, flt(frappe.db.get_value("Delivery Note", dn, "grand_total") or 0))
+	so = cstr(getattr(stop, "sales_order", None) or "").strip()
+	if so and frappe.db.exists("Sales Order", so):
+		return max(0.0, flt(frappe.db.get_value("Sales Order", so, "grand_total") or 0))
+	return 0.0
+
+
+def _item_return_unit_rate(item_code, dn_line_map=None):
+	"""Rate for valuing a suggested return line (DN rate → Item Price → 0)."""
+	code = cstr(item_code or "").strip()
+	if not code:
+		return 0.0
+	meta = (dn_line_map or {}).get(code) or {}
+	rate = flt(meta.get("rate") or 0)
+	if rate > 0:
+		return rate
+	try:
+		rows = frappe.get_all(
+			"Item Price",
+			filters={"item_code": code, "selling": 1},
+			fields=["price_list_rate"],
+			order_by="valid_from desc",
+			limit=1,
+			ignore_permissions=True,
+		)
+		rate = flt((rows[0].price_list_rate if rows else 0) or 0)
+	except Exception:
+		rate = 0.0
+	if rate > 0:
+		return rate
+	return flt(frappe.db.get_value("Item", code, "standard_rate") or 0)
+
+
+def _estimate_return_lines_amount(lines, stop):
+	"""Sum qty×rate for return line dicts (normalized or capture child rows)."""
+	dn = cstr(getattr(stop, "delivery_note", None) or "").strip()
+	line_map = _delivery_note_line_map(dn) if dn else {}
+	total = 0.0
+	for row in lines or []:
+		if isinstance(row, dict):
+			code = cstr(row.get("item_code") or "").strip()
+			qty = flt(row.get("qty"))
+		else:
+			code = cstr(getattr(row, "item_code", None) or "").strip()
+			qty = flt(getattr(row, "qty", 0))
+		if not code or qty <= 0:
+			continue
+		total += qty * _item_return_unit_rate(code, line_map)
+	return round(total, 2)
+
+
+def _suggest_return_within_auto_approve(amount, stop, settings=None):
+	"""True when amount ≤ suggest_return_auto_approve_pct% of remito/order (pct>0)."""
+	settings = settings or _load_tms_settings()
+	pct = flt(settings.get("suggest_return_auto_approve_pct") or 0)
+	if pct <= 0:
+		return False
+	pct = min(100.0, max(0.0, pct))
+	base = _stop_order_base_amount(stop)
+	if base <= 0.005:
+		return False
+	if amount <= 0.005:
+		# Unpriced lines must not slip through as "free" auto CN.
+		return False
+	cap = round(base * pct / 100.0, 2)
+	return amount <= cap + 0.005
+
+
+@frappe.whitelist(allow_guest=True)
+@idempotent_request
+def driver_suggest_return_capture(
+	trip_name=None,
+	stop_idx=None,
+	lines=None,
+	notes=None,
+	photo_base64_list=None,
+	client_request_id=None,
+):
+	"""On-the-spot return suggestion.
+
+	Default: Pending Approval (admin later). When
+	``suggest_return_auto_approve_pct`` > 0 and the valued return ≤ that % of
+	the remito/order total, auto-approve → Captured + CN (if auto_credit_note_on_return).
+	Distinct from remito shortfall returns at Completar.
+	"""
+	_ = client_request_id
+	driver = _get_current_driver()
+	trip = _require_owned_trip(trip_name, driver)
+
+	stop_idx = cint(stop_idx)
+	stop = next((s for s in trip.delivery_stops if s.idx == stop_idx), None)
+	if not stop:
+		frappe.throw(_("Stop {0} not found on this trip").format(stop_idx), frappe.DoesNotExistError)
+
+	normalized_lines = _normalize_return_lines(lines)
+	if not normalized_lines:
+		frappe.throw(_("Add at least one returned item with a quantity."))
+
+	settings = _load_tms_settings()
+	note_body = cstr(notes or "").strip()
+	capture_notes = f"[suggested] {note_body}".strip() if note_body else "[suggested]"
+
+	# Idempotent: same trip/stop + suggested tag — append lines to latest open suggestion.
+	existing = frappe.get_all(
+		"Mobile Return Capture",
+		filters={"delivery_trip": trip.name, "stop_idx": stop_idx, "status": "Pending Approval"},
+		fields=["name", "notes"],
+		ignore_permissions=True,
+		order_by="creation desc",
+		limit=5,
+	)
+	target = None
+	for row in existing or []:
+		if cstr(row.notes or "").startswith("[suggested]"):
+			target = row.name
+			break
+
+	photo_base64_list = (
+		frappe.parse_json(photo_base64_list) if isinstance(photo_base64_list, str) else (photo_base64_list or [])
+	)
+
+	def _attach_photos(capture_doc):
+		photo_urls = []
+		for i, photo_b64 in enumerate(photo_base64_list or [], 1):
+			if not photo_b64:
+				continue
+			try:
+				photo_file = save_file(
+					f"suggest-return-photo-{capture_doc.name}-{i}.jpg",
+					photo_b64,
+					"Mobile Return Capture",
+					capture_doc.name,
+					decode=True,
+					is_private=1,
+				)
+				photo_urls.append(photo_file.file_url)
+			except Exception:
+				frappe.log_error(frappe.get_traceback(), "suggest return photo")
+		if photo_urls:
+			capture_doc.db_set("photo_urls", frappe.as_json(photo_urls), update_modified=False)
+
+	def _finish(capture_doc, auto_ok, amount, order_base):
+		pct = min(100.0, max(0.0, flt(settings.get("suggest_return_auto_approve_pct") or 0)))
+		result = {
+			"name": capture_doc.name,
+			"status": cstr(capture_doc.status or "Pending Approval"),
+			"credit_note": None,
+			"delivery_note_return": None,
+			"pending_approval": 0 if auto_ok else 1,
+			"auto_approved": 1 if auto_ok else 0,
+			"return_amount": amount,
+			"order_base": order_base,
+			"auto_approve_pct": pct,
+			"auto_approve_cap": round(order_base * pct / 100.0, 2) if pct > 0 else 0,
+		}
+		if auto_ok:
+			capture_doc.db_set("status", "Captured", update_modified=True)
+			accounting = _process_return_accounting(capture_doc, stop, settings=settings)
+			result["status"] = (
+				frappe.db.get_value("Mobile Return Capture", capture_doc.name, "status") or "Captured"
+			)
+			result["credit_note"] = accounting.get("credit_note")
+			result["delivery_note_return"] = accounting.get("delivery_note_return")
+			result["process_error"] = accounting.get("process_error")
+			result["pending_approval"] = 0
+			result["auto_approved"] = 1
+		frappe.db.commit()
+		return result
+
+	order_base = _stop_order_base_amount(stop)
+
+	if target:
+		frappe.flags.ignore_permissions = True
+		cap = frappe.get_doc("Mobile Return Capture", target)
+		frappe.flags.ignore_permissions = False
+		for line in normalized_lines:
+			cap.append("lines", line)
+		if note_body and note_body not in cstr(cap.notes or ""):
+			cap.notes = f"{cstr(cap.notes or '').strip()} · {note_body}".strip()
+		cap.save(ignore_permissions=True)
+		_attach_photos(cap)
+		amount = _estimate_return_lines_amount(cap.lines, stop)
+		auto_ok = _suggest_return_within_auto_approve(amount, stop, settings)
+		return _finish(cap, auto_ok, amount, order_base)
+
+	capture = frappe.get_doc(
+		{
+			"doctype": "Mobile Return Capture",
+			"delivery_trip": trip.name,
+			"stop_idx": stop_idx,
+			"customer": stop.customer,
+			"status": "Pending Approval",
+			"captured_at": now_datetime(),
+			"notes": capture_notes,
+			"lines": normalized_lines,
+			**(
+				{"delivery_note": stop.delivery_note}
+				if stop.delivery_note and frappe.db.has_column("Mobile Return Capture", "delivery_note")
+				else {}
+			),
+		}
+	)
+	capture.insert(ignore_permissions=True)
+	_attach_photos(capture)
+	amount = _estimate_return_lines_amount(normalized_lines, stop)
+	auto_ok = _suggest_return_within_auto_approve(amount, stop, settings)
+	return _finish(capture, auto_ok, amount, order_base)
+
+
+@frappe.whitelist(allow_guest=True)
+def approve_pending_return_capture(capture_name=None):
+	"""Admin: promote a suggested return to Captured and run credit-note / DN return."""
+	name = cstr(capture_name or "").strip()
+	if not name or name.lower() in ("null", "undefined", "none"):
+		frappe.throw(_("Return capture is required."))
+	if not frappe.db.exists("Mobile Return Capture", name):
+		frappe.throw(_("Return capture {0} not found").format(name), frappe.DoesNotExistError)
+	frappe.flags.ignore_permissions = True
+	capture = frappe.get_doc("Mobile Return Capture", name)
+	frappe.flags.ignore_permissions = False
+	status = cstr(capture.status or "")
+	if status not in ("Pending Approval", "Error"):
+		frappe.throw(_("Only Pending Approval returns can be approved (got {0}).").format(status))
+
+	trip_name = cstr(capture.delivery_trip or "").strip()
+	stop_idx = cint(capture.stop_idx)
+	if not trip_name or not frappe.db.exists("Delivery Trip", trip_name):
+		frappe.throw(_("Delivery Trip missing on capture."))
+	frappe.flags.ignore_permissions = True
+	trip = frappe.get_doc("Delivery Trip", trip_name)
+	frappe.flags.ignore_permissions = False
+	stop = next((s for s in trip.delivery_stops if s.idx == stop_idx), None)
+	if not stop:
+		frappe.throw(_("Stop {0} not found on trip.").format(stop_idx))
+
+	capture.db_set("status", "Captured", update_modified=True)
+	accounting = _process_return_accounting(capture, stop)
+	frappe.db.commit()
+	return {
+		"name": capture.name,
+		"status": frappe.db.get_value("Mobile Return Capture", capture.name, "status") or "Captured",
+		"credit_note": accounting.get("credit_note"),
+		"debit_note": accounting.get("debit_note"),
+		"delivery_note_return": accounting.get("delivery_note_return"),
+		"process_error": accounting.get("process_error"),
+	}
 
 
 @frappe.whitelist()

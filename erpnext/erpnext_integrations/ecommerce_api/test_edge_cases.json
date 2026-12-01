@@ -3487,6 +3487,26 @@
       "expect": "ok"
     },
     {
+      "id": "tms_save_settings_suggest_return_auto_approve_pct_dirty",
+      "source": "regression",
+      "bug": "suggest_return_auto_approve_pct null/empty/oversize must coerce 0–100, never TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.save_tms_settings",
+      "args": {
+        "suggest_return_auto_approve_pct": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "tms_save_settings_suggest_return_auto_approve_pct_clamp",
+      "source": "regression",
+      "bug": "suggest_return_auto_approve_pct >100 clamps to 100",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.save_tms_settings",
+      "args": {
+        "suggest_return_auto_approve_pct": 250
+      },
+      "expect": "ok"
+    },
+    {
       "id": "tms_propose_due_for_order_nulls",
       "source": "regression",
       "bug": "propose_due_for_order with all nulls returns strategy dict, never TypeError/500",
@@ -3799,10 +3819,20 @@
     {
       "id": "tms_driver_get_my_trips_dirty_date",
       "source": "regression",
-      "bug": "driver_get_my_trips with null/garbage date falls back to today, never TypeError",
+      "bug": "driver_get_my_trips with null/garbage date treats as all (active routes), never TypeError",
       "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_get_my_trips",
       "args": {
         "date": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "tms_driver_get_my_trips_all",
+      "source": "regression",
+      "bug": "driver_get_my_trips date=all returns active trips without TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_get_my_trips",
+      "args": {
+        "date": "all"
       },
       "expect": "ok"
     },
@@ -4561,6 +4591,23 @@
       "expect": "error"
     },
     {
+      "id": "sync_trip_stops_from_order_all_null",
+      "source": "regression",
+      "bug": "Pedidos→Entregas stop sync with null SO/DN/address must return controlled updated=0 (not 500)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.sync_trip_stops_from_order",
+      "args": {
+        "sales_order": null,
+        "delivery_note": null,
+        "address_name": null,
+        "street": null,
+        "customer": null
+      },
+      "expect": {
+        "updated": 0
+      }
+    },
+
+    {
       "id": "save_pricing_rule_item_code_empty_targets",
       "source": "regression",
       "bug": "save_pricing_rule apply_on Item Code with empty applicable_items must controlled error, not ERPNext 417 Item Code is not added in the table",
@@ -4765,6 +4812,29 @@
         "stop_idx": null,
         "lines": null,
         "signature_base64": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "driver_suggest_return_capture_null_lines",
+      "source": "regression",
+      "bug": "driver_suggest_return_capture(lines=null) must controlled-fail — Pending Approval path must not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_suggest_return_capture",
+      "args": {
+        "trip_name": "",
+        "stop_idx": null,
+        "lines": null,
+        "notes": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "approve_pending_return_capture_null",
+      "source": "regression",
+      "bug": "approve_pending_return_capture(null) must controlled-fail, not AttributeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.approve_pending_return_capture",
+      "args": {
+        "capture_name": null
       },
       "expect": "fail"
     },
@@ -5006,6 +5076,16 @@
         "horizon_days": 14,
         "include_open_backlog": 1,
         "company": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "tms_get_trip_delivery_summary_boxes_fields",
+      "source": "regression",
+      "bug": "get_trip_delivery_summary stamps box_count/cargo_checked/totals.boxes without TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.get_trip_delivery_summary",
+      "args": {
+        "trip_name": "MAT-DT-2026-00015"
       },
       "expect": "ok"
     },
@@ -7434,6 +7514,17 @@
       "expect": "no_500",
       "source": "regression",
       "bug": "Delivery MAT gate with null preorder_name is controlled (no AttributeError)"
+    },
+    {
+      "id": "set_guest_preorder_status_no_back_from_delivery",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.set_guest_preorder_status",
+      "args": {
+        "preorder_name": "SAL-ORD-2026-00913",
+        "target_status": "Preparado"
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "Delivery/Completado cannot jump back to Armado/Orden/Consulta (controlled ValidationError snackbar)"
     },
     {
       "id": "set_guest_preorder_status_en_delivery_legacy_alias",

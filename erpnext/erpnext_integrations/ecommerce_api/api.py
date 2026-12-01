@@ -7616,6 +7616,8 @@ def get_guest_preorder(preorder_name):
 	payload["trip_name"] = lg.get("trip_name")
 	payload["trip_status"] = lg.get("trip_status")
 	payload["stop_idx"] = lg.get("stop_idx")
+	payload["stop_visited"] = 1 if cint(lg.get("visited") or 0) else 0
+	payload["stop_outcome"] = cstr(lg.get("outcome") or "").strip() or None
 	payload["vehicle"] = lg.get("vehicle")
 	payload["vehicle_plate"] = lg.get("vehicle_plate")
 	# Optional patente suggestion (before / without MAT) — fill plate display if trip has none.
@@ -7740,6 +7742,36 @@ def get_guest_preorder(preorder_name):
 		)
 	except Exception:
 		payload["can_decide_creation_review"] = 0
+	# Soft delivery progress for Pedidos cajas tint (may lag while driver is offline).
+	payload["cargo_checked"] = 0
+	dn_for_cargo = cstr(payload.get("delivery_note") or "").strip()
+	if dn_for_cargo:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+				_cargo_check_complete_for_dn,
+			)
+
+			planned = []
+			for row in frappe.get_all(
+				"Delivery Note Item",
+				filters={"parent": dn_for_cargo},
+				fields=["idx", "item_code", "qty"],
+				order_by="idx asc",
+				ignore_permissions=True,
+			):
+				code = cstr(row.item_code or "").strip()
+				if not code:
+					continue
+				planned.append(
+					{"idx": cint(row.idx), "item_code": code, "qty": flt(row.qty)}
+				)
+			if _cargo_check_complete_for_dn(dn_for_cargo, planned):
+				payload["cargo_checked"] = 1
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"cargo_checked stamp on get_guest_preorder {preorder_name}",
+			)
 	return payload
 
 
@@ -8777,6 +8809,27 @@ def set_guest_preorder_status(
 
 	current = _display_status(so)
 	current_base = _pipeline_base_status(current)
+	# UI may show Delivery (on) via MAT overlay while SO.status is still Preparado.
+	effective_base = current_base
+	try:
+		lg = (_tms_logistics_map_for_orders([preorder_name]) or {}).get(preorder_name) or {}
+		trip_st = cstr(lg.get("trip_status") or "").strip()
+		if current_base != "Completado" and trip_st in ("In Transit", "Completed"):
+			effective_base = "Delivery"
+	except Exception:
+		trip_st = ""
+
+	# Mid-delivery / Completado: never jump back to Consulta · Orden · Armado
+	# (Pedidos shows a snackbar; keep the server consistent).
+	if effective_base in ("Delivery", "Completado") and target_status in (
+		"Consulta",
+		"Orden",
+		"Preparado",
+	):
+		frappe.throw(
+			_("Cannot be changed to previous steps when on {0}").format(effective_base),
+			title=_("Pipeline locked"),
+		)
 
 	# Soft Consulta — never cancel/archive just to go back.
 	if target_status == "Consulta":
@@ -9439,6 +9492,17 @@ def update_guest_preorder_details(preorder_name, data=None):
 				_apply_guest_vehicle_tag(so, val)
 			else:
 				_update_guest_preorder_tag(so, tag_key, val)
+			# Pedidos "Dirección de entrega" is saved as guest_address — also
+			# materialize SO shipping Address so MAT / Entregas refresh sees it.
+			if data_key == "guest_address" and val and addr_val is None:
+				if sync_cust_addr:
+					_set_customer_zone_and_address(
+						so.customer,
+						address_line1=val,
+					)
+				else:
+					_set_preorder_shipping_address_line(so, val)
+				geo_touched = True
 			guest_tags_touched = True
 	# Changing horario without slots → seed preset blocks (same as CRM).
 	if "guest_preferred_hours" in data and "guest_preferred_hour_slots" not in data:
@@ -9598,6 +9662,36 @@ def update_guest_preorder_details(preorder_name, data=None):
 	)
 	if any(k in data for k in material_keys):
 		_requeue_seller_amend_review(current_name, reason="seller_amend_details")
+
+	# Pedidos address / client edits → push onto remito + MAT stops (Entregas refresh).
+	if any(
+		k in data
+		for k in (
+			"customer",
+			"customer_name",
+			"guest_address",
+			"address_line1",
+			"address",
+		)
+	):
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+				sync_trip_stops_from_order,
+			)
+
+			sync_trip_stops_from_order(
+				sales_order=current_name,
+				customer=cstr(so.customer or "").strip() or None,
+				street=cstr(
+					data.get("guest_address")
+					or data.get("address_line1")
+					or data.get("address")
+					or ""
+				).strip()
+				or None,
+			)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "sync_trip_stops_from_order preorder details")
 
 	frappe.db.commit()
 	return get_guest_preorder(current_name)
@@ -10738,6 +10832,8 @@ def _tms_logistics_map_for_orders(order_names):
 				"trip_name": r.trip_name,
 				"trip_status": r.trip_status,
 				"stop_idx": cint(r.stop_idx) or None,
+				"visited": 1 if cint(r.visited) else 0,
+				"outcome": cstr(r.outcome or "").strip() or None,
 				"vehicle": veh,
 				"vehicle_plate": plate,
 				"driver": cstr(r.driver or "").strip() or None,
@@ -10776,6 +10872,8 @@ def _tms_logistics_map_for_orders(order_names):
 			"trip_name": (trip or {}).get("trip_name"),
 			"trip_status": (trip or {}).get("trip_status"),
 			"stop_idx": (trip or {}).get("stop_idx"),
+			"visited": (trip or {}).get("visited") or 0,
+			"outcome": (trip or {}).get("outcome"),
 			"vehicle": (trip or {}).get("vehicle"),
 			"vehicle_plate": (trip or {}).get("vehicle_plate"),
 			"driver": (trip or {}).get("driver"),
