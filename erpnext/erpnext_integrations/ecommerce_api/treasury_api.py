@@ -1,7 +1,11 @@
 """i056 — two-bucket treasury ledger (Cuenta A / Cuenta B).
 
-Cuenta A ≈ WHITE / facturación; Cuenta B ≈ BLACK / borrador (POS sale_mode),
-with MoP fallback (cash→A, card/transfer→B) when sale_mode is missing.
+Cuenta A ≈ caja / efectivo + WHITE (Factura A/B/C).
+Cuenta B ≈ card/transfer + BLACK non-cash (borrador without cash).
+
+Cash cobros always stay on A — even after a Borrador SI is issued on delivery —
+so delivery efectivo does not “disappear” from Cuenta A. WHITE always A.
+BLACK only forces B for non-cash MoPs. MoP fallback when sale_mode is missing.
 
 Auto rows are derived on read: POS day totals, Payment Entry cobros on
 pedidos (incl. partial / delivery), leftover fully-paid SOs, paid compras.
@@ -113,16 +117,25 @@ def _account_for_mop(kind: str) -> str:
 
 
 def _account_for_flow(sale_mode: str | None = None, mop: str | None = None) -> str:
-	"""Cuenta A = WHITE / facturación; Cuenta B = BLACK / borrador / no factura.
+	"""Route cobro → Cuenta A/B.
 
-	Matches POS «Cuenta A/B» toggles. MoP only used when sale_mode is missing.
+	- Cash (efectivo) always → A (caja), even when SI is Borrador/BLACK.
+	- WHITE (Factura A/B/C) → A.
+	- BLACK + card/transfer/other → B.
+	- No sale_mode → MoP fallback (cash→A, else B).
 	"""
-	mode = (sale_mode or "").strip().upper()
-	if mode == "BLACK":
-		return "B"
+	raw = cstr(mop or "").strip().lower()
+	kind = raw if raw in POS_MOPS else (_mop_kind(mop) if mop not in (None, "") else "other")
+
+	if kind == "cash":
+		return "A"
+
+	mode = cstr(sale_mode or "").strip().upper()
 	if mode == "WHITE":
 		return "A"
-	return _account_for_mop(mop or "other")
+	if mode == "BLACK":
+		return "B"
+	return _account_for_mop(kind)
 
 
 def _company(company=None) -> str:
@@ -504,9 +517,9 @@ def _pe_so_cobro_rows(company: str | None, start, end) -> list[dict]:
 	"""Payment Entry Receive → Sales Order cobros (incl. partial / delivery).
 
 	Dated by PE posting_date so today's delivery collect shows today — not on the
-	old SO transaction_date. Routes WHITE→A / BLACK→B when SI remarks carry
-	sale_mode (WHITE wins after Borrador→Factura upgrade so the same cobro moves
-	B→A with no new Payment Entry); else MoP (cash→A, card/transfer→B).
+	old SO transaction_date. Routes via ``_account_for_flow``: cash stays on A
+	even after Borrador; WHITE→A; BLACK non-cash→B. WHITE wins after
+	Borrador→Factura upgrade so card/transfer cobros move B→A with no new PE.
 	"""
 	co_sql, values = _company_clause("pe", company)
 	values.update({"start": start, "end": end})

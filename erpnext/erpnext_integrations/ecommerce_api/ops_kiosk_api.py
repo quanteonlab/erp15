@@ -1098,6 +1098,7 @@ def _armado_has_activity(progress: dict | None) -> bool:
 
 
 ARMADO_CHANGED_DISPLAY = "Armado (cambios)"
+ARMADO_PARTIAL_DISPLAY = "Armado (parcial)"
 
 
 def _set_awaiting_rearm(so_name: str, on: bool) -> None:
@@ -1120,9 +1121,12 @@ def _set_awaiting_rearm(so_name: str, on: bool) -> None:
 
 
 def apply_armado_changed_display(row) -> dict | None:
-	"""Pipeline facet: stale pack reads Armado (cambios) until it is re-confirmed.
+	"""Pipeline facets for mid-armado / stale pack (display only).
 
-	Stored status stays Orden / Preparado / Delivery. Completado is left alone.
+	- Armado (cambios): pack is stale until re-confirmed.
+	- Armado (parcial): Orden with saved pack progress, not yet confirm→Preparado.
+
+	Stored ERP status stays Orden / Preparado / Delivery. Completado is left alone.
 	"""
 	if not isinstance(row, dict):
 		return row
@@ -1131,11 +1135,19 @@ def apply_armado_changed_display(row) -> dict | None:
 	changed = cint(summary.get("changed")) or cint(progress.get("changed"))
 	awaiting = cint(summary.get("awaiting_rearm")) or cint(progress.get("awaiting_rearm"))
 	admin_max = cint(summary.get("admin_max_revised")) or cint(progress.get("admin_max_revised"))
+	bucket = cstr(summary.get("bucket") or progress.get("bucket") or "")
 	disp = cstr(row.get("display_status") or row.get("status") or "")
 	if disp.startswith("Completado"):
 		base = "Completado"
 	elif disp.startswith("Delivery") or disp == "En Delivery":
 		base = "Delivery"
+	elif disp == ARMADO_PARTIAL_DISPLAY:
+		base = "Orden"
+	elif disp == ARMADO_CHANGED_DISPLAY:
+		# Demoted rework sits on Orden; otherwise treat as Preparado facet.
+		base = "Orden" if awaiting else "Preparado"
+	elif disp.startswith("Armado ("):
+		base = "Orden" if "parcial" in disp.lower() else "Preparado"
 	else:
 		base = disp
 	if base in ("Consulta", "Archivado", "Cancelled", "Closed", "Completado"):
@@ -1143,6 +1155,10 @@ def apply_armado_changed_display(row) -> dict | None:
 	# Fingerprint differs, admin raised max, or demoted to Orden and not re-confirmed.
 	if changed or admin_max or (awaiting and base == "Orden"):
 		row["display_status"] = ARMADO_CHANGED_DISPLAY
+		return row
+	# Mid-armado Guardar: some/all lines packed or missing, still on Orden.
+	if base == "Orden" and bucket in ("partial", "ready"):
+		row["display_status"] = ARMADO_PARTIAL_DISPLAY
 	return row
 
 
@@ -1482,7 +1498,9 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 			progress = _load_armado_progress(so.name)
 			item_rows = list(so.items or [])
 			changed = _armado_changed_since_save(item_rows, progress)
+	summary = _summarize_progress(item_rows, progress)
 	detail["armado_progress"] = progress
+	detail["progress_summary"] = summary
 	detail["armado_changed"] = 1 if changed else 0
 	detail["armado_last_saved_at"] = progress.get("last_saved_at") or ""
 	detail["armado_last_saved_by"] = progress.get("last_saved_by") or ""
@@ -1491,6 +1509,8 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 	detail["armado_write_locked"] = 1 if _armado_trip_in_route(so.name) else 0
 	disp = _display_status(so)
 	detail["display_status"] = disp
+	apply_armado_changed_display(detail)
+	# Writable gate uses stored pipeline step (not Armado facets).
 	# Orden + Consulta writable (weigh before promote). Preparado / Delivery stay
 	# editable so Guardar works when ops moves Delivery → Armado (write path demotes
 	# back to Orden). Completado / Archivado stay read-only. Trip in-route locks

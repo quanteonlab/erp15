@@ -3196,6 +3196,17 @@ def suite_5_11_pos_session():
             assert stored[rows[0]["line_key"]]["packed"] is True, stored
             assert stored[rows[0]["line_key"]].get("packed_by"), stored
             assert "NO-SUCH-SKU" not in stored
+            # Mid-armado Guardar → pipeline facet Armado (parcial) while still Orden.
+            assert (upd.get("order") or {}).get("display_status") == "Armado (parcial)", (
+                (upd.get("order") or {}).get("display_status"),
+                ((upd.get("order") or {}).get("progress_summary") or {}).get("bucket"),
+            )
+            detail_partial = api.get_guest_preorder(so_name)
+            assert detail_partial.get("display_status") == "Armado (parcial)", (
+                detail_partial.get("display_status"),
+                (detail_partial.get("progress_summary") or {}).get("bucket"),
+            )
+            assert _display_status(frappe.get_doc("Sales Order", so_name)) == "Orden"
             # Pack-only (no scale) must show "(manual)" in Actividad — not weighed_by noise.
             from erpnext.erpnext_integrations.ecommerce_api import doc_activity as da
 
@@ -3465,6 +3476,10 @@ def suite_5_11_pos_session():
 
         if not frappe.db.exists("DocType", "Treasury Account"):
             return
+        # Delivery cash + Borrador SI must stay on Cuenta A (not only B).
+        assert ta._account_for_flow("BLACK", "cash") == "A"
+        assert ta._account_for_flow("BLACK", "card") == "B"
+        assert ta._account_for_flow("WHITE", "transfer") == "A"
         acc = ta.list_treasury_accounts()
         assert isinstance(acc, dict) and len(acc.get("accounts") or []) == 2
         led = ta.list_treasury_ledger(from_date="null", to_date="")

@@ -8868,11 +8868,33 @@
     {
       "id": "treasury_account_for_flow_sale_mode",
       "source": "regression",
-      "bug": "WHITE→A BLACK→B; mop fallback only when sale_mode missing — never TypeError on nulls",
+      "bug": "null sale_mode/mop must not TypeError (MoP fallback)",
       "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._account_for_flow",
       "args": {
         "sale_mode": null,
         "mop": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "treasury_account_for_flow_black_cash_stays_a",
+      "source": "regression",
+      "bug": "delivery cash cobro after Borrador SI must stay Cuenta A (not vanish into B-only view)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._account_for_flow",
+      "args": {
+        "sale_mode": "BLACK",
+        "mop": "cash"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "treasury_account_for_flow_black_card_is_b",
+      "source": "regression",
+      "bug": "BLACK + card still routes to Cuenta B",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._account_for_flow",
+      "args": {
+        "sale_mode": "BLACK",
+        "mop": "card"
       },
       "expect": "ok"
     },

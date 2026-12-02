@@ -8392,6 +8392,9 @@ def _pipeline_base_status(status_or_display) -> str:
 		return s
 	if s.startswith("Completado"):
 		return "Completado"
+	# Mid-armado save facet — still Orden until confirm→Preparado.
+	if s == "Armado (parcial)":
+		return "Orden"
 	if s == "Armado (cambios)" or s.startswith("Armado ("):
 		return "Preparado"
 	if s.startswith("Delivery") or s == "En Delivery":
@@ -13822,6 +13825,10 @@ def get_preorder_invoice_state(preorder_name=None):
 	]
 	remaining_amount = sum(flt(r.get("remaining_amount")) for r in remaining_lines)
 	has_si = bool(si_names) or bool(latest)
+	borrador_names = _borrador_si_names_for_so(preorder_name)
+	has_borrador_si = bool(borrador_names)
+	if latest and _sales_invoice_is_borrador(latest):
+		has_borrador_si = True
 	has_formal_si = any(not _sales_invoice_is_borrador(n) for n in (si_names or []) if n)
 	if latest and not _sales_invoice_is_borrador(latest):
 		has_formal_si = True
@@ -13907,6 +13914,8 @@ def get_preorder_invoice_state(preorder_name=None):
 		},
 		"requires_factura_a": requires_fa,
 		"factura_a_status": fa_status,
+		"has_borrador_si": has_borrador_si,
+		"borrador_invoices": borrador_names or None,
 		"suggested_mode": suggested_mode,
 		"afip_ready": afip_ready,
 		"afip_warning": afip_warning,
