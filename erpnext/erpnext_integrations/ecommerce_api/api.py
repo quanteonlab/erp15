@@ -13121,6 +13121,11 @@ def _default_invoice_templates(company=None):
 	def _name(t):
 		return cstr(_tname(t) or "").lower()
 
+	def _is_tear_template_name(name: str) -> bool:
+		# Cut-line / stub strip variants (· tira, recortable) — not for Borrador.
+		n = cstr(name or "").lower()
+		return "tira" in n or "recortable" in n or "tear" in n
+
 	pools = {"negro": [], "factura_a": [], "factura_b": [], "factura_c": []}
 	for t in templates:
 		if not isinstance(t, dict):
@@ -13144,21 +13149,38 @@ def _default_invoice_templates(company=None):
 				"borrador",
 			)
 		):
+			# Borrador must not offer cut-strip variants.
+			if _is_tear_template_name(name):
+				continue
 			pools["negro"].append(row)
 
-	def _pick(pool, *needles):
+	def _pick(pool, *needles, prefer_no_tear=False):
 		needles_l = [n.lower() for n in needles]
+		matched = []
 		for t in pool:
 			name = cstr(t.get("template_name") or "").lower()
 			if any(n in name for n in needles_l):
-				return {
-					"template_id": t.get("template_id"),
-					"template_name": t.get("template_name"),
-				}
-		if pool:
+				matched.append(t)
+		if prefer_no_tear:
+			plain = [t for t in matched if not _is_tear_template_name(t.get("template_name"))]
+			if plain:
+				matched = plain
+		if matched:
+			t = matched[0]
 			return {
-				"template_id": pool[0].get("template_id"),
-				"template_name": pool[0].get("template_name"),
+				"template_id": t.get("template_id"),
+				"template_name": t.get("template_name"),
+			}
+		if pool:
+			plain = (
+				[t for t in pool if not _is_tear_template_name(t.get("template_name"))]
+				if prefer_no_tear
+				else pool
+			)
+			t = (plain or pool)[0]
+			return {
+				"template_id": t.get("template_id"),
+				"template_name": t.get("template_name"),
 			}
 		return None
 
@@ -13169,6 +13191,7 @@ def _default_invoice_templates(company=None):
 			"documento no valido",
 			"no valid",
 			"borrador",
+			prefer_no_tear=True,
 		),
 		"factura_a": _pick(pools["factura_a"], "factura a (a4)", "factura a"),
 		"factura_b": _pick(pools["factura_b"], "factura b (a4)", "factura b"),
