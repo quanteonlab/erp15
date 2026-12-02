@@ -1125,6 +1125,8 @@ def apply_armado_changed_display(row) -> dict | None:
 
 	- Armado (cambios): pack is stale until re-confirmed.
 	- Armado (parcial): Orden with saved pack progress, not yet confirm→Preparado.
+	- Preparado/Delivery (armado incompleto): pipeline advanced without pack ready
+	  (force Delivery / skip Empaque) — same truth Entregas uses for ``complete``.
 
 	Stored ERP status stays Orden / Preparado / Delivery. Completado is left alone.
 	"""
@@ -1141,6 +1143,8 @@ def apply_armado_changed_display(row) -> dict | None:
 		base = "Completado"
 	elif disp.startswith("Delivery") or disp == "En Delivery":
 		base = "Delivery"
+	elif disp.startswith("Preparado"):
+		base = "Preparado"
 	elif disp == ARMADO_PARTIAL_DISPLAY:
 		base = "Orden"
 	elif disp == ARMADO_CHANGED_DISPLAY:
@@ -1159,6 +1163,15 @@ def apply_armado_changed_display(row) -> dict | None:
 	# Mid-armado Guardar: some/all lines packed or missing, still on Orden.
 	if base == "Orden" and bucket in ("partial", "ready"):
 		row["display_status"] = ARMADO_PARTIAL_DISPLAY
+		return row
+	# Pipeline past Orden without every line packed/faltante — same truth as Entregas.
+	# Do not clobber live TMS/PoD chips (on / partial / done / pickup Wh…); those
+	# already mean the truck moved. Entregas still shows armadoIncomplete separately.
+	if base == "Preparado" and bucket != "ready":
+		row["display_status"] = "Preparado (armado incompleto)"
+	elif base == "Delivery" and bucket != "ready":
+		if disp in ("Delivery", "En Delivery", "Delivery (plan)", "Delivery (pend)"):
+			row["display_status"] = "Delivery (armado incompleto)"
 	return row
 
 

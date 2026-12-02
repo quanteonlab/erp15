@@ -2017,7 +2017,9 @@ def suite_5_9_master_data():
             so_name = out.get("preorder_name") or out.get("name")
             api.set_guest_preorder_status(so_name, "Orden")
             manual = api.set_guest_preorder_status(so_name, "Preparado")
-            assert str(manual.get("display_status") or "") == "Preparado", manual
+            # Force Preparado without pack → incompleto facet (same truth as Entregas).
+            assert api._pipeline_base_status(manual.get("display_status")) == "Preparado", manual
+            assert "armado incompleto" in str(manual.get("display_status") or "").lower(), manual
             # Manual pipeline flip must not set external KV.
             assert not manual.get("external_status_change"), manual.get("external_status_change")
             # Back to Orden then promote via armado source.
@@ -2027,6 +2029,7 @@ def suite_5_9_master_data():
             assert change.get("source") == "armado", change
             assert change.get("status") == "Preparado", change
             assert change.get("fingerprint"), change
+            assert api._pipeline_base_status(ext.get("display_status")) == "Preparado", ext
             versions = frappe.get_all(
                 "Version",
                 filters={"ref_doctype": "Sales Order", "docname": so_name},
@@ -3472,8 +3475,82 @@ def suite_5_11_pos_session():
                 frappe.delete_doc("Table Extra Schema", scope, ignore_permissions=True, force=True)
             frappe.db.commit()
 
+    def check_force_delivery_armado_incomplete_facet():
+        """Partial pack + Pedidos force Delivery → incompleto facet, complete=0."""
+        from erpnext.erpnext_integrations.ecommerce_api import api
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+        frappe.set_user("Administrator")
+        stock = frappe.get_all(
+            "Item",
+            filters={"disabled": 0, "is_stock_item": 1},
+            fields=["item_code"],
+            limit=2,
+        )
+        assert len(stock) >= 2, "need two stock items for partial pack"
+        so_name = None
+        try:
+            out = api.create_guest_preorder(
+                items=[{"item_code": r.item_code, "qty": 1, "rate": 10} for r in stock],
+                guest_name="Smoke Armado Force Delivery Incomplete",
+                guest_notes="force delivery incomplete pack",
+            )
+            so_name = out.get("preorder_name") or out.get("name")
+            api.set_guest_preorder_status(so_name, "Orden")
+            sheet = oka.get_armado_order(so_name)
+            rows = (sheet.get("order") or {}).get("items") or []
+            assert len(rows) >= 2, sheet
+            # Pack only the first line — leave the rest pending (true parcial).
+            oka.update_armado_items(
+                preorder_name=so_name,
+                items=[
+                    {
+                        "item_code": r["item_code"],
+                        "qty": r.get("qty") or 1,
+                        "rate": r.get("rate") or 10,
+                    }
+                    for r in rows
+                ],
+                packed={rows[0]["line_key"]: True},
+            )
+            pub = oka._armado_progress_public(so_name) or {}
+            assert pub.get("bucket") == "partial", pub
+            assert cint(pub.get("complete")) == 0, pub
+            detail_partial = api.get_guest_preorder(so_name)
+            assert detail_partial.get("display_status") == "Armado (parcial)", detail_partial.get(
+                "display_status"
+            )
+            api.set_guest_preorder_status(so_name, "Delivery", allow_no_mat=1)
+            detail = api.get_guest_preorder(so_name)
+            assert detail.get("display_status") == "Delivery (armado incompleto)", (
+                detail.get("display_status"),
+                (detail.get("armado_progress") or {}).get("bucket"),
+            )
+            assert cint((detail.get("armado_progress") or {}).get("complete")) == 0, detail.get(
+                "armado_progress"
+            )
+            from erpnext.erpnext_integrations.ecommerce_api.api import _pipeline_base_status
+
+            assert _pipeline_base_status(detail.get("display_status")) == "Delivery"
+        finally:
+            if so_name and frappe.db.exists("Sales Order", so_name):
+                doc = frappe.get_doc("Sales Order", so_name)
+                if cint(doc.docstatus) == 1:
+                    doc.flags.ignore_permissions = True
+                    doc.cancel()
+                frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            scope = f"ops.armado.progress::{so_name}" if so_name else ""
+            if scope and frappe.db.exists("Table Extra Schema", scope):
+                frappe.delete_doc("Table Extra Schema", scope, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
     _run("5.11.6c armado access link mint/verify", check_armado_access_link_mint_verify, "S2")
     _run("5.11.6d partial armado progress + boxes", check_partial_armado_progress, "S2")
+    _run(
+        "5.11.6d1 force Delivery keeps armado incompleto facet",
+        check_force_delivery_armado_incomplete_facet,
+        "S2",
+    )
     _run("5.11.7 list_pos_profiles", check_pos_profiles, "S3")
     _run("5.11.8 list_cash_register_sessions", check_cash_sessions, "S3")
     _run("5.11.9 list_pos_profile_meta", check_pos_profile_meta, "S3")

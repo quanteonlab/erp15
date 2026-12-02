@@ -8397,6 +8397,8 @@ def _pipeline_base_status(status_or_display) -> str:
 		return "Orden"
 	if s == "Armado (cambios)" or s.startswith("Armado ("):
 		return "Preparado"
+	if s.startswith("Preparado"):
+		return "Preparado"
 	if s.startswith("Delivery") or s == "En Delivery":
 		return "Delivery"
 	return s
@@ -8833,17 +8835,24 @@ def set_guest_preorder_status(
 	except Exception:
 		trip_st = ""
 
-	# Mid-delivery / Completado: never jump back to Consulta · Orden · Armado
-	# (Pedidos shows a snackbar; keep the server consistent).
-	if effective_base in ("Delivery", "Completado") and target_status in (
-		"Consulta",
-		"Orden",
-		"Preparado",
-	):
-		frappe.throw(
-			_("Cannot be changed to previous steps when on {0}").format(effective_base),
-			title=_("Pipeline locked"),
-		)
+	# Completado: never jump back (Pedidos snackbar + server).
+	# Delivery: Pedidos cannot go back; Armado source may demote → Orden for
+	# rework until the MAT is In Transit / Completed (write_locked).
+	if target_status in ("Consulta", "Orden", "Preparado"):
+		if effective_base == "Completado":
+			frappe.throw(
+				_("Cannot be changed to previous steps when Completado"),
+				title=_("Pipeline locked"),
+			)
+		if effective_base == "Delivery":
+			armado_rework = pipeline_source == "armado" and target_status == "Orden"
+			if not armado_rework or trip_st in ("In Transit", "Completed"):
+				frappe.throw(
+					_("Cannot be changed to previous steps when on {0}").format(
+						effective_base
+					),
+					title=_("Pipeline locked"),
+				)
 
 	# Soft Consulta — never cancel/archive just to go back.
 	if target_status == "Consulta":
