@@ -940,6 +940,15 @@ def _normalize_pack_change_value(field: str, value):
     return value
 
 
+def _coerce_weight_pack_unit(stock_uom, unit):
+    """WEIGHT/medida + blank unit → Kg (import/create/update/export consistency)."""
+    from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import (
+        coerce_pack_unit_for_stock_uom,
+    )
+
+    return coerce_pack_unit_for_stock_uom(stock_uom, unit)
+
+
 def _ensure_unit_sku_column() -> bool:
     """Create custom_unit_sku if missing. Returns True when the column is available."""
     if frappe.db.has_column("Item", "custom_unit_sku"):
@@ -1721,6 +1730,25 @@ def _save_product_row_impl(item_code, changes, price_list=None, commit=True, war
                 uom_rewrite = (prev_uom, cstr(new_uom))
                 updates.pop("stock_uom", None)
 
+        # WEIGHT/medida must always carry a measure (default Kg) — coerce on write.
+        from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import is_medida_uom
+
+        eff_uom = (
+            (uom_rewrite[1] if uom_rewrite else None)
+            or updates.get("stock_uom")
+            or cstr(frappe.db.get_value("Item", item_code, "stock_uom") or "").strip()
+        )
+        if "custom_pack_unit" in updates:
+            updates["custom_pack_unit"] = _coerce_weight_pack_unit(
+                eff_uom, updates.get("custom_pack_unit")
+            )
+        elif is_medida_uom(eff_uom) and frappe.db.has_column("Item", "custom_pack_unit"):
+            cur_unit = cstr(
+                frappe.db.get_value("Item", item_code, "custom_pack_unit") or ""
+            ).strip()
+            if not cur_unit:
+                updates["custom_pack_unit"] = _coerce_weight_pack_unit(eff_uom, None)
+
         if "custom_control_stock" in updates:
             updates["custom_control_stock"] = 1 if cint(updates["custom_control_stock"]) else 0
 
@@ -1976,7 +2004,9 @@ def create_product_row(item_code=None, changes=None, price_list=None, activate=0
     ensure_product_manager_custom_fields()
     pack_qty = _normalize_pack_change_value("pack_qty", changes.get("pack_qty"))
     pack_size = _normalize_pack_change_value("pack_size", changes.get("pack_size"))
-    pack_unit = _normalize_pack_change_value("unit", changes.get("unit"))
+    pack_unit = _coerce_weight_pack_unit(
+        stock_uom, _normalize_pack_change_value("unit", changes.get("unit"))
+    )
 
     # Catalog stock badges opt-in (custom_control_stock). ERPNext is_stock_item
     # follows when enabling; both default off for new products.
@@ -3548,7 +3578,11 @@ def _cell_for_share_col(row: dict, col_id: str):
     if col_id == "size":
         return row.get("pack_size")
     if col_id == "unit":
-        return row.get("unit")
+        from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import (
+            export_pack_unit_for_row,
+        )
+
+        return export_pack_unit_for_row(row.get("stock_uom"), row.get("unit"))
     if col_id == "on":
         return row.get("is_active")
     if col_id == "tags":
@@ -3770,6 +3804,10 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
         "image_url",
     ]
 
+    from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import (
+        export_pack_unit_for_row,
+    )
+
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=headers, extrasaction="ignore")
     writer.writeheader()
@@ -3779,6 +3817,7 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
             tags_s = "|".join(cstr(t) for t in tags if t)
         else:
             tags_s = cstr(tags or "")
+
         writer.writerow(
             {
                 "item_code": row.get("client_sku") or row.get("item_code") or "",
@@ -3789,7 +3828,7 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
                 "stock_uom": row.get("stock_uom") or "",
                 "pack_qty": row.get("pack_qty") if row.get("pack_qty") is not None else "",
                 "pack_size": row.get("pack_size") if row.get("pack_size") is not None else "",
-                "unit": row.get("unit") or "",
+                "unit": export_pack_unit_for_row(row.get("stock_uom"), row.get("unit")),
                 "price": row.get("list_price") if row.get("list_price") is not None else "",
                 "cost_price": row.get("cost_price") if row.get("cost_price") is not None else "",
                 "status": "En Stock" if cint(row.get("is_active", 1)) else "Agotado",
@@ -3799,6 +3838,54 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
         )
 
     return {"csv": _csv_with_excel_utf8_bom(output.getvalue())}
+
+
+@frappe.whitelist()
+def backfill_weight_pack_units():
+    """Set ``custom_pack_unit=Kg`` on medida/WEIGHT items that have a blank unit.
+
+    One-shot repair for Airtable/import rows that got stock_uom=WEIGHT without measure.
+    Idempotent; does not change items that already have Kg/G/L/mL (or any unit).
+    """
+    from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import (
+        DEFAULT_MEASURE_UNIT,
+        is_medida_uom,
+    )
+
+    ensure_product_manager_custom_fields()
+    if not frappe.db.has_column("Item", "custom_pack_unit"):
+        return {"ok": False, "updated": 0, "reason": "custom_pack_unit missing"}
+
+    rows = frappe.get_all(
+        "Item",
+        fields=["name", "stock_uom", "custom_pack_unit"],
+        filters={"disabled": 0},
+        ignore_permissions=True,
+    )
+    updated = 0
+    samples: list[str] = []
+    for row in rows or []:
+        if not is_medida_uom(row.get("stock_uom")):
+            continue
+        if cstr(row.get("custom_pack_unit") or "").strip():
+            continue
+        frappe.db.set_value(
+            "Item",
+            row["name"],
+            "custom_pack_unit",
+            DEFAULT_MEASURE_UNIT,
+            update_modified=False,
+        )
+        updated += 1
+        if len(samples) < 12:
+            samples.append(cstr(row["name"]))
+    frappe.db.commit()
+    return {
+        "ok": True,
+        "updated": updated,
+        "unit": DEFAULT_MEASURE_UNIT,
+        "samples": samples,
+    }
 
 
 # ---------------------------------------------------------------------------

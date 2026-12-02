@@ -7258,6 +7258,9 @@ TMS_SETTINGS_DEFAULTS = {
 	"delivery_lead_days": 1,
 	"drive_buffer_minutes_per_leg": 5,
 	"nearby_driver_max_km": 8,
+	# Driver receipt share shortcuts (WhatsApp / WeChat) next to Imprimir / Compartir.
+	"share_receipt_whatsapp": True,
+	"share_receipt_wechat": True,
 }
 
 
@@ -7449,6 +7452,8 @@ def save_tms_settings(
 	delivery_lead_days=None,
 	drive_buffer_minutes_per_leg=None,
 	nearby_driver_max_km=None,
+	share_receipt_whatsapp=None,
+	share_receipt_wechat=None,
 ):
 	return _persist_tms_settings(
 		{
@@ -7481,6 +7486,8 @@ def save_tms_settings(
 			"delivery_lead_days": delivery_lead_days,
 			"drive_buffer_minutes_per_leg": drive_buffer_minutes_per_leg,
 			"nearby_driver_max_km": nearby_driver_max_km,
+			"share_receipt_whatsapp": share_receipt_whatsapp,
+			"share_receipt_wechat": share_receipt_wechat,
 		},
 		commit=True,
 	)
@@ -7499,6 +7506,8 @@ def _persist_tms_settings(raw, commit=True):
 		"auto_credit_note_on_return",
 		"auto_credit_note_on_partial",
 		"sync_delivery_payment_to_so",
+		"share_receipt_whatsapp",
+		"share_receipt_wechat",
 	}
 	list_keys = {"auto_group_working_days", "auto_group_excluded_slots"}
 	int_keys = {

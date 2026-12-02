@@ -10477,6 +10477,25 @@
       "expect": "fail"
     },
     {
+      "id": "backfill_weight_pack_units_ok",
+      "source": "regression",
+      "bug": "backfill_weight_pack_units must return ok/updated without TypeError (WEIGHT blank unit → Kg)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.backfill_weight_pack_units",
+      "args": {},
+      "expect": "ok"
+    },
+    {
+      "id": "save_tms_settings_share_flags_null_ok",
+      "source": "regression",
+      "bug": "save_tms_settings share_receipt_whatsapp/wechat null must keep defaults (driver share shortcuts), never TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.save_tms_settings",
+      "args": {
+        "share_receipt_whatsapp": null,
+        "share_receipt_wechat": null
+      },
+      "expect": "ok"
+    },
+    {
       "id": "check_staff_login_null_ok",
       "source": "regression",
       "bug": "check_staff_login with null username/email must return exists=0 (no TypeError) for Empleados username warning",

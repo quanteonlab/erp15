@@ -149,6 +149,61 @@ def is_unidad_uom(uom_name, kind_hint=None) -> bool:
 	return uom_kind(uom_name, kind_hint) == "unidad"
 
 
+# Default measure when stock UOM is WEIGHT/medida and unit is blank (import/UI round-trips).
+DEFAULT_MEASURE_UNIT = "Kg"
+
+_MEASURE_ALIASES = {
+	"kg": "Kg",
+	"kgs": "Kg",
+	"kilo": "Kg",
+	"kilogram": "Kg",
+	"kilograms": "Kg",
+	"g": "G",
+	"gr": "G",
+	"gram": "G",
+	"grams": "G",
+	"l": "L",
+	"lt": "L",
+	"liter": "L",
+	"litre": "L",
+	"liters": "L",
+	"litres": "L",
+	"ml": "mL",
+	"milliliter": "mL",
+	"millilitre": "mL",
+}
+
+
+def canonical_measure_unit(value) -> str | None:
+	"""Normalize Kg/G/L/mL aliases; None if blank or not a measure."""
+	key = _norm_key(value)
+	if not key:
+		return None
+	return _MEASURE_ALIASES.get(key)
+
+
+def coerce_pack_unit_for_stock_uom(stock_uom, unit) -> str | None:
+	"""For medida stock UOMs, empty unit → Kg. Keep an existing measure as-is.
+
+	Non-medida UOMs: return canonical measure if given, else stripped unit or None.
+	"""
+	measure = canonical_measure_unit(unit)
+	if measure:
+		return measure
+	raw = _norm(unit)
+	if raw:
+		return raw
+	if is_medida_uom(stock_uom):
+		return DEFAULT_MEASURE_UNIT
+	return None
+
+
+def export_pack_unit_for_row(stock_uom, unit) -> str:
+	"""CSV export: WEIGHT/medida always emits a measure (default Kg)."""
+	coerced = coerce_pack_unit_for_stock_uom(stock_uom, unit)
+	return cstr(coerced or "")
+
+
 def _is_catalog_pickable_uom(name: str, stored_kind: str | None) -> bool:
 	"""Classic SilkOS UOMs (WEIGHT / Nos / CAJA|Box) + UOMs with an explicit kind.
 
