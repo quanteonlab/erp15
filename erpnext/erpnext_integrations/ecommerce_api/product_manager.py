@@ -3702,10 +3702,22 @@ def get_product_share_view(view_sku, page=1, page_length=5000):
 # ---------------------------------------------------------------------------
 
 
+def _csv_with_excel_utf8_bom(text: str) -> str:
+    """Prefix UTF-8 BOM so Excel on Windows does not mojibake accents (ArtÃ­culo)."""
+    t = cstr(text or "")
+    if not t or t.startswith("\ufeff"):
+        return t
+    return "\ufeff" + t
+
+
 @frappe.whitelist()
 def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
     if isinstance(filters, str):
         filters = json.loads(filters)
+
+    from erpnext.erpnext_integrations.ecommerce_api.catalog_system_items import (
+        is_system_catalog_sku,
+    )
 
     data = get_product_rows(
         filters=filters or {},
@@ -3715,6 +3727,13 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
         warehouse=warehouse,
     )
     rows = data.get("rows", [])
+    # System non-catalog Items (POS-CAJA, ENVIO-DELIVERY) — never export;
+    # re-import would hit Maintain Stock / abort the whole CSV.
+    rows = [
+        r
+        for r in rows
+        if not is_system_catalog_sku(r.get("client_sku") or r.get("item_code"))
+    ]
     if not rows:
         return {"csv": ""}
 
@@ -3728,7 +3747,7 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
         writer.writerow(labels)
         for row in projected:
             writer.writerow(row)
-        return {"csv": output.getvalue()}
+        return {"csv": _csv_with_excel_utf8_bom(output.getvalue())}
 
     # Canonical Migrar CSV headers — same names as custom import map fields
     # so export → import round-trips without remapping.
@@ -3777,7 +3796,7 @@ def export_rows(filters=None, price_list=None, warehouse=None, columns=None):
             }
         )
 
-    return {"csv": output.getvalue()}
+    return {"csv": _csv_with_excel_utf8_bom(output.getvalue())}
 
 
 # ---------------------------------------------------------------------------

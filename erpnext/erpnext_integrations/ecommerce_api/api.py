@@ -6840,19 +6840,30 @@ def create_guest_preorder(
 			):
 				if key in promoted and promoted.get(key) is not None:
 					payload[key] = promoted.get(key)
+	# Guest response: only reveal PIN when this request minted a *new* number.
+	# Returning an existing PIN would let anyone who types a known phone + checks
+	# “Crear cuenta” steal portal access. Existing accounts get a flag instead.
 	if client_access and client_access.get("ok"):
-		payload["client_access"] = {
-			"pin": client_access.get("pin"),
+		is_new = bool(client_access.get("is_new_number"))
+		access_out = {
 			"phone_e164": client_access.get("phone_e164"),
-			"is_new_number": client_access.get("is_new_number"),
+			"is_new_number": is_new,
+			"existing_account": not is_new,
 			"portal_path": client_access.get("portal_path") or "/cliente",
 			"sent": False,
 			"channel": None,
 		}
+		if is_new and client_access.get("pin"):
+			access_out["pin"] = client_access.get("pin")
+		payload["client_access"] = access_out
 	if portal_client:
 		payload["creation_review"] = "Pending"
 		payload["review_reason"] = "client_portal"
 
+	# WhatsApp/SMS PIN only for brand-new numbers (same rule as response pin).
+	pin_for_send = None
+	if client_access and client_access.get("ok") and client_access.get("is_new_number"):
+		pin_for_send = client_access.get("pin")
 	_enqueue_create_guest_preorder_side_effects(
 		so_name=so.name,
 		ensure_remito=1 if (want_orden and resolved_rows) else 0,
@@ -6862,7 +6873,7 @@ def create_guest_preorder(
 		seller_ref_user=seller_ref_user,
 		pin_allowed_countries=pin_allowed_countries,
 		send_client_pin=cint(send_client_pin),
-		client_access_pin=(client_access or {}).get("pin") if client_access else None,
+		client_access_pin=pin_for_send,
 		phone_e164=(client_access or {}).get("phone_e164") if client_access else None,
 	)
 	return payload
@@ -13349,6 +13360,48 @@ def _dn_detail_by_so_detail(sales_order, delivery_note=None) -> dict:
 	return out
 
 
+def _sync_delivery_note_customer_for_so(sales_order=None) -> dict:
+	"""Align Delivery Note.customer to Sales Order.customer before invoicing.
+
+	Ops often reassigns the Pedido from Consumidor Final / Uncategorized to the
+	real Customer after the remito was already submitted. Stock SI validation
+	then throws ``Customer must be equal to '…'`` (SO vs DN / SI party mismatch).
+	"""
+	so_name = cstr(sales_order or "").strip()
+	if not so_name or so_name.lower() in ("null", "undefined", "none"):
+		return {"ok": True, "synced": False, "delivery_note": None}
+	so_cust = cstr(frappe.db.get_value("Sales Order", so_name, "customer") or "").strip()
+	if not so_cust:
+		return {"ok": True, "synced": False, "delivery_note": None, "sales_order": so_name}
+	dn_name = cstr(_delivery_note_for_sales_order(so_name) or "").strip()
+	if not dn_name:
+		return {"ok": True, "synced": False, "delivery_note": None, "sales_order": so_name}
+	dn_cust = cstr(frappe.db.get_value("Delivery Note", dn_name, "customer") or "").strip()
+	if dn_cust == so_cust:
+		return {
+			"ok": True,
+			"synced": False,
+			"delivery_note": dn_name,
+			"sales_order": so_name,
+			"customer": so_cust,
+		}
+	cust_name = cstr(frappe.db.get_value("Customer", so_cust, "customer_name") or so_cust)
+	vals = {"customer": so_cust, "customer_name": cust_name}
+	# Keep DN title in sync when the field exists (stock schema).
+	if frappe.db.has_column("Delivery Note", "title"):
+		vals["title"] = cust_name
+	frappe.db.set_value("Delivery Note", dn_name, vals, update_modified=False)
+	frappe.db.commit()
+	return {
+		"ok": True,
+		"synced": True,
+		"delivery_note": dn_name,
+		"sales_order": so_name,
+		"customer": so_cust,
+		"previous_customer": dn_cust,
+	}
+
+
 def _build_preorder_sales_invoice(so, lines):
 	"""Create a draft SI from SO lines — used to upgrade Borrador → Factura A/B/C.
 
@@ -13357,6 +13410,7 @@ def _build_preorder_sales_invoice(so, lines):
 	"""
 	if not lines:
 		frappe.throw(_("Select at least one line with qty > 0"))
+	_sync_delivery_note_customer_for_so(so.name)
 	dn = _delivery_note_for_sales_order(so.name)
 	dn_by_so = _dn_detail_by_so_detail(so.name, dn)
 	by_detail = {}
@@ -13533,10 +13587,14 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 	Factura A/B/C may upgrade qty already billed on a Borrador (BLACK) SI — stock
 	``make_sales_invoice`` rejects that, so we build the SI from SO lines instead.
 	Upgrade does **not** record a new payment: allocates existing SO advances, credits
-	the Borrador receivable, and treasury moves cobros B→A via WHITE preference.
+	the Borrador receivable **before** submitting WHITE (otherwise Over Billing Allowance
+	fires while Borrador billed_amt is still open), and treasury moves cobros B→A.
 	"""
 	mode_u = _normalize_invoice_mode(mode) or "negro"
 	fiscal = mode_u in ("factura_a", "factura_b", "factura_c")
+
+	# Pedido customer reassigned after remito → sync DN party before SI validate.
+	_sync_delivery_note_customer_for_so(so.name)
 
 	si = None
 	if lines is None:
@@ -13583,11 +13641,37 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 			si = None
 			built_after_reject = True
 
+	will_upgrade = bool(
+		fiscal and (needs_upgrade or built_after_reject) and _borrador_si_names_for_so(so.name)
+	)
+
+	# Credit Borrador FIRST so WHITE submit does not trip Over Billing Allowance
+	# (stock sums Borrador billed_amt + new SI amount against the SO line).
+	credited = []
+	if will_upgrade:
+		credited = _settle_borrador_after_formal_upgrade(
+			so, frappe._dict(name="pending"), lines
+		)
+		si = None
+		try:
+			si = _make_si_from_dn_or_so(so)
+			if lines is not None:
+				_apply_partial_lines_to_si(si, lines)
+		except Exception:
+			si = None
+
 	if si is None:
 		si = _build_preorder_sales_invoice(so, lines)
-		built_after_reject = built_after_reject or needs_upgrade
 
-	is_upgrade = bool(fiscal and (needs_upgrade or built_after_reject) and _borrador_si_names_for_so(so.name))
+	# SI from DN can still carry a stale party if sync raced; force Pedido customer.
+	so_cust = cstr(getattr(so, "customer", None) or "").strip()
+	if so_cust and cstr(getattr(si, "customer", None) or "").strip() != so_cust:
+		si.customer = so_cust
+		cname = cstr(frappe.db.get_value("Customer", so_cust, "customer_name") or so_cust)
+		if hasattr(si, "customer_name"):
+			si.customer_name = cname
+
+	is_upgrade = will_upgrade
 
 	if adjustment_pct is None:
 		adj = _adj_pct_for_mode(mode_u)
@@ -13635,9 +13719,25 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 	si.submit()
 	frappe.db.commit()
 
-	credited = []
-	if is_upgrade:
+	# Fallback if upgrade was detected only after build and settle-before was skipped.
+	if is_upgrade and not credited:
 		credited = _settle_borrador_after_formal_upgrade(so, si, lines)
+	elif credited and si.name:
+		# Stamp real WHITE name onto credit remarks (best-effort).
+		for cn_name in credited:
+			try:
+				prev_r = cstr(frappe.db.get_value("Sales Invoice", cn_name, "remarks") or "")
+				if "upgrade_credit_for:pending" in prev_r:
+					frappe.db.set_value(
+						"Sales Invoice",
+						cn_name,
+						"remarks",
+						prev_r.replace("upgrade_credit_for:pending", f"upgrade_credit_for:{si.name}"),
+						update_modified=False,
+					)
+			except Exception:
+				pass
+		frappe.db.commit()
 
 	# Stash for callers (issue_preorder_invoice response).
 	si.flags.invoice_adj_pct = adj
@@ -16070,6 +16170,32 @@ def commit_receiving_session(
 	if new_item_codes:
 		frappe.db.commit()
 
+	# Damaged/expired returns → temporary hold warehouse (not sellable stock).
+	damaged_wh = None
+	if is_return_flag:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+				DAMAGED_RETURN_WAREHOUSE,
+				_ensure_damaged_return_warehouse,
+				_return_disposition,
+			)
+
+			needs_damaged = False
+			for line in lines:
+				if not isinstance(line, dict):
+					continue
+				disp = cstr(line.get("return_disposition") or line.get("disposition") or "").strip()
+				if not disp:
+					disp = _return_disposition(line.get("return_reason") or line.get("reason"))
+				tw = cstr(line.get("target_warehouse") or "").strip()
+				if disp == "damaged_hold" or tw == DAMAGED_RETURN_WAREHOUSE:
+					needs_damaged = True
+					break
+			if needs_damaged:
+				damaged_wh = _ensure_damaged_return_warehouse() or DAMAGED_RETURN_WAREHOUSE
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "receiving ensure damaged warehouse")
+
 	# 2. Resolve draft item_codes in lines
 	resolved_lines = []
 	for line in lines:
@@ -16089,12 +16215,28 @@ def commit_receiving_session(
 			if basic_rate > 0:
 				basic_rate = basic_rate / box["pack"]
 			item_code = box["unit"]
+		line_wh = warehouse
+		if is_return_flag and damaged_wh:
+			disp = cstr(line.get("return_disposition") or line.get("disposition") or "").strip()
+			if not disp:
+				try:
+					from erpnext.erpnext_integrations.ecommerce_api.tms_api import _return_disposition
+
+					disp = _return_disposition(line.get("return_reason") or line.get("reason"))
+				except Exception:
+					disp = ""
+			tw = cstr(line.get("target_warehouse") or "").strip()
+			if disp == "damaged_hold" or tw == damaged_wh:
+				line_wh = damaged_wh
+		# Keep per-line warehouse for lots / audit (Material Receipt uses t_warehouse).
+		if isinstance(line, dict):
+			line["_resolved_warehouse"] = line_wh
 		# unit_cost 0 / empty → do not force valuation overwrite (allow current valuation)
 		resolved_lines.append({
 			"item_code": item_code,
 			"qty": qty,
 			"basic_rate": basic_rate,
-			"t_warehouse": warehouse,
+			"t_warehouse": line_wh,
 			"allow_zero_valuation_rate": 1 if basic_rate <= 0 else 0,
 		})
 
@@ -16263,11 +16405,12 @@ def commit_receiving_session(
 			# Prefer line sell_by; else Item master plazo comercial.
 			if sell_by in (None, "", "null", "undefined"):
 				sell_by = frappe.db.get_value("Item", code, "shelf_life_in_days")
+			lot_wh = cstr(line.get("_resolved_warehouse") or warehouse).strip() or warehouse
 			try:
 				lot_name = create_stock_lot(
 					item_code=code,
 					qty=qty,
-					warehouse=warehouse,
+					warehouse=lot_wh,
 					receive_date=nowdate(),
 					sell_by_days=sell_by,
 					unit_cost=basic_rate,
@@ -17356,15 +17499,27 @@ def _parse_mapped_catalog_csv(csv_text, column_map):
 			disabled = _airtable_estado_to_disabled(status)
 		barcode = cstr(_dict_row_get(row, column_map.get("barcode"))).strip()
 		stock_uom = cstr(_dict_row_get(row, column_map.get("stock_uom"))).strip()
-		pack_qty = (
-			_safe_float(_dict_row_get(row, column_map.get("pack_qty")))
+		# Empty cell → None (leave existing Item.custom_pack_* unchanged).
+		# Explicit 0 clears; non-empty numeric updates.
+		_raw_pack_qty = (
+			_dict_row_get(row, column_map.get("pack_qty"))
 			if column_map.get("pack_qty")
 			else None
 		)
-		pack_size = (
-			_safe_float(_dict_row_get(row, column_map.get("pack_size")))
+		pack_qty = (
+			None
+			if _raw_pack_qty in (None, "")
+			else _safe_float(_raw_pack_qty)
+		)
+		_raw_pack_size = (
+			_dict_row_get(row, column_map.get("pack_size"))
 			if column_map.get("pack_size")
 			else None
+		)
+		pack_size = (
+			None
+			if _raw_pack_size in (None, "")
+			else _safe_float(_raw_pack_size)
 		)
 		unit = (
 			cstr(_dict_row_get(row, column_map.get("unit"))).strip()
@@ -17900,6 +18055,7 @@ def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None):
 	"""
 	headers = []
 	resolved_map = None
+	csv_text = cstr(csv_text or "").lstrip("\ufeff")
 	src = cstr(source or "mingsheng").strip().lower() or "mingsheng"
 	if src == "airtable":
 		parsed_rows, total_rows = _parse_airtable_catalog_csv(csv_text)
@@ -17977,6 +18133,10 @@ def import_catalog_csv_products(
 	falsy values are ignored.
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
+	from erpnext.erpnext_integrations.ecommerce_api.catalog_system_items import (
+		is_stock_flag_locked_error,
+		is_system_catalog_sku,
+	)
 
 	image_mode = _normalize_catalog_image_mode(image_mode)
 	import_promotions = cint(import_promotions)
@@ -17987,6 +18147,8 @@ def import_catalog_csv_products(
 	# (Param kept for dirty clients / old MCP callers; non-truthy values are ignored.)
 	reject_on_error = 1
 	resolved_map = {}
+	# Excel UTF-8 BOM from Migrar export — strip so headers parse cleanly.
+	csv_text = cstr(csv_text or "").lstrip("\ufeff")
 	src = cstr(source or "mingsheng").strip().lower() or "mingsheng"
 	source = src
 	if src in ("airtable", "custom", "sistem"):
@@ -18160,6 +18322,11 @@ def import_catalog_csv_products(
 		if reject_on_error and hard_failure:
 			break
 		item_code = (row.get("item_code") or "").strip()
+		# System non-catalog Items (POS-CAJA, ENVIO-DELIVERY) — skip; never
+		# flip Maintain Stock / abort the whole import on SO history.
+		if is_system_catalog_sku(item_code):
+			report["skipped_existing"] += 1
+			continue
 		payload = {
 			"line_no": row.get("line_no"),
 			"item_code": item_code,
@@ -18300,7 +18467,11 @@ def import_catalog_csv_products(
 					# on SLE history; rewrite after save.
 				elif force_update_uom:
 					item_doc.stock_uom = target_uom
-			item_doc.is_stock_item = 1
+			# New catalog rows default to stock. Never flip Maintain Stock on update —
+			# ERPNext blocks is_stock_item changes when submitted SOs/SIs/SLEs exist
+			# (e.g. system non-stock POS-CAJA).
+			if not existing:
+				item_doc.is_stock_item = 1
 			item_doc.include_item_in_manufacturing = 0
 			# Estado (airtable) / status map → disabled (Agotado hides from catalog).
 			# When status is not mapped, leave existing Item.disabled unchanged on update.
@@ -18322,15 +18493,16 @@ def import_catalog_csv_products(
 				# Keep catalog display title = Producto (not Etiquetas/Clase).
 				item_doc.custom_normalized_title = item_name
 
-			# Pack / measure fields (custom CSV / export round-trip).
-			if source in ("airtable", "custom"):
+			# Pack / measure fields (Airtable + custom + Migrar/sistem export round-trip).
+			if source in ("airtable", "custom", "sistem"):
 				if (
 					row.get("pack_qty") is not None
 					and frappe.db.has_column("Item", "custom_pack_qty")
 				):
 					item_doc.custom_pack_qty = flt(row.get("pack_qty"))
 				elif (
-					frappe.db.has_column("Item", "custom_pack_qty")
+					source == "airtable"
+					and frappe.db.has_column("Item", "custom_pack_qty")
 					and not getattr(item_doc, "custom_pack_qty", None)
 				):
 					# Airtable titles often embed caja size ("… / Caja 6u").
@@ -18533,8 +18705,12 @@ def import_catalog_csv_products(
 						)
 						report["review_created"] += 1
 
-			# Buying / cost price (export round-trip → Standard Buying).
-			if source == "custom" and resolved_map.get("cost_price") and flt(row.get("cost_price")) > 0:
+			# Buying / cost price (custom + Migrar/sistem export round-trip → Standard Buying).
+			if (
+				source in ("custom", "sistem")
+				and resolved_map.get("cost_price")
+				and flt(row.get("cost_price")) > 0
+			):
 				try:
 					from erpnext.erpnext_integrations.ecommerce_api.product_manager import (
 						_upsert_item_price_buying,
@@ -18550,8 +18726,8 @@ def import_catalog_csv_products(
 						}
 					)
 
-			# Tags (pipe or comma separated) — custom / export round-trip.
-			if source == "custom" and resolved_map.get("tags"):
+			# Tags (pipe or comma separated) — custom + Migrar/sistem export round-trip.
+			if source in ("custom", "sistem") and resolved_map.get("tags"):
 				try:
 					from erpnext.erpnext_integrations.ecommerce_api.tags_api import set_tags_for_doc
 
@@ -18599,6 +18775,23 @@ def import_catalog_csv_products(
 					)
 
 		except Exception as exc:
+			# Maintain Stock / is_stock_item locked by SO/SI/SLE history —
+			# skip this row without aborting the whole import.
+			existed = bool(frappe.db.exists("Item", item_code))
+			if existed and is_stock_flag_locked_error(exc):
+				if report["updated_items"] > 0:
+					report["updated_items"] -= 1
+				report["skipped_existing"] += 1
+				report["warnings"].append(
+					{
+						"line_no": row["line_no"],
+						"message": (
+							f"Skipped {item_code}: stock flag locked "
+							f"(Maintain Stock / transaction history): {exc}"
+						),
+					}
+				)
+				continue
 			hard_failure = True
 			reason = (
 				cir.REASON_ITEM_UPDATE_FAILED

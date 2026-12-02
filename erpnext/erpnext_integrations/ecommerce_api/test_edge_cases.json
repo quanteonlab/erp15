@@ -810,6 +810,112 @@
       "expect": "no_500"
     },
     {
+      "id": "import_catalog_csv_skip_pos_caja_system_item",
+      "source": "regression",
+      "bug": "POS-CAJA is a system non-stock Item — catalog CSV must skip it (not update Maintain Stock / name)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nPOS-CAJA,Articulo de caja,Products,,En Stock,1,1,Nos,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "airtable",
+        "image_mode": "none",
+        "file_name": "edge-skip-pos-caja.csv"
+      },
+      "expect": {"updated_items": 0, "created_items": 0, "skipped_existing": 1}
+    },
+    {
+      "id": "import_catalog_csv_skip_envio_delivery_system_item",
+      "source": "regression",
+      "bug": "ENVIO-DELIVERY system fee Item must be skipped on catalog CSV (same Maintain Stock abort risk as POS-CAJA)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nENVIO-DELIVERY,Envio Delivery,Services,,En Stock,1,1,Nos,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "airtable",
+        "image_mode": "none",
+        "file_name": "edge-skip-envio.csv"
+      },
+      "expect": {"updated_items": 0, "created_items": 0, "skipped_existing": 1}
+    },
+    {
+      "id": "export_rows_excludes_system_skus",
+      "source": "regression",
+      "bug": "Migrar Export products CSV must not include POS-CAJA / ENVIO-DELIVERY system Items",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.export_rows",
+      "args": {
+        "filters": {},
+        "price_list": "Standard Selling"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "import_catalog_csv_strips_utf8_bom",
+      "source": "regression",
+      "bug": "Excel UTF-8 BOM on Migrar CSV must not break header parse / import",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "\ufeffitem_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-BOM-UTF8,Te verde BOM,Products,,,Nos,,,,,,En Stock,,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "sistem",
+        "image_mode": "none",
+        "file_name": "edge-utf8-bom.csv"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "import_catalog_csv_sistem_applies_pack_qty",
+      "source": "regression",
+      "bug": "Migrar/sistem source skipped pack_qty writes (only airtable/custom applied custom_pack_qty)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-SIST-PACK,Edge Sistem Pack,Products,,,Nos,12,,,9,,En Stock,,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "sistem",
+        "image_mode": "none",
+        "file_name": "edge-sistem-pack-qty.csv"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "import_catalog_csv_preserve_is_stock_item_on_update",
+      "source": "regression",
+      "bug": "Re-import must not force is_stock_item=1 on existing Items (submitted SO → Maintain Stock ValidationError)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nEDGE-NONSTOCK-KEEP,Edge Nonstock Keep,Products,,En Stock,1,1,Nos,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "airtable",
+        "image_mode": "none",
+        "file_name": "edge-preserve-stock-flag.csv"
+      },
+      "expect": "no_500"
+    },
+    {
       "id": "import_catalog_csv_reject_on_error_null",
       "source": "regression",
       "bug": "reject_on_error null/\"\" must not TypeError; server always forces strict reject-all",
@@ -2242,6 +2348,20 @@
         "items": [],
         "guest_notes": "edge create account mint pin",
         "guest_name": "Edge Create Account",
+        "guest_phone": "+5491177001122",
+        "send_client_pin": 1
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "create_guest_preorder_existing_phone_create_account_no_pin_leak",
+      "source": "regression",
+      "bug": "Crear cuenta with a phone that already has a PIN must not return that PIN (existing_account only)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [],
+        "guest_notes": "edge existing phone create account",
+        "guest_name": "Edge Existing Phone",
         "guest_phone": "+5491177001122",
         "send_client_pin": 1
       },
@@ -6276,6 +6396,39 @@
       "expect": "no_500"
     },
     {
+      "id": "commit_receiving_return_disposition_null_item",
+      "source": "regression",
+      "bug": "return lines with disposition/target_warehouse and null item_code must controlled-fail (no TypeError on damaged hold routing)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.commit_receiving_session",
+      "args": {
+        "session_id": "edge-return-disp",
+        "reference": "DEV-EDGE-DISP",
+        "supplier": "",
+        "warehouse": "POSNET Stores - L",
+        "lines": [
+          {
+            "item_code": null,
+            "qty": 1,
+            "return_reason": "Damaged",
+            "return_disposition": "damaged_hold",
+            "target_warehouse": "Devoluciones Dañadas"
+          },
+          {
+            "item_code": "",
+            "qty": "2",
+            "return_reason": "Returned",
+            "return_disposition": "restock",
+            "target_warehouse": null
+          }
+        ],
+        "draft_items": [],
+        "purchase_order": "",
+        "create_purchase_order": 0,
+        "is_return": 1
+      },
+      "expect": "no_500"
+    },
+    {
       "id": "commit_receiving_null_purchase_order",
       "source": "regression",
       "bug": "commit_receiving_session with null purchase_order never TypeError (auto-PO path coerced)",
@@ -8211,6 +8364,36 @@
       "bug": "billed qty map null SO + exclude_borrador must return empty dict"
     },
     {
+      "id": "sync_dn_customer_for_so_null",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._sync_delivery_note_customer_for_so",
+      "args": {
+        "sales_order": null
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "DN customer sync null SO is controlled ok (no 500) — invoice party mismatch fix"
+    },
+    {
+      "id": "sync_dn_customer_for_so_null_string",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._sync_delivery_note_customer_for_so",
+      "args": {
+        "sales_order": "null"
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "DN customer sync sales_order='null' string is controlled ok"
+    },
+    {
+      "id": "sync_dn_customer_for_so_missing",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._sync_delivery_note_customer_for_so",
+      "args": {
+        "sales_order": "SO-DOES-NOT-EXIST-XYZ"
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "DN customer sync missing SO returns synced=false without throw"
+    },
+    {
       "id": "treasury_so_sale_mode_white_wins",
       "method": "erpnext.erpnext_integrations.ecommerce_api.treasury_api._so_sale_mode",
       "args": {
@@ -9412,6 +9595,18 @@
       "expect": "error",
       "source": "regression",
       "bug": "clients cannot create/update their own access PIN via update_client_account — system/admin rotate only (auth fails or PIN-change ValidationError)"
+    },
+    {
+      "id": "update_client_account_edit_disabled_default",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.update_client_account",
+      "args": {
+        "phone": "+5491100000000",
+        "pin": "012345",
+        "customer_name": "Blocked Self Edit"
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "client account self-edit is off by default (company setting) — update fails closed (auth or accountEditable gate)"
     },
     {
       "id": "update_armado_items_packed_number",

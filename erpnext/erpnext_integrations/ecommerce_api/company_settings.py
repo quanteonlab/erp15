@@ -173,12 +173,17 @@ def _locale_defaults() -> dict:
 	companies = (settings or {}).get("companies") if isinstance(settings, dict) else {}
 	if not isinstance(companies, dict):
 		companies = {}
+	client_portal = (settings or {}).get("clientPortal") if isinstance(settings, dict) else {}
+	if not isinstance(client_portal, dict):
+		client_portal = {}
 	lang = locale.get("defaultLanguage")
 	if lang not in ("en", "es", "zh"):
 		lang = "es"
 	return {
 		"default_language": lang,
 		"multi_company_enabled": bool(companies.get("enabled")),
+		# Default off — clients see /cliente/cuenta read-only unless enabled.
+		"allow_client_account_edit": bool(client_portal.get("accountEditable")),
 	}
 
 
@@ -205,6 +210,7 @@ def get_company_settings(company=None):
 		"company": row,
 		"default_language": locale["default_language"],
 		"multi_company_enabled": locale["multi_company_enabled"],
+		"allow_client_account_edit": locale["allow_client_account_edit"],
 		"transfer_alias": transfer.get("transferAlias") or "",
 		"transfer_info": transfer.get("transferInfo") or "",
 		"transfer_qr_payload": transfer.get("transferQrPayload") or "",
@@ -434,7 +440,7 @@ def save_company_settings(company=None, settings=None):
 			# Still flush Global Defaults when already matching (e.g. empty → ARS).
 			frappe.db.commit()
 
-	# Shop-wide locale / multi-company (Table Extra Schema via shop_ui_settings).
+	# Shop-wide locale / multi-company / client portal (Table Extra Schema via shop_ui_settings).
 	locale_patch = {}
 	if "default_language" in incoming:
 		lang = str(incoming.get("default_language") or "").strip()
@@ -443,6 +449,10 @@ def save_company_settings(company=None, settings=None):
 		locale_patch["locale"] = {"defaultLanguage": lang}
 	if "multi_company_enabled" in incoming:
 		locale_patch["companies"] = {"enabled": bool(cint(incoming.get("multi_company_enabled")))}
+	if "allow_client_account_edit" in incoming:
+		locale_patch["clientPortal"] = {
+			"accountEditable": bool(cint(incoming.get("allow_client_account_edit")))
+		}
 
 	if locale_patch:
 		from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import (

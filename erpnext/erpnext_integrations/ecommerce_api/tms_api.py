@@ -15774,7 +15774,10 @@ RETURN_REASON_OPTIONS = (
 )
 
 # Restock sellable vs temporary damaged hold (p09 Completar Entrega / Recepción).
-RESTOCK_RETURN_REASONS = frozenset({"Returned", "Excess", "Wrong item"})
+# Other / Customer refusal restock sellable stock (same as Returned).
+RESTOCK_RETURN_REASONS = frozenset(
+	{"Returned", "Excess", "Wrong item", "Customer refusal", "Other"}
+)
 DAMAGED_HOLD_RETURN_REASONS = frozenset({"Damaged", "Expired", "Quality issue"})
 DAMAGED_RETURN_WAREHOUSE = "Devoluciones Dañadas"
 DAMAGED_HOLD_DAYS = 30
@@ -15919,13 +15922,15 @@ def _capture_set(capture_name, **kwargs):
 
 
 def _return_disposition(reason: str | None) -> str:
-	"""restock | damaged_hold | other — drives Recepción warehouse target."""
+	"""restock | damaged_hold — drives Recepción warehouse target.
+
+	Only Damaged / Expired / Quality issue go to the hold warehouse.
+	Everything else (Returned, Other, Customer refusal, …) recovers sellable stock.
+	"""
 	r = cstr(reason or "").strip()
 	if r in DAMAGED_HOLD_RETURN_REASONS:
 		return "damaged_hold"
-	if r in RESTOCK_RETURN_REASONS or not r:
-		return "restock"
-	return "other"
+	return "restock"
 
 
 def _ensure_damaged_return_warehouse(company=None):
@@ -16788,25 +16793,34 @@ def list_pending_vehicle_returns(vehicle=None, days=30):
 			if not code:
 				continue
 			name = cstr(row.description or "").strip() or code
-			cap_lines.append(
-				{"item_code": code, "item_name": name, "qty": qty, "reason": cstr(row.reason or "")}
-			)
 			reason = cstr(row.reason or "")
 			disposition = _return_disposition(reason)
-			bucket = agg.get(code)
+			cap_lines.append(
+				{
+					"item_code": code,
+					"item_name": name,
+					"qty": qty,
+					"reason": reason,
+					"disposition": disposition,
+				}
+			)
+			# One Recepción row per (SKU, reason) — Damaged and Expired stay separate.
+			reason_key = reason.strip() or disposition
+			agg_key = f"{code}::{reason_key}"
+			bucket = agg.get(agg_key)
 			if not bucket:
 				uom = frappe.db.get_value("Item", code, "stock_uom") if frappe.db.exists("Item", code) else None
 				wpu = None
 				if frappe.db.has_column("Item", "weight_per_unit") and frappe.db.exists("Item", code):
 					wpu = frappe.db.get_value("Item", code, "weight_per_unit")
-				agg[code] = {
+				agg[agg_key] = {
 					"item_code": code,
 					"item_name": name,
 					"qty": qty,
 					"stock_uom": uom,
 					"weight_per_unit": wpu,
 					"capture_names": [cap.name],
-					"reason": reason,
+					"reason": reason_key if reason_key != disposition else reason,
 					"disposition": disposition,
 					"target_warehouse": DAMAGED_RETURN_WAREHOUSE if disposition == "damaged_hold" else None,
 				}
@@ -16814,11 +16828,6 @@ def list_pending_vehicle_returns(vehicle=None, days=30):
 				bucket["qty"] = flt(bucket["qty"]) + qty
 				if cap.name not in bucket["capture_names"]:
 					bucket["capture_names"].append(cap.name)
-				# Prefer damaged_hold if any line for this item is damaged.
-				if disposition == "damaged_hold":
-					bucket["disposition"] = "damaged_hold"
-					bucket["reason"] = reason or bucket.get("reason")
-					bucket["target_warehouse"] = DAMAGED_RETURN_WAREHOUSE
 		if not cap_lines:
 			continue
 		captures_out.append(
@@ -16834,7 +16843,13 @@ def list_pending_vehicle_returns(vehicle=None, days=30):
 			}
 		)
 
-	items = sorted(agg.values(), key=lambda r: cstr(r.get("item_name") or r.get("item_code")))
+	items = sorted(
+		agg.values(),
+		key=lambda r: (
+			cstr(r.get("item_name") or r.get("item_code")),
+			cstr(r.get("reason") or r.get("disposition") or ""),
+		),
+	)
 	absent = _absent_cargo_for_vehicle(vehicle, since)
 	return {
 		"vehicle": vehicle,

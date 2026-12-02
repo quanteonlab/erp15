@@ -777,6 +777,15 @@ def _account_payload(auth: dict) -> dict:
 	"""Contact fields the guest may see and edit."""
 	customer = auth.get("customer")
 	lead = auth.get("lead")
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import (
+			client_account_editable,
+		)
+
+		account_editable = bool(client_account_editable())
+	except Exception:
+		account_editable = False
+
 	out = {
 		"ok": True,
 		"customer": customer,
@@ -799,6 +808,8 @@ def _account_payload(auth: dict) -> dict:
 		"preferred_hours": "",
 		"zone": "",
 		"catalog_lang": "es",
+		# Company setting (default off) — portal form is read-only unless true.
+		"account_editable": account_editable,
 	}
 	if customer and frappe.db.exists("Customer", customer):
 		fields = [
@@ -929,10 +940,22 @@ def update_client_account(
 
 	Access PIN is mint/rotate-only (system or admin) — clients cannot set or
 	change it here. ``client_access_pin`` is ignored; a different value is rejected.
+
+	Self-edit is gated by Company setting ``allow_client_account_edit``
+	(shop_ui ``clientPortal.accountEditable``, default off).
 	"""
 	auth = _authenticate_client(phone, pin)
 	customer = auth.get("customer")
 	lead = auth.get("lead")
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import (
+		client_account_editable,
+	)
+
+	if not client_account_editable():
+		frappe.throw(
+			_("Account editing is disabled. Contact the seller to update your details."),
+			frappe.ValidationError,
+		)
 	# Keep auth PIN; never accept a self-service PIN rewrite.
 	requested_pin = cstr(client_access_pin or "").strip()
 	if requested_pin and requested_pin != cstr(auth.get("pin") or "").strip():
@@ -957,8 +980,11 @@ def update_client_account(
 
 	if customer:
 		patch = {}
+		# Display label — cannot go through update_customer(..., customer_name=…)
+		# because that kwarg collides with update_customer's Customer-ID parameter.
+		new_display_name = None
 		if customer_name is not None and cstr(customer_name).strip():
-			patch["customer_name"] = cstr(customer_name).strip()
+			new_display_name = cstr(customer_name).strip()
 		if email is not None:
 			patch["email_id"] = cstr(email).strip()
 		if new_e164:
@@ -982,6 +1008,15 @@ def update_client_account(
 			from erpnext.erpnext_integrations.ecommerce_api.api import update_customer
 
 			update_customer(customer, **patch)
+		if new_display_name is not None:
+			frappe.db.set_value(
+				"Customer",
+				customer,
+				"customer_name",
+				new_display_name,
+				update_modified=True,
+			)
+			frappe.db.commit()
 		if has_geo and line1:
 			from erpnext.erpnext_integrations.ecommerce_api.api import upsert_customer_address_place
 

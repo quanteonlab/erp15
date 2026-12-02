@@ -1718,6 +1718,8 @@ def suite_5_9_master_data():
             access = out.get("client_access") or {}
             pin = cstr(access.get("pin") or "").strip()
             assert pin, access
+            assert access.get("is_new_number") is True, access
+            assert not access.get("existing_account"), access
             from erpnext.erpnext_integrations.ecommerce_api.client_access_api import (
                 resolve_client_access_pin,
             )
@@ -1730,6 +1732,52 @@ def suite_5_9_master_data():
         finally:
             if so_name and frappe.db.exists("Sales Order", so_name):
                 frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
+    def check_consulta_existing_phone_create_account_hides_pin():
+        """Same phone + Crear cuenta must not leak the existing portal PIN.
+
+        Consulta still creates; client_access flags existing_account without pin.
+        """
+        so1 = so2 = None
+        phone = "+54911" + "".join(ch for ch in frappe.generate_hash(length=8) if ch.isdigit())[:8]
+        if len(phone) < 12:
+            phone = "+5491188003344"
+        item_code = frappe.db.get_value(
+            "Item",
+            {"disabled": 0, "is_stock_item": 1, "name": ["like", "POSNET%"]},
+            "name",
+        ) or frappe.db.get_value("Item", {"disabled": 0, "is_stock_item": 1}, "name")
+        assert item_code, "need a stock item"
+        try:
+            first = api.create_guest_preorder(
+                items=[{"item_code": item_code, "qty": 1, "rate": 11}],
+                guest_notes="smoke existing phone first",
+                guest_name="Smoke Dup Phone A",
+                guest_phone=phone,
+                send_client_pin=1,
+            )
+            so1 = first.get("preorder_name") or first.get("name")
+            pin1 = cstr((first.get("client_access") or {}).get("pin") or "").strip()
+            assert so1 and pin1, first
+
+            second = api.create_guest_preorder(
+                items=[{"item_code": item_code, "qty": 1, "rate": 11}],
+                guest_notes="smoke existing phone again",
+                guest_name="Smoke Dup Phone B",
+                guest_phone=phone,
+                send_client_pin=1,
+            )
+            so2 = second.get("preorder_name") or second.get("name")
+            assert so2, second
+            access2 = second.get("client_access") or {}
+            assert access2.get("is_new_number") is False, access2
+            assert access2.get("existing_account") is True, access2
+            assert not cstr(access2.get("pin") or "").strip(), access2
+        finally:
+            for name in (so1, so2):
+                if name and frappe.db.exists("Sales Order", name):
+                    frappe.delete_doc("Sales Order", name, ignore_permissions=True, force=True)
             frappe.db.commit()
 
     def check_create_returns_before_side_effects():
@@ -2402,6 +2450,11 @@ def suite_5_9_master_data():
         check_consulta_mints_client_pin_when_opted_in,
         "S2",
     )
+    _run(
+        "5.9.14b6 existing phone + Crear cuenta hides PIN",
+        check_consulta_existing_phone_create_account_hides_pin,
+        "S1",
+    )
     _run("5.9.14c create queues side effects", check_create_returns_before_side_effects, "S2")
     _run("5.9.15 Orden item edit in place (no amend)", check_orden_item_edit_inplace, "S2")
     _run("5.9.16 relate customer clears stale contact", check_relate_clears_stale_contact, "S2")
@@ -2939,6 +2992,10 @@ def suite_5_11_pos_session():
         assert res.get("ok") is False
         assert res.get("reason") in ("not_found", "invalid")
 
+    def check_client_account_edit_gated_by_company_setting():
+        """Default: /cliente/cuenta is view-only; company setting unlocks update_client_account."""
+        assert run_client_account_edit_gate().get("ok") is True
+
     def check_consumidor_final_portal_does_not_leak_orders():
         """PIN on Consumidor Final must not authenticate or list every walk-in SO."""
         from erpnext.erpnext_integrations.ecommerce_api import api
@@ -3038,6 +3095,11 @@ def suite_5_11_pos_session():
     _run("5.11.5 resolve_ops_pin shape", check_resolve_ops_pin_shape, "S3")
     _run("5.11.6 ensure_employee_ops_pins + resolve", check_ensure_ops_pin_roundtrip, "S2")
     _run("5.11.6a client PIN first digit + resolve", check_client_pin_first_digit_and_resolve, "S2")
+    _run(
+        "5.11.6a1 client account edit gated by company setting",
+        check_client_account_edit_gated_by_company_setting,
+        "S2",
+    )
     _run(
         "5.11.6a2 CF bucket PIN does not leak portal orders",
         check_consumidor_final_portal_does_not_leak_orders,
@@ -4488,6 +4550,120 @@ def suite_5_12_modules_read():
         assert meta.get("Transferencia", {}).get("auto") == 1, meta
         assert meta.get("Standard Buying", {}).get("auto") == 1, meta
 
+    def check_export_import_skips_system_skus_and_roundtrips():
+        """Export → re-import must not abort on POS-CAJA / ENVIO-DELIVERY / Maintain Stock."""
+        from erpnext.erpnext_integrations.ecommerce_api import api as ecommerce_api
+        from erpnext.erpnext_integrations.ecommerce_api import product_manager as pm
+        from erpnext.erpnext_integrations.ecommerce_api.catalog_system_items import (
+            DELIVERY_ITEM_CODE,
+            POS_CAJA_ITEM_CODE,
+            is_system_catalog_sku,
+        )
+        from erpnext.erpnext_integrations.ecommerce_api.delivery_promos import (
+            ensure_delivery_item,
+        )
+
+        ecommerce_api._ensure_pos_caja_item()
+        ensure_delivery_item()
+
+        out = pm.export_rows(filters={}, price_list="Standard Selling")
+        assert isinstance(out, dict) and "csv" in out
+        csv_text = out.get("csv") or ""
+        assert csv_text.strip(), "export_rows returned empty CSV"
+        # Excel needs UTF-8 BOM or accents become «ArtÃ­culo» / «TÃ©».
+        assert csv_text.startswith("\ufeff"), "export_rows must prefix UTF-8 BOM for Excel"
+        for line in csv_text.splitlines()[1:]:
+            code = (line.split(",", 1)[0] or "").strip().strip('"')
+            assert not is_system_catalog_sku(code), (
+                f"export_rows must exclude system SKUs, got row: {line[:80]!r}"
+            )
+
+        # Poison the CSV with system rows — import must skip them, not abort.
+        # Keep BOM so import strips it (Excel re-import path).
+        body = csv_text.lstrip("\ufeff")
+        header = body.splitlines()[0]
+        data_rows = [l for l in body.splitlines()[1:] if l.strip()][:5]
+        assert data_rows, "need at least one catalog row for round-trip"
+        poisoned = "\ufeff" + "\n".join(
+            [
+                header,
+                f"{POS_CAJA_ITEM_CODE},Articulo de caja,Products,,,Nos,,,,,,En Stock,,",
+                f"{DELIVERY_ITEM_CODE},Envio Delivery,Services,,,Nos,,,,,,En Stock,,",
+                *data_rows,
+            ]
+        )
+        report = ecommerce_api.import_catalog_csv_products(
+            csv_text=poisoned,
+            price_list="Standard Selling",
+            default_item_group="Products",
+            update_existing=1,
+            create_missing_groups=1,
+            start=0,
+            batch_size=50,
+            source="sistem",
+            image_mode="none",
+            file_name="smoke-system-sku-roundtrip.csv",
+        )
+        assert isinstance(report, dict)
+        assert not report.get("aborted"), report
+        assert not report.get("errors"), report.get("errors")
+        assert cint(report.get("skipped_existing")) >= 2, report
+        # Catalog rows still applied (at least one update/create).
+        assert cint(report.get("updated_items") or 0) + cint(report.get("created_items") or 0) >= 1, report
+
+    def check_sistem_import_updates_pack_qty():
+        """Migrar/sistem CSV must write pack_qty → Item.custom_pack_qty (was airtable/custom only)."""
+        from erpnext.erpnext_integrations.ecommerce_api import api as ecommerce_api
+
+        if not frappe.db.has_column("Item", "custom_pack_qty"):
+            return
+        sku = f"SMOKE-PACK-{frappe.generate_hash(length=6)}"
+        # Create with pack 2, then re-import as 8 via sistem.
+        create_csv = (
+            "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,"
+            "unit,price,cost_price,status,tags,image_url\n"
+            f"{sku},Smoke Pack Qty,Products,,,Nos,2,,,10,,En Stock,,\n"
+        )
+        r1 = ecommerce_api.import_catalog_csv_products(
+            csv_text=create_csv,
+            price_list="Standard Selling",
+            default_item_group="Products",
+            update_existing=1,
+            create_missing_groups=0,
+            start=0,
+            batch_size=10,
+            source="sistem",
+            image_mode="none",
+            file_name="smoke-sistem-pack-create.csv",
+        )
+        assert not r1.get("aborted") and not r1.get("errors"), r1
+        assert frappe.db.exists("Item", sku), sku
+        assert flt(frappe.db.get_value("Item", sku, "custom_pack_qty")) == 2, sku
+        update_csv = (
+            "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,"
+            "unit,price,cost_price,status,tags,image_url\n"
+            f"{sku},Smoke Pack Qty,Products,,,Nos,8,,,10,,En Stock,,\n"
+        )
+        r2 = ecommerce_api.import_catalog_csv_products(
+            csv_text=update_csv,
+            price_list="Standard Selling",
+            default_item_group="Products",
+            update_existing=1,
+            create_missing_groups=0,
+            start=0,
+            batch_size=10,
+            source="sistem",
+            image_mode="none",
+            file_name="smoke-sistem-pack-update.csv",
+        )
+        assert not r2.get("aborted") and not r2.get("errors"), r2
+        assert flt(frappe.db.get_value("Item", sku, "custom_pack_qty")) == 8, (
+            sku,
+            frappe.db.get_value("Item", sku, "custom_pack_qty"),
+        )
+        frappe.delete_doc("Item", sku, ignore_permissions=True, force=True)
+        frappe.db.commit()
+
     def check_catalog_import_reviews():
         from erpnext.erpnext_integrations.ecommerce_api import api as ecommerce_api
         rows = ecommerce_api.list_catalog_import_reviews(status="open", limit=5, start=0)
@@ -5647,6 +5823,12 @@ def suite_5_12_modules_read():
     _run("5.12.5b get/save company settings (rename + orphan Shopify Single)", check_company_settings, "S2")
     _run("5.12.5d price list auto rules (Transferencia=103% Standard Selling; Buying=65%)", check_price_list_auto_rules, "S2")
     if frappe.db.exists("DocType", "Catalog Import Session"):
+        _run(
+            "5.12.5b export/import skips system SKUs (POS-CAJA/ENVIO) round-trip",
+            check_export_import_skips_system_skus_and_roundtrips,
+            "S2",
+        )
+        _run("5.12.5b2 sistem import updates pack_qty", check_sistem_import_updates_pack_qty, "S2")
         _run("5.12.5c catalog import reviews + permissive enqueue", check_catalog_import_reviews, "S2")
     else:
         _skip("5.12.5c catalog import reviews + permissive enqueue", "Catalog Import Session DocType not migrated", "S2")
@@ -6843,6 +7025,70 @@ def suite_5_18_archivo():
         _run("5.18.4 enqueue bulk → queue → classify → confirm (i051)", check_inbox_enqueue_classify_confirm, "S2")
     finally:
         cleanup_archivo()
+
+
+def run_client_account_edit_gate():
+    """One-shot: company setting gates /cliente/cuenta self-edit (default off)."""
+    from erpnext.erpnext_integrations.ecommerce_api import api
+    from erpnext.erpnext_integrations.ecommerce_api import client_access_api as caa
+    from erpnext.erpnext_integrations.ecommerce_api import shop_ui_settings as sui
+
+    frappe.set_user("Administrator")
+    prev_editable = bool(sui.client_account_editable())
+    phone = f"+54911{abs(hash(frappe.generate_hash(length=12))) % 10**8:08d}"
+    cust = api.create_customer(
+        customer_name=f"Smoke Cuenta RO {frappe.generate_hash(length=6)}",
+        phone=phone,
+    )
+    cust_name = cust.get("name") if isinstance(cust, dict) else cust
+    assert cust_name, cust
+    issued = caa.issue_client_access_pin(
+        guest_phone=phone,
+        guest_name="Smoke Cuenta RO",
+        customer=cust_name,
+        send=0,
+        force_new=1,
+    )
+    assert issued.get("ok") and issued.get("pin"), issued
+    pin = issued["pin"]
+    try:
+        sui.save_shop_ui_settings({"clientPortal": {"accountEditable": False}})
+        assert sui.client_account_editable() is False
+        payload = caa.get_client_account(phone=phone, pin=pin)
+        assert payload.get("ok") is True
+        assert payload.get("account_editable") is False, payload
+        blocked = False
+        try:
+            caa.update_client_account(
+                phone=phone,
+                pin=pin,
+                customer_name="Should Not Save",
+            )
+        except Exception as e:
+            blocked = True
+            assert "disabled" in str(e).lower() or "edit" in str(e).lower(), e
+        assert blocked, "update_client_account must fail when accountEditable is off"
+
+        sui.save_shop_ui_settings({"clientPortal": {"accountEditable": True}})
+        assert sui.client_account_editable() is True
+        opened = caa.get_client_account(phone=phone, pin=pin)
+        assert opened.get("account_editable") is True, opened
+        next_name = f"Smoke Cuenta Edit {frappe.generate_hash(length=4)}"
+        saved = caa.update_client_account(
+            phone=phone,
+            pin=pin,
+            customer_name=next_name,
+        )
+        assert saved.get("customer_name") == next_name, saved
+        print("PASS client account edit gate")
+        return {"ok": True}
+    finally:
+        sui.save_shop_ui_settings({"clientPortal": {"accountEditable": prev_editable}})
+        try:
+            frappe.delete_doc("Customer", cust_name, force=1, ignore_permissions=True)
+            frappe.db.commit()
+        except Exception:
+            pass
 
 
 def run(do_cleanup="1"):

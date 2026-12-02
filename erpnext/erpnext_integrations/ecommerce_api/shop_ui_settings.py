@@ -513,12 +513,25 @@ def _normalize_companies(raw) -> dict:
 	return {"enabled": _as_bool(src.get("enabled"), False)}
 
 
+def _normalize_client_portal(raw) -> dict:
+	"""Guest /cliente portal prefs. accountEditable defaults off (view-only)."""
+	src = raw if isinstance(raw, dict) else {}
+	return {"accountEditable": _as_bool(src.get("accountEditable"), False)}
+
+
 def _normalize_locale(raw) -> dict:
 	src = raw if isinstance(raw, dict) else {}
 	lang = src.get("defaultLanguage")
 	if lang not in ("en", "es", "zh"):
 		lang = "es"
 	return {"defaultLanguage": lang}
+
+
+def client_account_editable() -> bool:
+	"""Whether /cliente/cuenta may self-edit. Default False (read-only)."""
+	raw = _load_raw()
+	portal = (raw.get("clientPortal") or {}) if isinstance(raw, dict) else {}
+	return _as_bool(portal.get("accountEditable"), False)
 
 
 def _normalize_printers(raw) -> dict:
@@ -664,6 +677,7 @@ def _normalize_bundle(data: dict | None) -> dict:
 		"stockWarning": _normalize_stock_warning(src.get("stockWarning")),
 		"catalogDisplay": _normalize_catalog_display(src.get("catalogDisplay")),
 		"companies": _normalize_companies(src.get("companies")),
+		"clientPortal": _normalize_client_portal(src.get("clientPortal")),
 		"locale": _normalize_locale(src.get("locale")),
 		"printers": _normalize_printers(src.get("printers")),
 		"payments": _normalize_payments(src.get("payments")),
@@ -744,6 +758,9 @@ def save_shop_ui_settings(settings=None):
 		),
 		"companies": _normalize_companies(
 			{**(current.get("companies") or {}), **(incoming.get("companies") or {})}
+		),
+		"clientPortal": _normalize_client_portal(
+			{**(current.get("clientPortal") or {}), **(incoming.get("clientPortal") or {})}
 		),
 		"locale": _normalize_locale(
 			{**(current.get("locale") or {}), **(incoming.get("locale") or {})}
