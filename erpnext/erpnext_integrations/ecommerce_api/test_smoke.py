@@ -2017,9 +2017,9 @@ def suite_5_9_master_data():
             so_name = out.get("preorder_name") or out.get("name")
             api.set_guest_preorder_status(so_name, "Orden")
             manual = api.set_guest_preorder_status(so_name, "Preparado")
-            # Force Preparado without pack → incompleto facet (same truth as Entregas).
+            # Force Preparado without pack → Armado (Incompleto) facet (same truth as Entregas).
             assert api._pipeline_base_status(manual.get("display_status")) == "Preparado", manual
-            assert "armado incompleto" in str(manual.get("display_status") or "").lower(), manual
+            assert str(manual.get("display_status") or "") == "Armado (Incompleto)", manual
             # Manual pipeline flip must not set external KV.
             assert not manual.get("external_status_change"), manual.get("external_status_change")
             # Back to Orden then promote via armado source.
