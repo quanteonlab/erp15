@@ -294,7 +294,7 @@ def leaf_factor(item_code: str, max_depth: int = 32) -> dict:
 	factor = 1.0
 	seen = {start}
 	cur = start
-	for _ in range(max_depth):
+	for _depth in range(max_depth):
 		child, pack = _item_pack_link(cur)
 		if not child:
 			return {
@@ -328,7 +328,7 @@ def validate_unit_sku_link(item_code: str, unit_sku: str | None, pack_qty=None) 
 	# Detect cycle: following unit's chain must not reach code.
 	seen = {code}
 	cur = unit
-	for _ in range(32):
+	for _depth in range(32):
 		if cur in seen:
 			frappe.throw(
 				_("Unit SKU would create a cycle ({0} → … → {1})").format(code, cur)

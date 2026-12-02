@@ -4,7 +4,7 @@ Per-salesperson Kanban of ERPNext `Lead`s, admin-configurable field layout +
 per-stage gates, a best-effort bridge from the guest catalog consulta into a
 Lead, seller share-link attribution, best-effort metrics, and an explicit
 Lead -> Customer conversion step. See
-local_docs/proposals/p08_preventa.md for the product spec
+local_docs/proposals/p05_orders_preventa.md for the product spec
 (archive: local_docs/proposals/_archive/i033_preventa_sales_kanban.md).
 
 Settings and per-seller board columns reuse the "Table Extra Schema" doctype
@@ -2052,9 +2052,9 @@ def merge_leads(leads=None, resolutions=None, survivor=None):
 	progress move onto the survivor.
 	"""
 	if isinstance(leads, str):
-		leads = frappe.parse_json(leads)
+		leads = frappe.parse_json(leads) if leads.strip() else []
 	if isinstance(resolutions, str):
-		resolutions = frappe.parse_json(resolutions)
+		resolutions = frappe.parse_json(resolutions) if resolutions.strip() else {}
 	leads = [str(x).strip() for x in (leads or []) if str(x).strip()]
 	resolutions = resolutions if isinstance(resolutions, dict) else {}
 	survivor_name = (survivor or "").strip() or None

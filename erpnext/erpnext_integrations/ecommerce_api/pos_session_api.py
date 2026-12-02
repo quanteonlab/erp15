@@ -53,11 +53,9 @@ def _load_action_policy(cfg: dict) -> dict:
 
 
 def _acting_user() -> str:
-	try:
-		header = frappe.get_request_header("X-ERP-Acting-User")
-	except RuntimeError:
-		header = None
-	return (header or "").strip() or frappe.session.user
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import trusted_acting_header
+
+	return trusted_acting_header() or frappe.session.user
 
 
 def _parse_json(raw, default):
@@ -114,8 +112,72 @@ def _verify_pin_value(pin: str) -> bool:
 		return secrets.compare_digest(_hash_pin(str(pin), cfg["pin_salt"]), str(cfg["pin_hash"]))
 	expected = frappe.conf.get("pos_manager_pin")
 	if expected:
-		return str(pin) == str(expected)
+		return secrets.compare_digest(str(pin), str(expected))
 	return False
+
+
+# Brute-force guard for PIN checks reachable from the network (6-digit PINs).
+PIN_FAIL_WINDOW_SEC = 15 * 60
+PIN_FAIL_LIMIT_PER_IP = 10
+PIN_FAIL_LIMIT_PER_SITE = 60  # X-Forwarded-For is spoofable on direct calls
+
+
+def _is_network_request() -> bool:
+	# Brute force needs HTTP; console / jobs / bench test runners are never throttled.
+	return getattr(frappe.local, "request", None) is not None
+
+
+def _pin_fail_keys() -> list[tuple[str, int]]:
+	site = getattr(frappe.local, "site", "") or ""
+	ip = getattr(frappe.local, "request_ip", None) or "-"
+	return [
+		(f"pin-fail:{site}:ip:{ip}", PIN_FAIL_LIMIT_PER_IP),
+		(f"pin-fail:{site}:all", PIN_FAIL_LIMIT_PER_SITE),
+	]
+
+
+def _pin_lockout_check() -> None:
+	if not _is_network_request():
+		return
+	try:
+		cache = frappe.cache()
+		for key, limit in _pin_fail_keys():
+			if cint(cache.get(key)) >= limit:
+				frappe.throw(
+					_("Too many incorrect PIN attempts. Try again in 15 minutes."),
+					frappe.RateLimitExceededError,
+				)
+	except frappe.RateLimitExceededError:
+		raise
+	except Exception:
+		pass  # cache down → do not block legit staff
+
+
+def _pin_record_failure() -> None:
+	if not _is_network_request():
+		return
+	try:
+		cache = frappe.cache()
+		for key, _limit in _pin_fail_keys():
+			if cache.incr(key) == 1:
+				cache.expire(key, PIN_FAIL_WINDOW_SEC)
+	except Exception:
+		pass
+
+
+def verify_pin_guarded(pin, verify=None) -> bool:
+	"""Check a user-supplied PIN with lockout. ``verify`` defaults to the admin PIN.
+
+	Use this for authentication; keep plain ``_verify_pin_value`` for internal
+	collision checks (PIN minting) so they never count as failures.
+	"""
+	if not pin:
+		return False
+	_pin_lockout_check()
+	ok = bool((verify or _verify_pin_value)(pin))
+	if not ok:
+		_pin_record_failure()
+	return ok
 
 
 def _require_pin_or_admin(pin: str, action: str | None = None) -> dict:
@@ -128,7 +190,7 @@ def _require_pin_or_admin(pin: str, action: str | None = None) -> dict:
 	if action is not None and not _load_action_policy(cfg).get(action, {}).get("requires_pin", True):
 		return {"authorized": True, "admin_user": acting, "pin_used": False}
 	if _pin_configured(cfg):
-		if not _verify_pin_value(pin):
+		if not verify_pin_guarded(pin):
 			frappe.throw(_("Invalid admin PIN"))
 		return {"authorized": True, "admin_user": acting, "pin_used": True}
 	roles = frappe.get_roles(acting) if acting else []
@@ -545,11 +607,10 @@ def save_pos_admin_settings(
 
 @frappe.whitelist(allow_guest=True)
 def validate_admin_pin(pin):
-	ok = _verify_pin_value(pin) if pin else False
-	if not ok and not _pin_configured():
-		# Open mode: treat as authorized only for desk admins (checked later on write).
-		ok = False
-	return {"authorized": bool(ok and _verify_pin_value(pin)), "pin_configured": _pin_configured()}
+	configured = _pin_configured()
+	# Open mode (no PIN configured): never authorized here; desk admins are checked on write.
+	ok = verify_pin_guarded(pin) if (pin and configured) else False
+	return {"authorized": bool(ok), "pin_configured": configured}
 
 
 @frappe.whitelist()

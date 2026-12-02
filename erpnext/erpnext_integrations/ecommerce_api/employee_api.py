@@ -918,13 +918,9 @@ def _permissions_for_group(group_name: str) -> list[str]:
 
 
 def _acting_username() -> str:
-	req = getattr(frappe.local, "request", None)
-	if req is None:
-		return ""
-	try:
-		return str(req.headers.get("X-ERP-Acting-User") or "").strip()
-	except Exception:
-		return ""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import trusted_acting_header
+
+	return trusted_acting_header()
 
 
 def _acting_perm_info() -> dict | None:
@@ -942,7 +938,14 @@ def _acting_perm_info() -> dict | None:
 def _can_app(pid: str) -> bool:
 	info = _acting_perm_info()
 	if not info:
-		return True
+		# Fail closed for public visitors / unauthenticated callers. Trusted
+		# server-to-server callers (API key without the shop proxy marker:
+		# Flutter, MCP, scheduler) keep full access.
+		from erpnext.erpnext_integrations.ecommerce_api.company_context import (
+			is_anonymous_shop_request,
+		)
+
+		return not is_anonymous_shop_request()
 	if info.get("source") == "admin" or "*" in (info.get("permissions") or []):
 		return True
 	if info.get("source") == "groups":
@@ -1567,6 +1570,54 @@ def _email_local_slug(text: str, max_len: int = 18) -> str:
 	return slug or "staff"
 
 
+def _split_person_name(full_name) -> tuple[str, str | None]:
+	"""Split a display name into first/last without duplicating a single token.
+
+	Employee/User ``validate`` rebuilds the full name from first+middle+last.
+	Setting ``last_name = first_name`` for ``\"PIPA\"`` yields ``\"PIPA PIPA\"``.
+	"""
+	parts = cstr(full_name or "").strip().split()
+	if not parts:
+		return "", None
+	if len(parts) == 1:
+		return parts[0], None
+	return parts[0], " ".join(parts[1:])
+
+
+@frappe.whitelist(allow_guest=True)
+def check_staff_login(username=None, email=None):
+	"""Whether a System User already exists for a login username and/or email.
+
+	Used by Empleados UI to warn before creating a new User for a typed handle.
+	Dirty args (null/\"\") return exists=0 without throwing.
+	"""
+	username = cstr(username or "").strip()
+	email = cstr(email or "").strip().lower()
+	exists_username = 0
+	exists_email = 0
+	matched = None
+	if username:
+		by_handle = frappe.db.get_value("User", {"username": username}, "name")
+		if by_handle:
+			exists_username = 1
+			matched = by_handle
+		elif frappe.db.exists("User", username):
+			exists_username = 1
+			matched = username
+	if email and "@" in email:
+		if frappe.db.exists("User", email):
+			exists_email = 1
+			matched = matched or email
+	return {
+		"username": username or None,
+		"email": email or None,
+		"exists": 1 if (exists_username or exists_email) else 0,
+		"exists_username": int(exists_username),
+		"exists_email": int(exists_email),
+		"user": matched,
+	}
+
+
 def _ensure_username_login_enabled() -> None:
 	"""Frappe only resolves User.username at login when this System Setting is on."""
 	if cint(frappe.db.get_single_value("System Settings", "allow_login_using_user_name")):
@@ -1741,9 +1792,7 @@ def create_employee_user(employee, email=None, roles=None, password=None, userna
 	emp.save(ignore_permissions=True)
 
 	password = chosen if chosen is not None else _rand_password()
-	parts = (emp.employee_name or emp.first_name or "User").split()
-	first = parts[0]
-	last = " ".join(parts[1:]) if len(parts) > 1 else first
+	first, last = _split_person_name(emp.employee_name or emp.first_name or "User")
 
 	if linked_existing:
 		user_name = login_email
@@ -2719,8 +2768,8 @@ def _save_staff_login_store(data: dict) -> None:
 def _gen_staff_login_code(used: set[str]) -> str:
 	"""12-digit numeric code starting with 99 (HID scanners + existing digit-only POS hook)."""
 	suffix_len = STAFF_LOGIN_LEN - len(STAFF_LOGIN_PREFIX)
-	for _ in range(80):
-		suffix = "".join(secrets.choice(string.digits) for _ in range(suffix_len))
+	for _attempt in range(80):
+		suffix = "".join(secrets.choice(string.digits) for _i in range(suffix_len))
 		code = f"{STAFF_LOGIN_PREFIX}{suffix}"
 		if code not in used:
 			return code
@@ -2829,9 +2878,9 @@ def _admin_pin_matches(pin: str) -> bool:
 
 def _gen_ops_pin(used: set[str]) -> str:
 	"""Mint a staff ops PIN: 6 digits, first digit in 4–9 (above 3)."""
-	for _ in range(120):
+	for _attempt in range(120):
 		first = secrets.choice(STAFF_OPS_PIN_FIRST_DIGITS)
-		rest = "".join(secrets.choice(string.digits) for _ in range(STAFF_OPS_PIN_LEN - 1))
+		rest = "".join(secrets.choice(string.digits) for _i in range(STAFF_OPS_PIN_LEN - 1))
 		candidate = f"{first}{rest}"
 		if candidate in used:
 			continue
@@ -3125,9 +3174,12 @@ def resolve_ops_pin(pin=None):
 
 	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
 		_pin_configured,
+		_pin_lockout_check,
+		_pin_record_failure,
 		_verify_pin_value,
 	)
 
+	_pin_lockout_check()
 	if _verify_pin_value(raw):
 		return {
 			"authorized": True,
@@ -3154,6 +3206,7 @@ def resolve_ops_pin(pin=None):
 			by_pin = rebuilt
 
 	if not emp_name:
+		_pin_record_failure()
 		# Common confusion: CRM client PIN (ZONA/PIN table) ≠ employee ops PIN.
 		if _client_access_pin_owner(raw):
 			return _unauthorized_ops_pin(
@@ -3429,9 +3482,7 @@ def _create_user_for_employee_sales(emp) -> str:
 	emp.save(ignore_permissions=True)
 
 	password = _rand_password()
-	parts = (emp.employee_name or emp.first_name or "User").split()
-	first = parts[0]
-	last = " ".join(parts[1:]) if len(parts) > 1 else first
+	first, last = _split_person_name(emp.employee_name or emp.first_name or "User")
 
 	if linked_existing:
 		user_name = login_email

@@ -51,6 +51,14 @@ _PROTECTED_ITEM_GROUPS = frozenset({"All Item Groups"})
 
 
 def _require_admin_pin(pin) -> None:
+	"""Destructive dev tools: logged-in desk admin **and** the admin PIN."""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import (
+		is_anonymous_shop_request,
+		is_desk_admin,
+	)
+
+	if is_anonymous_shop_request() or not is_desk_admin():
+		frappe.throw(_("Only a desk administrator can run this."), frappe.PermissionError)
 	pin = cstr(pin or "").strip()
 	if not pin or pin in ("null", "undefined"):
 		frappe.throw(_("Admin PIN required"), frappe.AuthenticationError)

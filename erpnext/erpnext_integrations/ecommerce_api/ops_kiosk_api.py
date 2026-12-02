@@ -898,7 +898,7 @@ def _merge_armado_progress(
 				qty_diffs.append((row["item_code"], row["key"], before, after))
 
 	# First boxes count (or any save) also freezes requested on every current line.
-	if box_count is not None or by_code or packed_map is not None or missing_map is not None:
+	if box_count is not None or by_code or packed is not None or missing is not None:
 		for row in rows:
 			entry = lines.get(row["key"])
 			if not isinstance(entry, dict):
@@ -2289,7 +2289,7 @@ def get_armado_order(preorder_name=None):
 			],
 		}
 
-	sku_to_loc, _ = _floor_sku_locations(company=so.company)
+	sku_to_loc, _unused = _floor_sku_locations(company=so.company)
 	codes = [
 		str(it.get("item_code") or "").strip()
 		for it in (detail.get("items") or [])

@@ -3196,6 +3196,13 @@ def suite_5_11_pos_session():
             assert stored[rows[0]["line_key"]]["packed"] is True, stored
             assert stored[rows[0]["line_key"]].get("packed_by"), stored
             assert "NO-SUCH-SKU" not in stored
+            # ISS05 B1: packed-only save (no items, no boxes) must not NameError.
+            upd_flags = oka.update_armado_items(
+                preorder_name=so_name,
+                packed={rows[0]["line_key"]: True},
+            )
+            stored_flags = ((upd_flags.get("order") or {}).get("armado_progress") or {}).get("lines") or {}
+            assert stored_flags[rows[0]["line_key"]]["packed"] is True, stored_flags
             # Mid-armado Guardar → pipeline facet Armado (parcial) while still Orden.
             assert (upd.get("order") or {}).get("display_status") == "Armado (parcial)", (
                 (upd.get("order") or {}).get("display_status"),
@@ -5232,6 +5239,19 @@ def suite_5_12_modules_read():
         claimable = tms.list_claimable_orders()
         assert isinstance(claimable, dict) and isinstance(claimable.get("orders"), list)
 
+        # Single-token driver name must not become "PIPA PIPA" via last_name=first_name.
+        mono = f"SMOKEPIP{frappe.generate_hash(length=4)}"
+        created = tms.create_driver_quick(full_name=mono)
+        assert created and created.get("name"), created
+        emp_name = frappe.db.get_value("Driver", created["name"], "employee")
+        emp_display = frappe.db.get_value("Employee", emp_name, "employee_name") if emp_name else None
+        assert emp_display == mono, (emp_display, mono, emp_name)
+        if frappe.db.exists("Driver", created["name"]):
+            frappe.delete_doc("Driver", created["name"], ignore_permissions=True, force=1)
+        if emp_name and frappe.db.exists("Employee", emp_name):
+            frappe.delete_doc("Employee", emp_name, ignore_permissions=True, force=1)
+        frappe.db.commit()
+
         # Entregas: ensure admin Employee/Driver is idempotent — never DuplicateEntryError
         # "User permission already exists" when Company UP is already present.
         admin = frappe.session.user or "Administrator"
@@ -5876,6 +5896,7 @@ def suite_5_12_modules_read():
 
 
 def check_doc_activity():
+    from erpnext.erpnext_integrations.ecommerce_api import api
     from erpnext.erpnext_integrations.ecommerce_api import doc_activity as da
     from unittest.mock import patch
 

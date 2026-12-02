@@ -10475,6 +10475,116 @@
         "delivery_note_names": null
       },
       "expect": "fail"
+    },
+    {
+      "id": "check_staff_login_null_ok",
+      "source": "regression",
+      "bug": "check_staff_login with null username/email must return exists=0 (no TypeError) for Empleados username warning",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.check_staff_login",
+      "args": {
+        "username": null,
+        "email": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "check_staff_login_empty_ok",
+      "source": "regression",
+      "bug": "check_staff_login with empty strings must return exists=0",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.check_staff_login",
+      "args": {
+        "username": "",
+        "email": ""
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "create_driver_quick_null_name_fail",
+      "source": "regression",
+      "bug": "create_driver_quick with null full_name must controlled fail (single-token name path must not TypeError)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.create_driver_quick",
+      "args": {
+        "full_name": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "iss05_driver_suggest_return_capture_bad_stop",
+      "source": "regression",
+      "bug": "ISS05 B2: `_ = client_request_id` shadowed the translator → TypeError 'str' not callable on every validation error; must be a controlled failure",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_suggest_return_capture",
+      "args": {
+        "trip_name": "NO-SUCH-TRIP",
+        "stop_idx": 1,
+        "lines": [],
+        "client_request_id": "edge-1"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "iss05_link_warehouse_at_location_missing_wh",
+      "source": "regression",
+      "bug": "ISS05 B3: local `_` unpack made frappe.throw(_()) raise UnboundLocalError; must be controlled",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.link_warehouse_at_location",
+      "args": {
+        "warehouse": "NO-SUCH-WAREHOUSE"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "iss05_create_product_share_view_no_columns",
+      "source": "regression",
+      "bug": "ISS05 B3: 'Select at least one visible column' raised UnboundLocalError (loop var `_`)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.create_product_share_view",
+      "args": {
+        "columns": []
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "iss05_get_armado_order_missing",
+      "source": "regression",
+      "bug": "ISS05 B3: get_armado_order 'Order not found' raised UnboundLocalError (tuple unpack `_`)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.get_armado_order",
+      "args": {
+        "preorder_name": "NO-SUCH-SO"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "iss05_upload_item_image_mobile_no_item",
+      "source": "regression",
+      "bug": "ISS05 B3: 'item_code is required' raised UnboundLocalError (splitext unpack `_`)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.upload_item_image_mobile",
+      "args": {
+        "item_code": null,
+        "image_base64": null
+      },
+      "expect": {
+        "ok": false,
+        "error": "item_code is required"
+      }
+    },
+    {
+      "id": "iss05_leaf_factor_empty",
+      "source": "regression",
+      "bug": "ISS05 B3: leaf_factor('') raised UnboundLocalError instead of 'Item code is required'",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy.leaf_factor",
+      "args": {
+        "item_code": ""
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "iss05_validate_unit_sku_link_missing",
+      "source": "regression",
+      "bug": "ISS05 B3: validate_unit_sku_link with unknown unit raised UnboundLocalError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy.validate_unit_sku_link",
+      "args": {
+        "item_code": "NO-SUCH-ITEM-A",
+        "unit_sku": "NO-SUCH-ITEM-B"
+      },
+      "expect": "fail"
     }
   ]
 }

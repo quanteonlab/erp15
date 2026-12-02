@@ -205,7 +205,7 @@ def pin_in_use_global(pin: str) -> bool:
 def _new_pin() -> str:
 	"""Mint a client/supplier-access PIN: 6 digits, first digit in 0–4 (below 5)."""
 	ensure_client_access_custom_fields()
-	for _ in range(120):
+	for _attempt in range(120):
 		first = secrets.choice(CLIENT_ACCESS_PIN_FIRST_DIGITS)
 		rest = f"{secrets.randbelow(100_000):05d}"
 		candidate = f"{first}{rest}"
@@ -521,6 +521,13 @@ def resolve_client_access_pin(pin=None):
 	if not raw.isdigit() or len(raw) != CLIENT_ACCESS_PIN_LEN:
 		return {"ok": False, "reason": "invalid", "kind": None}
 
+	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
+		_pin_lockout_check,
+		_pin_record_failure,
+	)
+
+	_pin_lockout_check()
+
 	# Staff / admin PINs must never authenticate as a client.
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.employee_api import (
@@ -531,6 +538,8 @@ def resolve_client_access_pin(pin=None):
 		)
 
 		if _verify_pin_value(raw) or employee_ops_pin_taken(raw):
+			# Count it: otherwise this branch is a free oracle for staff/admin PINs.
+			_pin_record_failure()
 			return {"ok": False, "reason": "staff_pin", "kind": "staff"}
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "resolve_client_access_pin staff check")
@@ -603,6 +612,7 @@ def resolve_client_access_pin(pin=None):
 			) or None
 
 	if not customer and not lead:
+		_pin_record_failure()
 		return {"ok": False, "reason": "not_found", "kind": None}
 
 	return {
@@ -629,6 +639,13 @@ def _authenticate_client(phone=None, pin=None):
 	pin = cstr(pin or "").strip()
 	if not e164 or not pin or len(pin) < 4:
 		frappe.throw(_("Phone and PIN are required"), frappe.ValidationError)
+
+	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
+		_pin_lockout_check,
+		_pin_record_failure,
+	)
+
+	_pin_lockout_check()
 
 	digits = _digits(e164)
 	tail = digits[-8:] if len(digits) >= 8 else digits
@@ -673,6 +690,7 @@ def _authenticate_client(phone=None, pin=None):
 				break
 
 	if not matched_customer and not matched_lead:
+		_pin_record_failure()
 		frappe.throw(_("Invalid phone or PIN"), frappe.AuthenticationError)
 
 	return {

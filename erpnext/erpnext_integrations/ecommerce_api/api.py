@@ -10410,44 +10410,6 @@ def _resolve_preorder_payment_accounts(
 	return receivable_account, cash_account, mop
 
 
-
-	"""
-	Get all orders for a customer
-
-	Args:
-		customer (str): Customer name/ID
-		start (int): Pagination offset
-		page_length (int): Records per page
-
-	Returns:
-		dict: List of orders with pagination info
-	"""
-	orders = frappe.get_all(
-		"Sales Order",
-		filters={"customer": customer},
-		fields=[
-			"name",
-			"transaction_date",
-			"delivery_date",
-			"status",
-			"grand_total",
-			"currency",
-			"order_type",
-		],
-		start=start,
-		limit_page_length=page_length,
-		order_by="transaction_date desc",
-	)
-
-	total_count = frappe.db.count("Sales Order", {"customer": customer})
-
-	return {
-		"orders": orders,
-		"total_count": total_count,
-		"has_more": (start + page_length) < total_count,
-	}
-
-
 # ========================================
 # PAYMENT APIs
 # ========================================
@@ -15910,12 +15872,13 @@ def search_items_for_receiving(search_term=None, page_length=8):
 			["item_name", "like", f"%{search_term}%"],
 			["Item Barcode", "barcode", "like", f"%{search_term}%"],
 		]
-	items = frappe.get_list(
+	items = frappe.get_all(
 		"Item",
 		filters=filters,
 		or_filters=or_filters,
 		fields=["item_code", "item_name", "stock_uom", "item_group"],
 		page_length=page_length,
+		ignore_permissions=True,
 	)
 	# Attach barcodes
 	if items:
@@ -19349,7 +19312,7 @@ def upload_item_image_mobile(item_code=None, image_base64=None, filename=None):
 		
 		# Step 3: Validate image format
 		if filename:
-			_, ext = os.path.splitext(filename)
+			_stem, ext = os.path.splitext(filename)
 		else:
 			# Try to detect from bytes magic number
 			ext = _detect_image_format(image_bytes)

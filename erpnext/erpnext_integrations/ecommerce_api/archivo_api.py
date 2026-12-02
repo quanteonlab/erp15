@@ -138,18 +138,14 @@ def _require_doctype():
 
 
 def _require_app_permission():
-	try:
-		from erpnext.erpnext_integrations.ecommerce_api.employee_api import (
-			_can_app,
-			_require_app_permission,
-		)
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import (
+		_can_app,
+		_require_app_permission,
+	)
 
-		if _can_app("tables.archivo") or _can_app("log.accounting"):
-			return
-		_require_app_permission("tables.archivo")
-	except Exception:
-		# Local / guest test: allow if DocType exists (whitelist still rate-limited by proxy keys).
-		pass
+	if _can_app("tables.archivo") or _can_app("log.accounting"):
+		return
+	_require_app_permission("tables.archivo")
 
 
 def _system_kind_map() -> dict[str, dict]:

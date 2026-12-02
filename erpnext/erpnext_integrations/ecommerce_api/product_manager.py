@@ -502,7 +502,7 @@ def _generate_unique_item_code(exclude_codes=None) -> str:
     if isinstance(exclude_codes, list):
         excluded = {str(x).strip() for x in exclude_codes if str(x).strip()}
 
-    for _ in range(64):
+    for _step in range(64):
         candidate = _uuid.uuid4().hex
         if candidate in excluded:
             continue
@@ -3605,12 +3605,14 @@ def create_product_share_view(
 
     view_sku = _new_view_sku()
     # Extremely unlikely collision; retry a few times.
-    for _ in range(5):
+    for _attempt in range(5):
         if not frappe.db.exists("Product Share View", view_sku):
             break
         view_sku = _new_view_sku()
 
-    acting = (frappe.get_request_header("X-ERP-Acting-User") or "").strip() or frappe.session.user
+    from erpnext.erpnext_integrations.ecommerce_api.company_context import trusted_acting_header
+
+    acting = trusted_acting_header() or frappe.session.user
     doc = frappe.get_doc(
         {
             "doctype": "Product Share View",
@@ -4041,6 +4043,15 @@ def create_employee_user(employee, email=None, roles=None, password=None, userna
     )
 
     return _impl(employee, email=email, roles=roles, password=password, username=username)
+
+
+@frappe.whitelist(allow_guest=True)
+def check_staff_login(username=None, email=None):
+    from erpnext.erpnext_integrations.ecommerce_api.employee_api import (
+        check_staff_login as _impl,
+    )
+
+    return _impl(username=username, email=email)
 
 
 @frappe.whitelist()

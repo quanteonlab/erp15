@@ -461,9 +461,9 @@ def _ensure_admin_driver_profile(user: str) -> dict:
 		or frappe.db.get_value("Company", {}, "name")
 	)
 	display = _driver_display_name(user)
-	parts = display.split()
-	first_name = parts[0]
-	last_name = " ".join(parts[1:]) if len(parts) > 1 else first_name
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import _split_person_name
+
+	first_name, last_name = _split_person_name(display)
 
 	emp = frappe.get_doc(
 		{
@@ -3254,7 +3254,7 @@ def _require_rutas_order_pin(pin=None):
 
 	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
 		_pin_configured,
-		_verify_pin_value,
+		verify_pin_guarded,
 	)
 
 	if not _pin_configured():
@@ -3263,7 +3263,7 @@ def _require_rutas_order_pin(pin=None):
 			frappe.PermissionError,
 		)
 
-	if not pin or not _verify_pin_value(str(pin).strip()):
+	if not pin or not verify_pin_guarded(str(pin).strip()):
 		frappe.throw(_("Incorrect Admin PIN"), frappe.AuthenticationError)
 
 
@@ -6187,16 +6187,16 @@ def create_driver_quick(full_name, cell_number=None, company=None):
 def _insert_employee_for_driver(full_name, company=None):
 	"""Minimal Employee behind a Driver (what the Employees table lists)."""
 	company = company or frappe.defaults.get_user_default("Company")
-	parts = full_name.split()
-	first_name = parts[0]
-	last_name = " ".join(parts[1:]) or first_name
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import _split_person_name
+
+	first_name, last_name = _split_person_name(full_name)
 
 	emp = frappe.get_doc(
 		{
 			"doctype": "Employee",
 			"first_name": first_name,
 			"last_name": last_name,
-			"employee_name": full_name,
+			"employee_name": (full_name or "").strip() or first_name,
 			"company": company,
 			"date_of_birth": "1990-01-01",
 			"date_of_joining": getdate(),
@@ -6635,9 +6635,9 @@ def create_driver_user(driver=None, email=None):
 	login_email = _unique_staff_email(requested, emp.employee_name or d.full_name or d.name)
 
 	password = _rand_driver_password()
-	parts = (d.full_name or emp.employee_name or "Driver").split()
-	first = parts[0]
-	last = " ".join(parts[1:]) if len(parts) > 1 else first
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import _split_person_name
+
+	first, last = _split_person_name(d.full_name or emp.employee_name or "Driver")
 
 	user = frappe.get_doc(
 		{
@@ -8942,7 +8942,7 @@ def _kmeans_cluster_indices(coords, k, max_iter=40):
 		centroids.append(coords[best_i])
 
 	labels = [0] * n
-	for _ in range(max_iter):
+	for _iter in range(max_iter):
 		changed = False
 		# assign
 		for i, p in enumerate(coords):
@@ -9513,7 +9513,7 @@ def _swap_improve(labels, dist, k, cap, passes=4):
 	size = [0] * k
 	for lab in labels:
 		size[lab] += 1
-	for _ in range(passes):
+	for _pass in range(passes):
 		improved = False
 		for i in range(n):
 			a = labels[i]
@@ -9583,7 +9583,7 @@ def _balanced_partition(pts, k, cap=0, iters=20):
 				mind[j] = d
 
 	labels = None
-	for _ in range(iters):
+	for _iter in range(iters):
 		new_labels, dist = _capacity_assign(pts, cents, cap)
 		new_labels = _swap_improve(new_labels, dist, k, cap)
 		cents = _cluster_centroids(pts, new_labels, k, cents)
@@ -12115,7 +12115,7 @@ def link_warehouse_at_location(
 	if idx is not None:
 		addr_name = cstr(pins[idx].get("address_name") or "").strip() or None
 	if not addr_name:
-		_, _, _, addr_name = _warehouse_address_geo(wh_name)
+		_lat, _lng, _addr, addr_name = _warehouse_address_geo(wh_name)
 
 	if addr_name and frappe.db.exists("Address", addr_name):
 		updates = {
@@ -12784,9 +12784,9 @@ def seed_tms_demo(reset=False):
 		})
 		home_addr.insert(ignore_permissions=True)
 
-		parts = d["full_name"].split()
-		first = parts[0]
-		last = " ".join(parts[1:]) or parts[0]
+		from erpnext.erpnext_integrations.ecommerce_api.employee_api import _split_person_name
+
+		first, last = _split_person_name(d["full_name"])
 		emp = frappe.get_doc({
 			"doctype": "Employee",
 			"first_name": first,
@@ -16294,7 +16294,7 @@ def driver_suggest_return_capture(
 	the remito/order total, auto-approve → Captured + CN (if auto_credit_note_on_return).
 	Distinct from remito shortfall returns at Completar.
 	"""
-	_ = client_request_id
+	del client_request_id  # idempotency key: accepted, unused here
 	driver = _get_current_driver()
 	trip = _require_owned_trip(trip_name, driver)
 

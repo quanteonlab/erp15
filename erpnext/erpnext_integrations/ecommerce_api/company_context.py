@@ -32,12 +32,48 @@ def is_multi_company_enabled() -> bool:
 		return False
 
 
-def acting_user() -> str:
-	header = ""
+SHOP_PROXY_HEADER = "X-ERP-Shop-Proxy"
+
+
+def _request_header(name: str) -> str:
+	if getattr(frappe.local, "request", None) is None:
+		return ""
 	try:
-		header = (frappe.get_request_header("X-ERP-Acting-User") or "").strip()
+		return (frappe.get_request_header(name) or "").strip()
 	except Exception:
-		header = ""
+		return ""
+
+
+def is_authenticated_request() -> bool:
+	"""True when the caller holds an API key or desk session (not Guest)."""
+	user = getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	return user != "Guest"
+
+
+def trusted_acting_header() -> str:
+	"""``X-ERP-Acting-User`` only when the request is authenticated.
+
+	The Next.js proxy signs in with the tenant API key and forwards the logged-in
+	staff user in this header. A Guest caller (e.g. hitting ERP directly) must
+	never pick an identity by sending the header itself.
+	"""
+	if not is_authenticated_request():
+		return ""
+	return _request_header("X-ERP-Acting-User")
+
+
+def is_anonymous_shop_request() -> bool:
+	"""Shop proxy call with no logged-in staff user (public storefront visitor),
+	or an unauthenticated direct call."""
+	if getattr(frappe.local, "request", None) is None:
+		return False  # background job / console
+	if not is_authenticated_request():
+		return True
+	return bool(_request_header(SHOP_PROXY_HEADER)) and not trusted_acting_header()
+
+
+def acting_user() -> str:
+	header = trusted_acting_header()
 	user = header or frappe.session.user
 	if not user or user == "Guest":
 		return frappe.session.user
