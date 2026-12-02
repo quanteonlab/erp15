@@ -1429,6 +1429,37 @@ def _enrich_stops_returns_and_credits(trip_name, stops):
 
 
 @frappe.whitelist(allow_guest=True)
+def _user_is_desk_admin_account(user_id) -> bool:
+	"""True for Administrator / System Manager — not an ops fleet unit."""
+	uid = cstr(user_id or "").strip()
+	if not uid:
+		return False
+	if uid == "Administrator":
+		return True
+	try:
+		roles = set(frappe.get_roles(uid))
+	except Exception:
+		return False
+	return bool(roles & {"Administrator", "System Manager"})
+
+
+def _desk_admin_user_ids_for_employees(emp_ids) -> set:
+	"""Employee → user_id that should stay out of Flota roster (desk admins)."""
+	out = set()
+	ids = [e for e in (emp_ids or []) if e]
+	if not ids:
+		return out
+	for row in frappe.get_all(
+		"Employee",
+		filters={"name": ["in", ids]},
+		fields=["name", "user_id"],
+		ignore_permissions=True,
+	):
+		if _user_is_desk_admin_account(row.user_id):
+			out.add(row.name)
+	return out
+
+
 def get_planner_context(company=None):
 	drivers = frappe.get_all(
 		"Driver",
@@ -1436,6 +1467,16 @@ def get_planner_context(company=None):
 		fields=["name", "full_name", "cell_number", "address", "employee", "license_number"],
 		ignore_permissions=True,
 	)
+	emp_ids = [d.employee for d in drivers if d.employee]
+	desk_admin_emps = _desk_admin_user_ids_for_employees(emp_ids)
+	# Ops roster only — desk Administrator/System Manager drivers clutter Flota.
+	drivers = [
+		d
+		for d in drivers
+		if not (d.employee and d.employee in desk_admin_emps)
+		and cstr(d.name).strip().lower() not in ("administrator",)
+		and "administrator" not in cstr(d.full_name or "").strip().lower()
+	]
 	emp_ids = [d.employee for d in drivers if d.employee]
 	plate_by_emp = {}
 	user_by_emp = {}
@@ -5413,13 +5454,23 @@ def list_fleet_day_routes(date=None, horizon_days=1, company=None, include_open_
 	trip_names = [t.name for t in trips]
 	by_driver = {}
 
-	# Seed every active driver so the UI can show waiting / at warehouse.
-	for d in frappe.get_all(
+	# Seed ops roster (Active drivers) so Flota shows waiting / at warehouse.
+	# Desk-admin linked Drivers are skipped here; they still appear if a MAT
+	# assigns them (trip loop below).
+	_seed_drivers = frappe.get_all(
 		"Driver",
 		filters={"status": "Active"},
 		fields=["name", "full_name", "address", "employee"],
 		ignore_permissions=True,
-	):
+	)
+	_desk_emps = _desk_admin_user_ids_for_employees([d.employee for d in _seed_drivers if d.employee])
+	for d in _seed_drivers:
+		if d.employee and d.employee in _desk_emps:
+			continue
+		if cstr(d.name).strip().lower() in ("administrator",):
+			continue
+		if "administrator" in cstr(d.full_name or "").strip().lower():
+			continue
 		by_driver[d.name] = {
 			"driver": d.name,
 			"driver_name": d.full_name or d.name,
