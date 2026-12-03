@@ -5330,11 +5330,52 @@ def suite_5_12_modules_read():
         emp_name = frappe.db.get_value("Driver", created["name"], "employee")
         emp_display = frappe.db.get_value("Employee", emp_name, "employee_name") if emp_name else None
         assert emp_display == mono, (emp_display, mono, emp_name)
-        if frappe.db.exists("Driver", created["name"]):
-            frappe.delete_doc("Driver", created["name"], ignore_permissions=True, force=1)
-        if emp_name and frappe.db.exists("Employee", emp_name):
-            frappe.delete_doc("Employee", emp_name, ignore_permissions=True, force=1)
-        frappe.db.commit()
+        # Quick-create must attach starter group ``driver`` (ops.delivery).
+        from erpnext.erpnext_integrations.ecommerce_api import employee_api as ea
+
+        drv_group = ea._find_employee_group_by_title("driver") or ea._find_employee_group_by_title(
+            "Driver"
+        )
+        emp_groups = (
+            frappe.get_all(
+                "Employee Group Table",
+                filters={"employee": emp_name},
+                pluck="parent",
+                ignore_permissions=True,
+            )
+            if emp_name
+            else []
+        )
+        def _in_driver_group(parents):
+            names = {cstr(p or "") for p in (parents or [])}
+            if drv_group and drv_group in names:
+                return True
+            return any(n.lower() == "driver" for n in names)
+
+        assert drv_group and _in_driver_group(emp_groups), (drv_group, emp_groups, emp_name)
+        # Crear usuario from Empleados must keep driver group (not Sales User fallback).
+        user_id = None
+        try:
+            user_res = ea.create_employee_user(emp_name, password="SmokeDrv1!")
+            user_id = user_res.get("user_id")
+            after = frappe.get_all(
+                "Employee Group Table",
+                filters={"employee": emp_name},
+                pluck="parent",
+                ignore_permissions=True,
+            )
+            assert _in_driver_group(after), (drv_group, after)
+            perms = ea._permission_ids_for_employee(emp_name)
+            assert "ops.delivery" in (perms or []), perms
+        finally:
+            if user_id and frappe.db.exists("User", user_id):
+                frappe.db.set_value("Employee", emp_name, "user_id", None)
+                frappe.delete_doc("User", user_id, ignore_permissions=True, force=1)
+            if frappe.db.exists("Driver", created["name"]):
+                frappe.delete_doc("Driver", created["name"], ignore_permissions=True, force=1)
+            if emp_name and frappe.db.exists("Employee", emp_name):
+                frappe.delete_doc("Employee", emp_name, ignore_permissions=True, force=1)
+            frappe.db.commit()
 
         # Entregas: ensure admin Employee/Driver is idempotent — never DuplicateEntryError
         # "User permission already exists" when Company UP is already present.

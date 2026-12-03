@@ -7536,6 +7536,103 @@
       "expect": "fail"
     },
     {
+      "id": "create_employee_user_driver_emp_missing_fail",
+      "source": "regression",
+      "bug": "create_employee_user for missing employee fails controlled (driver-group auto-attach path must not TypeError on bad name)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.create_employee_user",
+      "args": {
+        "employee": "HR-EMP-DOES-NOT-EXIST-DRV",
+        "email": null,
+        "password": "EdgeDrv1!",
+        "username": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "list_party_products_to_return_null_party_fail",
+      "source": "regression",
+      "bug": "list_party_products_to_return with null party must controlled fail (CRM Products to return tab)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.crm_party_api.list_party_products_to_return",
+      "args": {
+        "party_type": "Customer",
+        "party": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "list_party_products_null_party_fail",
+      "source": "regression",
+      "bug": "list_party_products with null party must controlled fail (CRM Productos includes DN+SI)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.crm_party_api.list_party_products",
+      "args": {
+        "party_type": "Customer",
+        "party": null,
+        "page_length": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "list_party_products_empty_party_fail",
+      "source": "regression",
+      "bug": "list_party_products with empty party must controlled fail after DN union change",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.crm_party_api.list_party_products",
+      "args": {
+        "party_type": "",
+        "party": "",
+        "page_length": ""
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "driver_get_stop_returns_null_trip_fail",
+      "source": "regression",
+      "bug": "driver_get_stop_returns with null trip must controlled fail (CN product devolution merge path)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_get_stop_returns",
+      "args": {
+        "trip_name": null,
+        "stop_idx": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "driver_confirm_predeclared_returns_null_fail",
+      "source": "regression",
+      "bug": "driver_confirm_predeclared_returns with null trip/stop/items must controlled fail — unchecked pickups stay pending",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_confirm_predeclared_returns",
+      "args": {
+        "trip_name": null,
+        "stop_idx": null,
+        "items": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "driver_confirm_predeclared_returns_empty_items_null_trip",
+      "source": "regression",
+      "bug": "driver_confirm_predeclared_returns empty items + bad trip still ValidationError not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_confirm_predeclared_returns",
+      "args": {
+        "trip_name": "",
+        "stop_idx": "null",
+        "items": []
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "create_party_credit_note_null_items_fail",
+      "source": "regression",
+      "bug": "create_party_credit_note with null items must controlled fail (product devolution predeclare path)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.crm_party_api.create_party_credit_note",
+      "args": {
+        "customer": null,
+        "return_against": null,
+        "items": null,
+        "reason": null,
+        "reason_code": "return"
+      },
+      "expect": "fail"
+    },
+    {
       "id": "change_own_password_nulls_fail",
       "source": "regression",
       "bug": "change_own_password with null passwords must controlled fail (not TypeError)",

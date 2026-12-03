@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt
+from frappe.utils import cint, cstr, flt
 
 
 def _as_str(v) -> str:
@@ -213,6 +213,22 @@ def list_party_payments(party_type=None, party=None, start=0, page_length=100):
 
 
 @frappe.whitelist(allow_guest=True)
+def list_party_products_to_return(party_type=None, party=None):
+	"""Pending product devolutions for CRM Notas de crédito → Products to return.
+
+	Pulls Mobile Return Capture lines (not warehouse-received) plus office credit
+	notes with real SKUs that are not yet linked to a capture.
+	"""
+	ptype = _norm_party_type(party_type)
+	party = _require_party(ptype, party)
+	if ptype != "Customer":
+		return {"ok": True, "customer": party, "rows": []}
+	from erpnext.erpnext_integrations.ecommerce_api.tms_api import list_customer_products_to_return
+
+	return list_customer_products_to_return(party)
+
+
+@frappe.whitelist(allow_guest=True)
 def list_party_products(party_type=None, party=None, page_length=200):
 	"""Aggregate items bought from (Customer SI) or purchased to (Supplier PI).
 
@@ -223,24 +239,54 @@ def list_party_products(party_type=None, party=None, page_length=200):
 	page_length = _as_int(page_length, 200, lo=1, hi=500)
 
 	if ptype == "Customer":
+		# SI (POS / billed) + unbilled Delivery Notes (completed MAT deliveries).
+		# DN rows already linked to a SI are skipped so qty is not double-counted.
 		sql = """
 			SELECT
-				sii.item_code AS item_code,
-				MAX(sii.item_name) AS item_name,
-				SUM(sii.qty) AS qty_total,
-				SUM(sii.amount) AS amount_total,
-				COUNT(DISTINCT si.name) AS invoice_count,
-				MAX(si.posting_date) AS last_date,
+				t.item_code AS item_code,
+				MAX(t.item_name) AS item_name,
+				SUM(t.qty) AS qty_total,
+				SUM(t.amount) AS amount_total,
+				COUNT(DISTINCT t.docname) AS invoice_count,
+				MAX(t.posting_date) AS last_date,
 				SUBSTRING_INDEX(
-					GROUP_CONCAT(sii.rate ORDER BY si.posting_date DESC, si.creation DESC),
+					GROUP_CONCAT(t.rate ORDER BY t.posting_date DESC, t.creation DESC),
 					',', 1
 				) AS last_rate
-			FROM `tabSales Invoice Item` sii
-			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
-			WHERE si.docstatus = 1
-			  AND IFNULL(si.is_return, 0) = 0
-			  AND si.customer = %(party)s
-			GROUP BY sii.item_code
+			FROM (
+				SELECT
+					sii.item_code AS item_code,
+					sii.item_name AS item_name,
+					sii.qty AS qty,
+					sii.amount AS amount,
+					sii.rate AS rate,
+					si.posting_date AS posting_date,
+					si.creation AS creation,
+					si.name AS docname
+				FROM `tabSales Invoice Item` sii
+				INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
+				WHERE si.docstatus = 1
+				  AND IFNULL(si.is_return, 0) = 0
+				  AND si.customer = %(party)s
+				UNION ALL
+				SELECT
+					dni.item_code AS item_code,
+					dni.item_name AS item_name,
+					dni.qty AS qty,
+					dni.amount AS amount,
+					dni.rate AS rate,
+					dn.posting_date AS posting_date,
+					dn.creation AS creation,
+					dn.name AS docname
+				FROM `tabDelivery Note Item` dni
+				INNER JOIN `tabDelivery Note` dn ON dn.name = dni.parent
+				WHERE dn.docstatus = 1
+				  AND IFNULL(dn.is_return, 0) = 0
+				  AND dn.customer = %(party)s
+				  AND IFNULL(dni.against_sales_invoice, '') = ''
+			) t
+			WHERE IFNULL(t.item_code, '') != ''
+			GROUP BY t.item_code
 			ORDER BY amount_total DESC
 			LIMIT %(lim)s
 		"""
@@ -632,6 +678,36 @@ def create_party_credit_note(
 	doc.insert(ignore_permissions=True)
 	with _temporarily_allow_negative_stock():
 		doc.submit()
+
+	# Product devolution → predeclare on open MAT stop so driver 退货 / Devolución sees it.
+	capture_name = None
+	product_lines = [
+		r
+		for r in clean
+		if not cstr(r.get("item_code") or "").upper().startswith("POS-CAJA")
+	]
+	if reason_key in ("return", "devolucion", "devolución") and product_lines:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+				predeclare_return_from_credit_note,
+			)
+
+			capture_name = predeclare_return_from_credit_note(
+				doc.customer,
+				doc.name,
+				items=[
+					{
+						"item_code": r["item_code"],
+						"item_name": r.get("item_name") or r["item_code"],
+						"qty": r["qty"],
+						"reason": "Returned",
+					}
+					for r in product_lines
+				],
+			)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "create_party_credit_note predeclare return")
+
 	frappe.db.commit()
 
 	return {
@@ -641,6 +717,7 @@ def create_party_credit_note(
 		"grand_total": flt(doc.grand_total),
 		"customer": doc.customer,
 		"reason_code": reason_key,
+		"return_capture": capture_name,
 	}
 
 

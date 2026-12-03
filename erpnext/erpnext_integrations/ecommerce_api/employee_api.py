@@ -1746,12 +1746,54 @@ def _sync_employee_login_email(doc, new_email: str) -> list[tuple]:
 
 
 @frappe.whitelist()
+def _ensure_driver_group_if_employee_is_driver(employee: str) -> str | None:
+	"""Attach starter Employee Group ``driver`` when this Employee has a Driver doc.
+
+	Used by ``create_employee_user`` so minting a login for a conductor also grants
+	ops.delivery (PIN unlock / Entregas) without a manual Asignar in Empleados.
+	Returns the Employee Group name when membership is ensured, else None.
+	"""
+	emp = cstr(employee or "").strip()
+	if not emp or not frappe.db.exists("Employee", emp):
+		return None
+	if not frappe.db.exists("Driver", {"employee": emp}):
+		return None
+	_ensure_starter_staff_groups()
+	group = _find_employee_group_by_title("driver") or _find_employee_group_by_title("Driver")
+	if not group:
+		return None
+	current = (
+		frappe.get_all(
+			"Employee Group Table",
+			filters={"employee": emp},
+			pluck="parent",
+			ignore_permissions=True,
+		)
+		or []
+	)
+	# Legacy doc name ``Driver`` vs official ``driver`` — treat as same membership.
+	already = group in current or any(
+		cstr(
+			frappe.db.get_value("Employee Group", g, "employee_group_name") or g
+		)
+		.strip()
+		.lower()
+		== "driver"
+		for g in current
+	)
+	if not already:
+		_set_employee_groups(emp, list({*current, group}))
+	return group
+
+
 def create_employee_user(employee, email=None, roles=None, password=None, username=None):
 	"""Create or link a User for the employee.
 
 	``password`` optional — when omitted a random one-time password is minted.
 	``username`` optional custom login handle (employee code). Blank → login with email only.
 	Frappe User.name is always the email; custom handles live on User.username.
+	When the Employee is linked to a Driver, starter group ``driver`` is attached first
+	so roles resolve from conductor permissions (not the Sales User fallback).
 	"""
 	_require_app_permission("employees.create_user")
 	if isinstance(roles, str):
@@ -1822,6 +1864,9 @@ def create_employee_user(employee, email=None, roles=None, password=None, userna
 
 	# Clear Frappe's auto first_name scrub username unless a custom handle was requested.
 	stored_username = _set_user_login_username(user_name, wanted_username or None)
+
+	# Conductor Employee → group ``driver`` before role resolution (ops.delivery).
+	_ensure_driver_group_if_employee_is_driver(emp.name)
 
 	group_roles = _roles_from_permission_ids(_permission_ids_for_employee(emp.name))
 	if not group_roles or group_roles == ["Employee"]:

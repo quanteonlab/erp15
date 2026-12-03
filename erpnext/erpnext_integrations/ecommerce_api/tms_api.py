@@ -402,7 +402,17 @@ def _ensure_driver_group_membership(employee: str | None) -> bool:
 			)
 			or []
 		)
-		if group_name in current:
+		# Legacy ``Driver`` vs official ``driver`` are the same starter group.
+		already = group_name in current or any(
+			cstr(
+				frappe.db.get_value("Employee Group", g, "employee_group_name") or g
+			)
+			.strip()
+			.lower()
+			== "driver"
+			for g in current
+		)
+		if already:
 			return True
 		_set_employee_groups(emp, list({*current, group_name}))
 		frappe.db.commit()
@@ -6230,6 +6240,9 @@ def create_driver_quick(full_name, cell_number=None, company=None):
 		frappe.throw(_("A driver named {0} already exists.").format(full_name))
 
 	driver = _insert_driver_with_employee(full_name, cell_number=cell_number, company=company)
+	# Starter group ``driver`` so Empleados / PIN unlock already has ops.delivery
+	# before someone clicks Crear usuario.
+	_ensure_driver_group_membership(driver.employee)
 	frappe.db.commit()
 
 	return {"name": driver.name, "full_name": driver.full_name, "address": driver.address}
@@ -16109,6 +16122,11 @@ def _process_return_accounting(capture, stop, settings=None):
 		"delivery_note_return": None,
 		"process_error": None,
 	}
+	# Office-created NC already linked (predeclared devolution) — do not mint another.
+	existing_cn = cstr(getattr(capture, "credit_note", None) or "").strip()
+	if existing_cn:
+		result["credit_note"] = existing_cn
+		return result
 	if not settings.get("auto_credit_note_on_return", True):
 		return result
 
@@ -16588,9 +16606,349 @@ def driver_record_return_capture(trip_name, stop_idx, lines, signature_base64, n
 	}
 
 
+def _is_pos_caja_item_code(code) -> bool:
+	return cstr(code or "").strip().upper().startswith("POS-CAJA")
+
+
+def _cn_product_return_lines(credit_note):
+	"""Non-caja product lines on a submitted return SI (positive qty)."""
+	cn = cstr(credit_note or "").strip()
+	if not cn or not frappe.db.exists("Sales Invoice", cn):
+		return []
+	rows = frappe.get_all(
+		"Sales Invoice Item",
+		filters={"parent": cn},
+		fields=["item_code", "item_name", "qty", "rate"],
+		order_by="idx asc",
+		ignore_permissions=True,
+	)
+	out = []
+	for r in rows or []:
+		code = cstr(r.item_code or "").strip()
+		qty = abs(flt(r.qty))
+		if not code or qty <= 0 or _is_pos_caja_item_code(code):
+			continue
+		out.append(
+			{
+				"item_code": code,
+				"item_name": cstr(r.item_name or code),
+				"qty": qty,
+				"rate": abs(flt(r.rate)),
+				"reason": "Returned",
+			}
+		)
+	return out
+
+
+def _cn_is_product_devolution(credit_note, reason_code=None) -> bool:
+	"""True when NC is a product return (reason return and/or real SKUs)."""
+	cn = cstr(credit_note or "").strip()
+	if not cn:
+		return False
+	rk = cstr(reason_code or "").strip().lower()
+	if not rk:
+		remarks = cstr(frappe.db.get_value("Sales Invoice", cn, "remarks") or "")
+		if "credit_reason:" in remarks:
+			for part in remarks.split("|"):
+				p = part.strip()
+				if p.startswith("credit_reason:"):
+					rk = p.split(":", 1)[-1].strip().lower()
+					break
+	lines = _cn_product_return_lines(cn)
+	if not lines:
+		return False
+	# Prefer explicit Devolución; also allow untagged / other when SKUs are real products.
+	if rk in ("return", "devolucion", "devolución"):
+		return True
+	if rk in ("", "other"):
+		return True
+	return False
+
+
+def _received_credit_notes_for_customer(customer) -> set[str]:
+	"""CN names already warehouse-received via Mobile Return Capture."""
+	cust = cstr(customer or "").strip()
+	if not cust or not frappe.db.exists("DocType", "Mobile Return Capture"):
+		return set()
+	rows = frappe.get_all(
+		"Mobile Return Capture",
+		filters={"customer": cust, "warehouse_received": 1},
+		fields=["credit_note"],
+		ignore_permissions=True,
+	)
+	return {cstr(r.credit_note).strip() for r in (rows or []) if cstr(r.credit_note or "").strip()}
+
+
+def _find_open_delivery_stop_for_customer(customer):
+	"""Nearest open (not visited) Delivery Stop for customer on an active trip."""
+	cust = cstr(customer or "").strip()
+	if not cust:
+		return None
+	rows = frappe.db.sql(
+		"""
+		SELECT ds.parent AS trip, ds.idx AS stop_idx, ds.delivery_note
+		FROM `tabDelivery Stop` ds
+		INNER JOIN `tabDelivery Trip` dt ON dt.name = ds.parent
+		WHERE ds.customer = %(customer)s
+		  AND IFNULL(ds.visited, 0) = 0
+		  AND dt.docstatus < 2
+		  AND IFNULL(dt.status, '') NOT IN ('Completed', 'Cancelled')
+		ORDER BY IFNULL(dt.departure_time, dt.creation) DESC, ds.idx ASC
+		LIMIT 1
+		""",
+		{"customer": cust},
+		as_dict=True,
+	)
+	return rows[0] if rows else None
+
+
+def _mark_return_capture_picked(capture_name):
+	"""Driver checked this pickup on Completar — stop offering the checkbox."""
+	name = cstr(capture_name or "").strip()
+	if not name or not frappe.db.exists("Mobile Return Capture", name):
+		return
+	notes = cstr(frappe.db.get_value("Mobile Return Capture", name, "notes") or "")
+	if "[picked]" in notes:
+		return
+	frappe.db.set_value(
+		"Mobile Return Capture",
+		name,
+		"notes",
+		(notes + " [picked]").strip() if notes else "[picked]",
+		update_modified=False,
+	)
+
+
+def predeclare_return_from_credit_note(
+	customer,
+	credit_note,
+	items=None,
+	reason="Returned",
+	trip_name=None,
+	stop_idx=None,
+):
+	"""Attach product devolution NC to an open MAT stop as Mobile Return Capture.
+
+	Pass ``trip_name`` + ``stop_idx`` to bind to a specific stop (driver Completar).
+	Otherwise picks the customer's nearest open stop. Returns capture name or None.
+	"""
+	cust = cstr(customer or "").strip()
+	cn = cstr(credit_note or "").strip()
+	if not cust or not cn:
+		return None
+	if not frappe.db.exists("DocType", "Mobile Return Capture"):
+		return None
+	if not _cn_is_product_devolution(cn):
+		return None
+
+	# Idempotent: already linked to this CN.
+	existing = frappe.get_all(
+		"Mobile Return Capture",
+		filters={"credit_note": cn},
+		pluck="name",
+		limit=1,
+		ignore_permissions=True,
+	)
+	if existing:
+		return existing[0]
+
+	trip = cstr(trip_name or "").strip()
+	idx = cint(stop_idx) if stop_idx is not None and cstr(stop_idx).strip() not in ("", "null", "None") else None
+	dn = None
+	if trip and idx:
+		# Bind to the stop the driver is completing.
+		if not frappe.db.exists("Delivery Trip", trip):
+			return None
+		frappe.flags.ignore_permissions = True
+		try:
+			tdoc = frappe.get_doc("Delivery Trip", trip)
+		finally:
+			frappe.flags.ignore_permissions = False
+		hit = next((s for s in (tdoc.delivery_stops or []) if cint(s.idx) == idx), None)
+		if not hit or cstr(hit.customer or "").strip() != cust:
+			return None
+		dn = cstr(hit.delivery_note or "").strip() or None
+	else:
+		stop = _find_open_delivery_stop_for_customer(cust)
+		if not stop:
+			return None
+		trip = cstr(stop.trip)
+		idx = cint(stop.stop_idx)
+		dn = cstr(stop.delivery_note or "").strip() or None
+
+	lines_src = items if isinstance(items, list) and items else _cn_product_return_lines(cn)
+	lines = []
+	for raw in lines_src or []:
+		if not isinstance(raw, dict):
+			continue
+		code = cstr(raw.get("item_code") or "").strip()
+		qty = abs(flt(raw.get("qty")))
+		if not code or qty <= 0 or _is_pos_caja_item_code(code):
+			continue
+		reason_s = cstr(raw.get("reason") or reason or "Returned").strip() or "Returned"
+		if reason_s not in RETURN_REASON_OPTIONS:
+			reason_s = "Returned"
+		lines.append(
+			{
+				"item_code": code,
+				"description": cstr(raw.get("item_name") or code),
+				"qty": qty,
+				"reason": reason_s,
+			}
+		)
+	if not lines:
+		return None
+
+	capture = frappe.get_doc(
+		{
+			"doctype": "Mobile Return Capture",
+			"delivery_trip": trip,
+			"stop_idx": idx,
+			"customer": cust,
+			"status": "Captured",
+			"captured_at": now_datetime(),
+			"notes": f"[predeclared] {cn}",
+			"credit_note": cn,
+			"lines": lines,
+			**(
+				{"delivery_note": dn}
+				if dn and frappe.db.has_column("Mobile Return Capture", "delivery_note")
+				else {}
+			),
+		}
+	)
+	capture.insert(ignore_permissions=True)
+	return capture.name
+
+
+def _pending_cn_product_returns_for_customer(customer, *, exclude_cn=None):
+	"""Product lines from office NCs not yet warehouse-received."""
+	cust = cstr(customer or "").strip()
+	if not cust:
+		return []
+	exclude = {cstr(x).strip() for x in (exclude_cn or []) if cstr(x).strip()}
+	received = _received_credit_notes_for_customer(cust)
+	# Also skip CNs already attached to any capture (pending recepción still shows via capture).
+	linked = set()
+	if frappe.db.exists("DocType", "Mobile Return Capture"):
+		linked = {
+			cstr(r).strip()
+			for r in (
+				frappe.get_all(
+					"Mobile Return Capture",
+					filters={"customer": cust},
+					pluck="credit_note",
+					ignore_permissions=True,
+				)
+				or []
+			)
+			if cstr(r or "").strip()
+		}
+	rows = frappe.get_all(
+		"Sales Invoice",
+		filters={"customer": cust, "docstatus": 1, "is_return": 1},
+		fields=["name", "posting_date", "remarks", "grand_total"],
+		order_by="posting_date desc, creation desc",
+		limit_page_length=80,
+		ignore_permissions=True,
+	)
+	out = []
+	for inv in rows or []:
+		name = cstr(inv.name)
+		if name in exclude or name in received or name in linked:
+			continue
+		if not _cn_is_product_devolution(name):
+			continue
+		lines = _cn_product_return_lines(name)
+		if not lines:
+			continue
+		out.append(
+			{
+				"name": f"cn:{name}",
+				"captured_at": inv.posting_date,
+				"notes": cstr(inv.remarks or ""),
+				"status": "Captured",
+				"credit_note": name,
+				"debit_note": None,
+				"delivery_note_return": None,
+				"source": "credit_note",
+				"lines": lines,
+			}
+		)
+	return out
+
+
+def list_customer_products_to_return(customer=None):
+	"""CRM / driver helper: pending product devolutions for a customer."""
+	cust = cstr(customer or "").strip()
+	if not cust:
+		frappe.throw(_("Customer is required."))
+	if not frappe.db.exists("Customer", cust):
+		frappe.throw(_("Customer {0} not found").format(cust), frappe.DoesNotExistError)
+
+	rows = []
+	# Captures not yet received (predeclared or driver).
+	if frappe.db.exists("DocType", "Mobile Return Capture"):
+		caps = frappe.get_all(
+			"Mobile Return Capture",
+			filters={"customer": cust, "warehouse_received": 0},
+			fields=["name", "credit_note", "status", "captured_at", "notes", "delivery_trip", "stop_idx"],
+			order_by="creation desc",
+			ignore_permissions=True,
+		)
+		for cap in caps or []:
+			frappe.flags.ignore_permissions = True
+			try:
+				doc = frappe.get_doc("Mobile Return Capture", cap.name)
+			except Exception:
+				continue
+			finally:
+				frappe.flags.ignore_permissions = False
+			for row in doc.lines or []:
+				qty = flt(row.qty)
+				code = cstr(row.item_code or "").strip()
+				if qty <= 0 or not code:
+					continue
+				rows.append(
+					{
+						"item_code": code,
+						"item_name": cstr(row.description or code),
+						"qty": qty,
+						"credit_note": cstr(cap.credit_note or "") or None,
+						"capture": cap.name,
+						"status": cstr(cap.status or ""),
+						"trip": cstr(cap.delivery_trip or "") or None,
+						"stop_idx": cint(cap.stop_idx) if cap.stop_idx is not None else None,
+						"captured_at": cap.captured_at,
+					}
+				)
+	# Office NCs without a capture yet.
+	for block in _pending_cn_product_returns_for_customer(cust):
+		cn = block.get("credit_note")
+		for line in block.get("lines") or []:
+			rows.append(
+				{
+					"item_code": line["item_code"],
+					"item_name": line.get("item_name") or line["item_code"],
+					"qty": line["qty"],
+					"credit_note": cn,
+					"capture": None,
+					"status": "pending",
+					"trip": None,
+					"stop_idx": None,
+					"captured_at": block.get("captured_at"),
+				}
+			)
+	return {"ok": True, "customer": cust, "rows": rows}
+
+
 @frappe.whitelist()
 def driver_get_stop_returns(trip_name=None, stop_idx=None):
-	"""Return captures for one trip stop (for delivery receipt / Completar Entrega)."""
+	"""Return captures for one trip stop (for delivery receipt / Completar Entrega).
+
+	Also merges office credit-note product devolutions for the stop customer that
+	are not yet linked to a capture / warehouse-received.
+	"""
 	trip_name = cstr(trip_name or "").strip()
 	if not trip_name or trip_name.lower() in ("null", "undefined", "none"):
 		frappe.throw(_("Trip is required."))
@@ -16610,6 +16968,7 @@ def driver_get_stop_returns(trip_name=None, stop_idx=None):
 		tracking_code = _ensure_tracking_code(dn)
 
 	returns = []
+	linked_cns = set()
 	if frappe.db.exists("DocType", "Mobile Return Capture"):
 		captures = frappe.get_all(
 			"Mobile Return Capture",
@@ -16641,18 +17000,99 @@ def driver_get_stop_returns(trip_name=None, stop_idx=None):
 				)
 			if not lines:
 				continue
+			cn = cstr(getattr(doc, "credit_note", None) or "").strip() or None
+			if cn:
+				linked_cns.add(cn)
+			notes = cstr(cap.notes or "")
+			predeclared = notes.startswith("[predeclared]") or bool(cn)
+			picked = "[picked]" in notes
 			returns.append(
 				{
 					"name": cap.name,
 					"captured_at": cap.captured_at,
 					"notes": cap.notes,
 					"status": cap.status,
-					"credit_note": getattr(doc, "credit_note", None),
+					"credit_note": cn,
 					"debit_note": getattr(doc, "debit_note", None),
 					"delivery_note_return": getattr(doc, "delivery_note_return", None),
 					"lines": lines,
+					# Office NC product pickup — checkbox until driver marks picked.
+					"pending_confirm": 1 if predeclared and not picked else 0,
 				}
 			)
+
+	# Pending office NC / other-stop captures for this customer (checkbox until confirmed).
+	# Do not auto-create captures on read — Completar only binds when the driver checks them.
+	cust = cstr(stop.customer or "").strip()
+	seen_caps = {cstr(r.get("name") or "") for r in returns if cstr(r.get("name") or "")}
+	if cust and frappe.db.exists("DocType", "Mobile Return Capture"):
+		filters = {"customer": cust}
+		if frappe.db.has_column("Mobile Return Capture", "warehouse_received"):
+			filters["warehouse_received"] = 0
+		other = frappe.get_all(
+			"Mobile Return Capture",
+			filters=filters,
+			fields=["name", "captured_at", "notes", "status", "delivery_trip", "stop_idx"],
+			order_by="creation asc",
+			ignore_permissions=True,
+		)
+		for cap in other or []:
+			name = cstr(cap.name)
+			if not name or name in seen_caps:
+				continue
+			# Skip rows already listed for this exact stop (handled above).
+			if cstr(cap.delivery_trip) == trip_name and cint(cap.stop_idx) == stop_idx:
+				continue
+			# Already bound to another stop, or driver already picked — skip.
+			if cstr(cap.delivery_trip or "").strip() and cint(cap.stop_idx) > 0:
+				continue
+			if "[picked]" in cstr(cap.notes or ""):
+				continue
+			frappe.flags.ignore_permissions = True
+			try:
+				doc = frappe.get_doc("Mobile Return Capture", name)
+			except Exception:
+				continue
+			finally:
+				frappe.flags.ignore_permissions = False
+			lines = []
+			for row in doc.lines or []:
+				qty = flt(row.qty)
+				if qty <= 0:
+					continue
+				lines.append(
+					{
+						"item_code": cstr(row.item_code or ""),
+						"item_name": cstr(row.description or row.item_code or ""),
+						"qty": qty,
+						"reason": cstr(row.reason or ""),
+					}
+				)
+			if not lines:
+				continue
+			cn = cstr(getattr(doc, "credit_note", None) or "").strip() or None
+			if cn:
+				linked_cns.add(cn)
+			returns.append(
+				{
+					"name": name,
+					"captured_at": cap.captured_at,
+					"notes": cap.notes,
+					"status": cap.status,
+					"credit_note": cn,
+					"debit_note": cstr(getattr(doc, "debit_note", None) or "") or None,
+					"delivery_note_return": cstr(getattr(doc, "delivery_note_return", None) or "")
+					or None,
+					"lines": lines,
+					"pending_confirm": 1,
+				}
+			)
+			seen_caps.add(name)
+
+	if cust:
+		for block in _pending_cn_product_returns_for_customer(cust, exclude_cn=linked_cns):
+			block = {**block, "pending_confirm": 1}
+			returns.append(block)
 
 	return {
 		"trip_name": trip.name,
@@ -16661,6 +17101,85 @@ def driver_get_stop_returns(trip_name=None, stop_idx=None):
 		"tracking_code": tracking_code,
 		"returns": returns,
 	}
+
+
+@frappe.whitelist()
+def driver_confirm_predeclared_returns(trip_name=None, stop_idx=None, items=None):
+	"""Bind checked predeclared / CN product returns onto this stop (driver Completar).
+
+	``items``: [{credit_note?, capture?, item_code?, qty?}] — only checked rows.
+	Unchecked pending returns stay open for a later stop.
+	"""
+	import json
+
+	trip_name = cstr(trip_name or "").strip()
+	if not trip_name or trip_name.lower() in ("null", "undefined", "none"):
+		frappe.throw(_("Trip is required."))
+	if stop_idx is None or cstr(stop_idx).strip().lower() in ("", "null", "undefined", "none"):
+		frappe.throw(_("Stop is required."))
+	if isinstance(items, str):
+		try:
+			items = json.loads(items) if items.strip() else []
+		except Exception:
+			items = []
+	if not isinstance(items, list):
+		items = []
+
+	driver = _get_current_driver()
+	trip = _require_owned_trip(trip_name, driver)
+	stop_idx = cint(stop_idx)
+	stop = next((s for s in trip.delivery_stops if s.idx == stop_idx), None)
+	if not stop:
+		frappe.throw(_("Stop {0} not found on this trip").format(stop_idx), frappe.DoesNotExistError)
+	cust = cstr(stop.customer or "").strip()
+	if not cust:
+		frappe.throw(_("Stop has no customer."))
+
+	bound = []
+	for raw in items:
+		if not isinstance(raw, dict):
+			continue
+		cap_name = cstr(raw.get("capture") or raw.get("capture_name") or "").strip()
+		cn = cstr(raw.get("credit_note") or "").strip()
+		if cap_name and frappe.db.exists("Mobile Return Capture", cap_name):
+			frappe.db.set_value(
+				"Mobile Return Capture",
+				cap_name,
+				"delivery_trip",
+				trip_name,
+				update_modified=False,
+			)
+			frappe.db.set_value(
+				"Mobile Return Capture",
+				cap_name,
+				"stop_idx",
+				stop_idx,
+				update_modified=False,
+			)
+			dn_val = cstr(stop.delivery_note or "").strip()
+			if dn_val and frappe.db.has_column("Mobile Return Capture", "delivery_note"):
+				frappe.db.set_value(
+					"Mobile Return Capture",
+					cap_name,
+					"delivery_note",
+					dn_val,
+					update_modified=False,
+				)
+			_mark_return_capture_picked(cap_name)
+			bound.append(cap_name)
+			continue
+		if cn:
+			created = predeclare_return_from_credit_note(
+				cust,
+				cn,
+				trip_name=trip_name,
+				stop_idx=stop_idx,
+			)
+			if created:
+				_mark_return_capture_picked(created)
+				bound.append(created)
+	frappe.db.commit()
+	return {"ok": True, "bound": bound, "trip_name": trip_name, "stop_idx": stop_idx}
 
 
 @frappe.whitelist()
