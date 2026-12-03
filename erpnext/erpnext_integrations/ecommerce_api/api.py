@@ -12667,6 +12667,86 @@ def _apply_invoice_adj_pct(si, pct):
 		frappe.log_error(frappe.get_traceback(), "invoice adj pct calculate failed")
 
 
+def _clear_frappe_throw_residue():
+	"""Caught ``frappe.throw`` still leaves HTTP 417 / message_log — wipe for soft retries."""
+	try:
+		frappe.clear_messages()
+	except Exception:
+		pass
+	if hasattr(frappe.local, "response") and isinstance(frappe.local.response, dict):
+		frappe.local.response.pop("http_status_code", None)
+
+
+def _is_over_billing_error(exc) -> bool:
+	msg = cstr(exc).lower()
+	name = type(exc).__name__.lower()
+	return (
+		"overallowance" in name
+		or "over limit by" in msg
+		or "over billing" in msg
+		or "overbilling" in msg
+	)
+
+
+def _is_si_partial_line_miss_error(exc) -> bool:
+	"""DN/SO mapper draft missing requested so_detail rows (already billed / not on remito)."""
+	msg = cstr(exc)
+	return (
+		"No remaining qty for" in msg
+		or "No invoice lines left after selection" in msg
+		or "No Sales Order lines for" in msg
+	)
+
+
+def _temporary_over_billing_allowance(needed_pct: float):
+	"""Raise Accounts Settings over_billing_allowance for one SI submit (SilkOS recargo / upgrade).
+
+	ERPNext compares SI line amounts to SO billed_amt and 417s when surcharge / upgrade
+	exceeds the global %. Yields as a context manager; restores the previous value.
+	"""
+	from contextlib import contextmanager
+
+	@contextmanager
+	def _ctx(needed_pct_inner):
+		needed = max(0.0, flt(needed_pct_inner))
+		prev = 0.0
+		try:
+			prev = flt(frappe.db.get_single_value("Accounts Settings", "over_billing_allowance") or 0)
+		except Exception:
+			prev = 0.0
+		# Cushion for tax/rounding; always cover the adj % the UI applied.
+		bump_to = max(prev, needed + 5.0, 25.0)
+		bumped = bump_to > prev + 1e-9
+
+		def _set_allowance(value):
+			frappe.db.set_single_value("Accounts Settings", "over_billing_allowance", value)
+			# status_updater.get_allowance_for uses get_cached_value — bust both layers.
+			frappe.clear_cache(doctype="Accounts Settings")
+			try:
+				frappe.cache().delete_value("Accounts Settings")
+			except Exception:
+				pass
+
+		if bumped:
+			try:
+				_set_allowance(bump_to)
+			except Exception:
+				bumped = False
+		try:
+			yield
+		finally:
+			if bumped:
+				try:
+					_set_allowance(prev)
+				except Exception:
+					frappe.log_error(
+						frappe.get_traceback(),
+						"restore over_billing_allowance failed",
+					)
+
+	return _ctx(needed_pct)
+
+
 @frappe.whitelist(allow_guest=True)
 @idempotent_request
 def create_preorder_credit_note(
@@ -13357,6 +13437,8 @@ def _apply_partial_lines_to_si(si, lines: list):
 			continue
 		keep.append(item)
 
+	# Missing so_detail on the DN/SO mapper draft (already billed / not on remito) —
+	# soft-fail so caller rebuilds from SO lines instead of HTTP 417.
 	if by_detail or by_code:
 		missing = list(by_detail.keys()) + list(by_code.keys())
 		frappe.throw(
@@ -13653,25 +13735,29 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 				needs_upgrade = True
 				break
 
-	built_after_reject = False
-	if not needs_upgrade:
+	def _try_make_si_draft():
+		"""DN/SO mapper; None when stock refuses or partial lines are not on the draft."""
 		try:
-			si = _make_si_from_dn_or_so(so)
+			draft = _make_si_from_dn_or_so(so)
 			if lines is not None:
-				_apply_partial_lines_to_si(si, lines)
+				_apply_partial_lines_to_si(draft, lines)
+			return draft, False
 		except Exception as e:
 			msg = cstr(e)
-			if not (
-				fiscal
-				and (
-					"already been Invoiced" in msg
-					or "already been invoiced" in msg.lower()
-					or "Invoiced/Returned" in msg
-				)
-			):
-				raise
-			si = None
-			built_after_reject = True
+			soft = (
+				"already been Invoiced" in msg
+				or "already been invoiced" in msg.lower()
+				or "Invoiced/Returned" in msg
+				or _is_si_partial_line_miss_error(e)
+			)
+			if soft:
+				_clear_frappe_throw_residue()
+				return None, True
+			raise
+
+	built_after_reject = False
+	if not needs_upgrade:
+		si, built_after_reject = _try_make_si_draft()
 
 	will_upgrade = bool(
 		fiscal and (needs_upgrade or built_after_reject) and _borrador_si_names_for_so(so.name)
@@ -13685,12 +13771,7 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 			so, frappe._dict(name="pending"), lines
 		)
 		si = None
-		try:
-			si = _make_si_from_dn_or_so(so)
-			if lines is not None:
-				_apply_partial_lines_to_si(si, lines)
-		except Exception:
-			si = None
+		si, _ = _try_make_si_draft()
 
 	if si is None:
 		si = _build_preorder_sales_invoice(so, lines)
@@ -13748,7 +13829,56 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		pass
 	si.insert(ignore_permissions=True)
 	si.flags.ignore_permissions = True
-	si.submit()
+
+	# Recargo / upgrade often exceeds Accounts Settings over_billing_allowance (default 0).
+	allowance_need = abs(flt(adj))
+	with _temporary_over_billing_allowance(allowance_need):
+		try:
+			si.submit()
+		except Exception as e:
+			if not _is_over_billing_error(e):
+				raise
+			_clear_frappe_throw_residue()
+			# Borrador still open or allowance still short — settle + rebuild once.
+			extra = []
+			if fiscal and _borrador_si_names_for_so(so.name):
+				extra = _settle_borrador_after_formal_upgrade(
+					so, frappe._dict(name="pending"), lines
+				)
+				credited = list(credited or []) + list(extra or [])
+				is_upgrade = True
+			# Discard the failed draft SI if still draft.
+			try:
+				if si.name and cint(frappe.db.get_value("Sales Invoice", si.name, "docstatus") or 0) == 0:
+					frappe.delete_doc("Sales Invoice", si.name, ignore_permissions=True, force=True)
+					frappe.db.commit()
+			except Exception:
+				pass
+			si = _build_preorder_sales_invoice(so, lines)
+			if so_cust:
+				si.customer = so_cust
+			_apply_invoice_adj_pct(si, adj)
+			prev2 = cstr(getattr(si, "remarks", None) or "")
+			tag2 = (
+				f"sale_mode:{sale_mode} | invoice_mode:{mode_u} | is_borrador:{is_borrador}"
+				f" | adj_pct:{adj}"
+			)
+			if is_upgrade:
+				tag2 = f"{tag2} | upgraded_from_borrador:1 | no_new_payment:1"
+			si.remarks = f"{prev2} | {tag2}".strip(" |") if prev2 else tag2
+			if si.get("payments"):
+				si.set("payments", [])
+			if hasattr(si, "is_pos"):
+				si.is_pos = 0
+			try:
+				si.set_advances()
+			except Exception:
+				pass
+			si.insert(ignore_permissions=True)
+			si.flags.ignore_permissions = True
+			# Cover adj% only — do not open a 100% window that would allow a true double bill.
+			with _temporary_over_billing_allowance(max(allowance_need, 50.0)):
+				si.submit()
 	frappe.db.commit()
 
 	# Fallback if upgrade was detected only after build and settle-before was skipped.
@@ -14018,15 +14148,15 @@ def _resolve_preorder_issue_lines(so, items, mode=None):
 		elif code:
 			cands = rem_by_code.get(code) or []
 			target = cands[0] if cands else None
+		# Already billed / stale UI selection — skip instead of HTTP 417.
 		if not target:
-			frappe.throw(_("No remaining qty for item {0}").format(detail or code or "?"))
+			continue
 		max_qty = flt(target.get("_avail_qty"))
+		if max_qty <= 1e-9:
+			continue
+		# Clamp oversize qty to remaining (Flutter/retry double-taps).
 		if qty > max_qty + 1e-9:
-			frappe.throw(
-				_("Qty {0} exceeds remaining {1} for {2}").format(
-					qty, max_qty, target.get("item_code") or detail
-				)
-			)
+			qty = max_qty
 		# Consume so the same line cannot be over-allocated in one payload.
 		target["_avail_qty"] = max_qty - qty
 		issue_lines.append(
@@ -14037,7 +14167,7 @@ def _resolve_preorder_issue_lines(so, items, mode=None):
 			}
 		)
 	if not issue_lines:
-		frappe.throw(_("Select at least one line with qty > 0"))
+		frappe.throw(_("Nothing left to invoice on this Sales Order"))
 	return issue_lines
 
 

@@ -8609,6 +8609,22 @@
       "bug": "issue_preorder_invoice items='null' with null name is controlled error"
     },
     {
+      "id": "issue_preorder_invoice_stale_so_detail_items",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.issue_preorder_invoice",
+      "args": {
+        "preorder_name": "",
+        "mode": "factura_a",
+        "adjustment_pct": 50,
+        "items": [
+          {"so_detail": "o8vt20dhqa", "qty": 1},
+          {"so_detail": "o8vbfuvsr7", "qty": 1}
+        ]
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "issue_preorder_invoice stale so_detail + adj 50% with empty name is controlled error (not over-billing 417)"
+    },
+    {
       "id": "mark_preorder_invoiced_external_empty_name",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.mark_preorder_invoiced_external",
       "args": {
