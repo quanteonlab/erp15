@@ -1,6 +1,18 @@
 // Desk branding sizing — black ERP mark (erpnext-logo.png) via hooks.
 // Blue SilkOS icon is React-only (erpnext-ecommerce/public).
 
+// Splash / loading: white page behind the mark (no tinted chrome).
+html:has(.splash),
+body:has(.splash) {
+	background: #ffffff !important;
+	background-color: #ffffff !important;
+}
+
+.centered.splash,
+.splash {
+	background: transparent !important;
+}
+
 // /apps dashboard: the logo class is on a wrapper <div>, so size the <img>.
 .apps-container .app-logo {
 	width: 72px;
