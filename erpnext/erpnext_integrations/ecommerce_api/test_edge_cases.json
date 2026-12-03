@@ -8496,6 +8496,48 @@
       "bug": "billed qty map null SO + exclude_borrador must return empty dict"
     },
     {
+      "id": "remarks_is_borrador_upgrade_credit_null",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._remarks_is_borrador_upgrade_credit",
+      "args": {
+        "remarks": null
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "upgrade-credit remark detect null is falsey not 500 — false Parcial after Borrador→Factura B"
+    },
+    {
+      "id": "si_has_open_qty_null",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._si_has_open_qty",
+      "args": {
+        "si_name": null
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "open-qty check null SI name is falsey not 500 (credited Borrador filter)"
+    },
+    {
+      "id": "borrador_si_names_null_so",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._borrador_si_names_for_so",
+      "args": {
+        "sales_order": null
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "borrador SI list null SO returns empty (not 500)"
+    },
+    {
+      "id": "billed_qty_by_so_detail_exclude_borrador_empty_so",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api._billed_qty_by_so_detail",
+      "args": {
+        "sales_order": "",
+        "exclude_borrador": true
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "formal billed map must skip Borrador upgrade CNs; empty SO returns {} not 500"
+    },
+
+    {
       "id": "sync_dn_customer_for_so_null",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api._sync_delivery_note_customer_for_so",
       "args": {
