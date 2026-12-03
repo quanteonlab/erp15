@@ -10818,6 +10818,17 @@
         "unit_sku": "NO-SUCH-ITEM-B"
       },
       "expect": "fail"
+    },
+    {
+      "id": "list_afip_invoices_null_dates",
+      "source": "regression",
+      "bug": "list_afip_invoices null dates must default to the current month, not 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.afip_api.list_afip_invoices",
+      "args": {
+        "from_date": null,
+        "to_date": ""
+      },
+      "expect": "ok"
     }
   ]
 }

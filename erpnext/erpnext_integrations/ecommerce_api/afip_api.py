@@ -17,7 +17,7 @@ import sys
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, now_datetime
+from frappe.utils import cint, cstr, flt, now_datetime
 from frappe.utils.file_manager import get_file_path
 
 from erpnext.erpnext_integrations.ecommerce_api.device_link_api import _require_link_token
@@ -886,3 +886,182 @@ def save_afip_settings(
 	frappe.db.commit()
 	frappe.clear_cache(doctype="AFIP Settings")
 	return get_afip_settings()
+
+
+_INVOICE_MODES = ("negro", "factura_a", "factura_b", "factura_c")
+
+
+def _ymd_or(value, default: str) -> str:
+	raw = cstr(value or "").strip()
+	if raw.lower() in ("", "null", "undefined", "none"):
+		return default
+	if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+		return raw[:10]
+	return default
+
+
+def _invoice_mode_from_remarks(remarks) -> str:
+	raw = cstr(remarks or "").lower()
+	mode = ""
+	for part in raw.split("|"):
+		piece = part.strip()
+		if piece.startswith("invoice_mode:"):
+			mode = piece.split(":", 1)[1].strip()
+	if mode in _INVOICE_MODES:
+		return mode
+	if "is_borrador:1" in raw or "sale_mode:black" in raw:
+		return "negro"
+	return ""
+
+
+def _cae_by_sales_invoice() -> dict:
+	"""Latest CAE stored on each pedido billing snapshot, keyed by Sales Invoice."""
+	rows = frappe.get_all(
+		"Table Extra Data",
+		filters={"scope": "preorder_billing"},
+		fields=["row_key", "data_json"],
+		limit_page_length=5000,
+		ignore_permissions=True,
+	)
+	out = {}
+	for row in rows or []:
+		raw = row.get("data_json")
+		try:
+			data = frappe.parse_json(raw) if raw else {}
+		except Exception:
+			data = {}
+		if not isinstance(data, dict):
+			continue
+		cae = cstr(data.get("cae") or "").strip() or None
+		pedido = cstr(row.get("row_key") or "").strip() or None
+		names = []
+		latest = cstr(data.get("sales_invoice") or "").strip()
+		if latest:
+			names.append(latest)
+		for extra in data.get("invoices") or []:
+			name = cstr(extra or "").strip()
+			if name and name not in names:
+				names.append(name)
+		# Only the invoice named on the snapshot carries this CAE.
+		if latest:
+			out[latest] = {"cae": cae, "pedido": pedido, "mode": cstr(data.get("mode") or "").strip() or None}
+		for name in names:
+			out.setdefault(name, {"cae": None, "pedido": pedido, "mode": cstr(data.get("mode") or "").strip() or None})
+	return out
+
+
+@frappe.whitelist(allow_guest=True)
+def list_afip_invoices(from_date=None, to_date=None):
+	"""SilkOS invoices in a date range: type, customer, pedido, total, CAE if AFIP issued one.
+
+	Borrador is local (no CAE). Factura A/B/C show the CAE when the pedido billing
+	snapshot stored one. POS tickets that only called ``solicitar_cae`` without
+	saving a Sales Invoice are not in this list — nothing persisted them.
+	Null / empty dates fall back to the current month.
+	"""
+	_require_link_token_or_session("")
+	from frappe.utils import get_first_day, today
+
+	frappe.flags.ignore_permissions = True
+	start = _ymd_or(from_date, str(get_first_day(today())))
+	end = _ymd_or(to_date, str(today()))
+	if start > end:
+		start, end = end, start
+
+	env = None
+	last_login = None
+	last_error = None
+	if frappe.db.exists("DocType", "AFIP Settings"):
+		try:
+			settings = frappe.get_single("AFIP Settings")
+			env = settings.environment
+			last_login = str(settings.last_wsaa_login) if settings.last_wsaa_login else None
+			last_error = cstr(settings.last_error or "").strip() or None
+		except Exception:
+			pass
+
+	has_time = frappe.db.has_column("Sales Invoice", "posting_time")
+	time_sql = "posting_time" if has_time else "NULL AS posting_time"
+	inv_rows = frappe.db.sql(
+		f"""
+		SELECT name, posting_date, {time_sql}, customer, customer_name,
+		       grand_total, currency, is_return, remarks
+		FROM `tabSales Invoice`
+		WHERE docstatus = 1
+		  AND posting_date BETWEEN %(start)s AND %(end)s
+		  AND (
+		    IFNULL(remarks, '') LIKE '%%invoice_mode:%%'
+		    OR IFNULL(remarks, '') LIKE '%%is_borrador:%%'
+		    OR IFNULL(remarks, '') LIKE '%%upgraded_from_borrador%%'
+		  )
+		ORDER BY posting_date DESC, name DESC
+		LIMIT 400
+		""",
+		{"start": start, "end": end},
+		as_dict=True,
+	)
+	names = [r.name for r in inv_rows]
+	pedido_by_si = {}
+	if names:
+		for item in frappe.get_all(
+			"Sales Invoice Item",
+			filters={"parent": ["in", names]},
+			fields=["parent", "sales_order"],
+			limit_page_length=2000,
+			ignore_permissions=True,
+		):
+			so = cstr(item.get("sales_order") or "").strip()
+			if so and item.parent not in pedido_by_si:
+				pedido_by_si[item.parent] = so
+	cae_map = _cae_by_sales_invoice()
+
+	out = []
+	for r in inv_rows:
+		remarks = r.remarks
+		is_return = cint(r.is_return)
+		mode = _invoice_mode_from_remarks(remarks)
+		snap = cae_map.get(r.name) or {}
+		if not mode:
+			mode = cstr(snap.get("mode") or "").strip()
+			if mode not in _INVOICE_MODES:
+				mode = ""
+		if is_return:
+			kind = "credit"
+		elif mode == "negro":
+			kind = "borrador"
+		elif mode in ("factura_a", "factura_b", "factura_c"):
+			kind = mode
+		else:
+			continue
+		cae = cstr(snap.get("cae") or "").strip() or None
+		if kind == "borrador" or kind == "credit":
+			afip = "local" if kind == "borrador" else "credit"
+			cae = None
+		elif cae:
+			afip = "cae"
+		else:
+			afip = "pending"
+		posted = str(r.posting_date) if r.posting_date else None
+		out.append(
+			{
+				"name": r.name,
+				"date": posted,
+				"time": cstr(r.posting_time or "").strip() or None,
+				"kind": kind,
+				"customer": r.customer,
+				"customer_name": r.customer_name or r.customer,
+				"sales_order": pedido_by_si.get(r.name) or snap.get("pedido"),
+				"grand_total": flt(r.grand_total),
+				"currency": r.currency,
+				"cae": cae,
+				"afip": afip,
+			}
+		)
+	return {
+		"from_date": start,
+		"to_date": end,
+		"environment": env,
+		"last_wsaa_login": last_login,
+		"last_error": last_error,
+		"rows": out,
+	}

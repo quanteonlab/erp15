@@ -8502,9 +8502,10 @@ def _pipeline_step_rank(docstatus, status) -> int:
 def _restore_pipeline_status_if_regressed(so_name, previous_status, previous_docstatus=1):
 	"""After remito/MAT side-effects, never let ERPNext wipe Preparado/Delivery → Orden.
 
-	``make_delivery_note`` + ``dn.submit()`` calls Sales Order ``update_status``,
-	which rewrites custom markers (Preparado / Delivery) to ``To Deliver and Bill``
-	(UI = ORDEN). Assigning a MAT must not regress the pipeline step.
+	``make_delivery_note`` + ``dn.submit()`` and Sales Invoice ``submit()`` call
+	Sales Order ``update_status``, which rewrites custom markers (Preparado /
+	Delivery / Completed) to ``To Deliver and Bill`` (UI = ORDEN). MAT assign
+	and Facturar (including Borrador) must not regress the pipeline step.
 	"""
 	so_name = cstr(so_name or "").strip()
 	prev = cstr(previous_status or "").strip()
@@ -13869,6 +13870,9 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 	"""
 	mode_u = _normalize_invoice_mode(mode) or "negro"
 	fiscal = mode_u in ("factura_a", "factura_b", "factura_c")
+	# Snapshot before SI submit — ERPNext update_status rewrites Completado → ORDEN.
+	prev_pipe_status = cstr(getattr(so, "status", None) or "").strip()
+	prev_pipe_ds = cint(getattr(so, "docstatus", 0) or 0)
 
 	# Pedido customer reassigned after remito → sync DN party before SI validate.
 	_sync_delivery_note_customer_for_so(so.name)
@@ -14129,6 +14133,7 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 	si.flags.invoice_adj_pct = adj
 	si.flags.upgraded_from_borrador = 1 if is_upgrade else 0
 	si.flags.borrador_credit_notes = credited
+	_restore_pipeline_status_if_regressed(so.name, prev_pipe_status, prev_pipe_ds)
 	return si
 
 

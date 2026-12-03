@@ -2462,6 +2462,11 @@ def suite_5_9_master_data():
     _run("5.9.15 Orden item edit in place (no amend)", check_orden_item_edit_inplace, "S2")
     _run("5.9.16 relate customer clears stale contact", check_relate_clears_stale_contact, "S2")
     _run("5.9.17 external pipeline status audit", check_external_pipeline_status_audit, "S2")
+    _run(
+        "5.9.17c borrador invoice keeps Completado",
+        check_borrador_invoice_keeps_completado,
+        "S2",
+    )
     _run("5.9.17b Delivery MAT gate + #parcial/#devolucion", check_delivery_mat_gate_and_outcome_tags, "S2")
     _run("5.9.18 RM zona = TMS zones + custom_zone", check_crm_rm_zone_options, "S3")
     _run(
@@ -2564,6 +2569,64 @@ def suite_5_9_master_data():
 
 
 # ── Suite 5.10 — Product Manager / ops reads ──────────────────────────────────
+
+def check_borrador_invoice_keeps_completado():
+    """Facturar Borrador must not rewrite Completado back to ORDEN."""
+    from erpnext.erpnext_integrations.ecommerce_api import api
+
+    so_name = None
+    si_names = []
+    item_code = frappe.db.get_value(
+        "Item",
+        {"disabled": 0, "is_stock_item": 1, "name": ["like", "POSNET%"]},
+        "name",
+    ) or frappe.db.get_value("Item", {"disabled": 0, "is_stock_item": 1}, "name")
+    assert item_code, "need a stock item"
+    try:
+        out = api.create_guest_preorder(
+            items=[{"item_code": item_code, "qty": 1, "rate": 20}],
+            guest_notes="smoke borrador keeps completado",
+            guest_name="Smoke Borrador Pipeline",
+            initial_status="Orden",
+        )
+        so_name = out.get("preorder_name") or out.get("name")
+        assert so_name, out
+        frappe.db.set_value("Sales Order", so_name, "status", "Completed", update_modified=False)
+        frappe.db.commit()
+        issued = api.issue_preorder_invoice(preorder_name=so_name, mode="negro")
+        assert issued.get("ok"), issued
+        si_name = issued.get("sales_invoice")
+        if si_name:
+            si_names.append(si_name)
+        for extra in issued.get("borrador_credit_notes") or []:
+            if extra:
+                si_names.append(extra)
+        status = frappe.db.get_value("Sales Order", so_name, "status")
+        assert status == "Completed", status
+    finally:
+        for si_name in si_names:
+            if not si_name or not frappe.db.exists("Sales Invoice", si_name):
+                continue
+            try:
+                si = frappe.get_doc("Sales Invoice", si_name)
+                si.flags.ignore_permissions = True
+                if cint(si.docstatus) == 1:
+                    si.cancel()
+                frappe.delete_doc("Sales Invoice", si_name, ignore_permissions=True, force=True)
+            except Exception:
+                pass
+        if so_name and frappe.db.exists("Sales Order", so_name):
+            docstatus = frappe.db.get_value("Sales Order", so_name, "docstatus")
+            if cint(docstatus) == 1:
+                try:
+                    so = frappe.get_doc("Sales Order", so_name)
+                    so.flags.ignore_permissions = True
+                    so.cancel()
+                except Exception:
+                    pass
+            frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+        frappe.db.commit()
+
 
 def suite_5_10_product_manager():
     print("\n[Suite 5.10] Product Manager reads")
@@ -5979,6 +6042,16 @@ def suite_5_12_modules_read():
     _run("5.12.2 employee permissions/list/groups", check_employees, "S3")
     _run("5.12.3 device link + push status", check_devices, "S3")
     _run("5.12.4 get_floors", check_floors, "S3")
+
+    def check_afip_invoice_list():
+        from erpnext.erpnext_integrations.ecommerce_api import afip_api
+
+        out = afip_api.list_afip_invoices(from_date=None, to_date="null")
+        assert isinstance(out, dict), out
+        assert isinstance(out.get("rows"), list), out
+        assert out.get("from_date") and out.get("to_date"), out
+
+    _run("5.12.4b AFIP invoice list", check_afip_invoice_list, "S3")
     _run("5.12.5 list_print_templates", check_print, "S3")
     _run("5.12.5b get/save company settings (rename + orphan Shopify Single)", check_company_settings, "S2")
     _run("5.12.5d price list auto rules (Transferencia=103% Standard Selling; Buying=65%)", check_price_list_auto_rules, "S2")
