@@ -3948,10 +3948,22 @@ def get_customer_salesmen(customer=None):
 	}
 
 
+def _can_salesman_picker() -> bool:
+	"""CRM, Pedidos ops, or employees desk may resolve/create Sales staff."""
+	return bool(
+		_can_app("tables.crm")
+		or _can_app("tables.orders")
+		or _can_app("tables.orders.all")
+		or _can_app("tables.employees")
+		or _can_app("employees.edit")
+		or _is_sales_admin()
+	)
+
+
 @frappe.whitelist(allow_guest=True)
 def ensure_salesman(name=None):
-	"""Resolve or create a salesman Employee+User for CRM vendedores pickers."""
-	if not (_can_app("tables.crm") or _can_app("employees.edit") or _is_sales_admin()):
+	"""Resolve or create a salesman Employee+User for CRM / Pedidos vendedores pickers."""
+	if not _can_salesman_picker():
 		_require_app_permission("tables.crm")
 	label = _norm_optional_str(name)
 	if not label:
@@ -3963,13 +3975,8 @@ def ensure_salesman(name=None):
 
 @frappe.whitelist(allow_guest=True)
 def list_salesman_options(search=None, page_length=200):
-	"""Employee/User options for the CRM Vendedores multi-select."""
-	if not (
-		_can_app("tables.crm")
-		or _can_app("tables.employees")
-		or _can_app("employees.edit")
-		or _is_sales_admin()
-	):
+	"""Employee/User options for CRM / Pedidos Vendedores pickers."""
+	if not _can_salesman_picker():
 		_require_app_permission("tables.crm")
 	q = _norm_optional_str(search)
 	limit = max(1, min(cint(page_length) or 200, 500))

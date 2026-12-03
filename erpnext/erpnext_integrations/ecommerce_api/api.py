@@ -263,17 +263,22 @@ def get_products(
 		stock_wh = cstr(warehouse or "").strip() or None
 
 	for item in items:
-		# ERPNext stock ledger flag (may be 1 on legacy Items).
+		# Catalog «Controlar stock» opt-in — drives Sin stock / Poco stock tags.
+		# Prefer custom flag; fall back to ERPNext ledger flag when field not migrated.
+		control_stock = None
+		if "custom_control_stock" in item:
+			control_stock = cint(item.get("custom_control_stock"))
+		elif frappe.db.has_column("Item", "custom_control_stock"):
+			control_stock = 0
 		tracks_bin = cint(item.get("is_stock_item"))
-		if tracks_bin:
+		show_stock_badge = cint(control_stock) if control_stock is not None else tracks_bin
+		# Always resolve qty when badges are on (even if ERPNext is_stock_item was still 0).
+		if show_stock_badge or tracks_bin:
 			item["stock_qty"] = get_stock_balance(item.item_code, stock_wh)
 			if stock_wh:
 				item["warehouse"] = stock_wh
-		# Catalog «Controlar stock» opt-in (default 0) — drives Sin stock / Poco stock tags.
-		if "custom_control_stock" in item:
-			item["is_stock_item"] = cint(item.get("custom_control_stock"))
-		elif frappe.db.has_column("Item", "custom_control_stock"):
-			item["is_stock_item"] = 0
+		if control_stock is not None:
+			item["is_stock_item"] = control_stock
 		# else: leave ERPNext flag (field not migrated yet)
 
 	# Filter to in-stock items only (stock items with qty > 0; services pass through)
