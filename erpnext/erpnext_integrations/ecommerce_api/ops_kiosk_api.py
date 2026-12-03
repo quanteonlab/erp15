@@ -658,6 +658,8 @@ def _admin_revise_armado_max_qtys(so_name: str, max_by_key: dict) -> bool:
 		if prev is not None and abs(flt(prev) - new_max) < 1e-9:
 			continue
 		entry["requested_qty"] = new_max
+		# Pedidos row must leave packed-green until armado re-confirms this line.
+		entry["max_revised"] = 1
 		changed_any = True
 	if not changed_any:
 		return False
@@ -1117,6 +1119,10 @@ def _set_awaiting_rearm(so_name: str, on: bool) -> None:
 	progress["awaiting_rearm"] = flag
 	if flag == 0:
 		progress["admin_max_revised"] = 0
+		lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+		for entry in lines.values():
+			if isinstance(entry, dict):
+				entry.pop("max_revised", None)
 	_save_armado_progress(so_name, progress)
 
 
@@ -1566,10 +1572,29 @@ def _armado_gate_ready(so_name: str) -> dict:
 	return progress
 
 
-def _armado_line_changed(row: dict, progress: dict) -> bool:
-	"""True when this line's ordered qty differs from the last armado snapshot."""
+def _armado_line_changed(row: dict, progress: dict, state: dict | None = None) -> bool:
+	"""True when Pedidos changed this line after pack (needs yellow, not packed-green).
+
+	Covers SO fingerprint drift **and** admin max revise (``requested_qty`` /
+	``max_revised``) where packed SO qty stays the same.
+	"""
 	if not _armado_has_activity(progress):
 		return False
+	entry = state if isinstance(state, dict) else None
+	if entry is None:
+		lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+		key = str(row.get("key") or "")
+		entry = lines.get(key) if key and isinstance(lines.get(key), dict) else None
+	if isinstance(entry, dict) and cint(entry.get("max_revised")):
+		return True
+	if isinstance(entry, dict) and entry.get("requested_qty") is not None:
+		req = flt(entry.get("requested_qty"))
+		packed = entry.get("qty")
+		if packed is not None and abs(req - flt(packed)) > 0.0001:
+			return True
+		# No measured packed qty yet — compare max to live SO qty.
+		if packed is None and abs(req - flt(row.get("qty"))) > 0.0001:
+			return True
 	snap = progress.get("snapshot") if isinstance(progress.get("snapshot"), list) else []
 	if not snap:
 		return False
@@ -1727,7 +1752,9 @@ def _armado_progress_public(so_name: str) -> dict | None:
 					and flt(packed_qty) > ordered + 1e-9
 				)
 				else 0,
-				"changed": 0 if is_missing else (1 if _armado_line_changed(row, progress) else 0),
+				"changed": 0
+				if is_missing
+				else (1 if _armado_line_changed(row, progress, state) else 0),
 				"missing_reason": state.get("missing_reason") or "",
 				"packed_by": state.get("packed_by") or "",
 				"packed_at": state.get("packed_at") or "",
@@ -2795,6 +2822,11 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 		)
 	)
 	progress["awaiting_rearm"] = 0
+	progress["admin_max_revised"] = 0
+	pline_clear = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+	for entry in pline_clear.values():
+		if isinstance(entry, dict):
+			entry.pop("max_revised", None)
 	_save_armado_progress(preorder_name, progress)
 
 	detail = set_guest_preorder_status(

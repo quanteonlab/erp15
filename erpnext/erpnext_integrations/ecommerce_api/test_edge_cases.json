@@ -7319,6 +7319,19 @@
       "bug": "get_guest_preorders_list must attach ecommerce tags[] so PRINTED pipeline icons survive reload after bulk print"
     },
     {
+      "id": "get_guest_preorders_list_guest_vehicle_plate_safe",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.get_guest_preorders_list",
+      "args": {
+        "page_length": 5,
+        "scope": "admin",
+        "status": null,
+        "start": 0
+      },
+      "expect": "ok",
+      "source": "regression",
+      "bug": "get_guest_preorders_list must stamp guest_vehicle → vehicle_plate for MAT assign seed without TypeError when tags/logistics partial"
+    },
+    {
       "id": "mark_sales_orders_print_action_multi_null_safe",
       "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.mark_sales_orders_print_action",
       "args": {

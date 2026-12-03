@@ -7425,6 +7425,21 @@ def get_guest_preorders_list(
 		o["stop_idx"] = lg.get("stop_idx")
 		o["vehicle"] = lg.get("vehicle")
 		o["vehicle_plate"] = lg.get("vehicle_plate")
+		# Pedidos Patente (guest_vehicle) seeds MAT assign / Patente column even
+		# with no trip, and overrides a stale trip plate after an order edit.
+		gv = cstr(_parse_remarks_tags(_guest_preorder_tag_text(o)).get("guest_vehicle") or "").strip()
+		if gv:
+			veh_name, plate = _resolve_vehicle_ref(gv)
+			display_plate = cstr(plate or gv).strip() or None
+			if display_plate:
+				o["vehicle_plate"] = display_plate
+			if veh_name:
+				o["vehicle"] = veh_name
+			elif not o.get("vehicle"):
+				o["vehicle"] = display_plate
+			o["guest_vehicle"] = gv
+		else:
+			o.setdefault("guest_vehicle", None)
 		o["driver"] = lg.get("driver")
 		o["driver_name"] = lg.get("driver_name")
 		o["delivery_at"] = lg.get("delivery_at")
@@ -7644,14 +7659,17 @@ def get_guest_preorder(preorder_name):
 	payload["stop_outcome"] = cstr(lg.get("outcome") or "").strip() or None
 	payload["vehicle"] = lg.get("vehicle")
 	payload["vehicle_plate"] = lg.get("vehicle_plate")
-	# Optional patente suggestion (before / without MAT) — fill plate display if trip has none.
+	# Pedidos Patente tag — show / seed MAT even with no trip; prefer over stale trip plate.
 	gv = cstr(tags.get("guest_vehicle") or "").strip()
 	if gv:
 		veh_name, plate = _resolve_vehicle_ref(gv)
-		if not payload.get("vehicle") and veh_name:
+		display_plate = cstr(plate or gv).strip() or None
+		if display_plate:
+			payload["vehicle_plate"] = display_plate
+		if veh_name:
 			payload["vehicle"] = veh_name
-		if not payload.get("vehicle_plate"):
-			payload["vehicle_plate"] = plate or gv
+		elif not payload.get("vehicle"):
+			payload["vehicle"] = display_plate
 	payload["driver"] = lg.get("driver")
 	payload["driver_name"] = lg.get("driver_name")
 	payload["delivery_at"] = lg.get("delivery_at")

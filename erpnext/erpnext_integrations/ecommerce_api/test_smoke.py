@@ -3366,6 +3366,8 @@ def suite_5_11_pos_session():
             assert abs(flt(by_max[line0.name].get("requested_qty")) - 9) < 0.001, by_max.get(
                 line0.name
             )
+            # Pedidos row must leave packed-green (changed=1) after max revise.
+            assert cint(by_max[line0.name].get("changed")) == 1, by_max.get(line0.name)
             # UOM change after armado must be rejected.
             try:
                 api.update_guest_preorder_items(
