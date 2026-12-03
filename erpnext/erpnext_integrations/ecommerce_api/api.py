@@ -12680,14 +12680,31 @@ def _clear_frappe_throw_residue():
 
 
 def _is_over_billing_error(exc) -> bool:
+	"""Catch both status_updater OverAllowance and accounts_controller Cannot overbill."""
 	msg = cstr(exc).lower()
 	name = type(exc).__name__.lower()
 	return (
 		"overallowance" in name
 		or "over limit by" in msg
 		or "over billing" in msg
+		or "over-billing" in msg
 		or "overbilling" in msg
+		or "cannot overbill" in msg
+		or "billed more than" in msg
 	)
+
+
+def _strip_si_delivery_note_links(si):
+	"""Drop dn_detail links so validate_multiple_billing does not double-count Borrador.
+
+	accounts_controller sums already-submitted SI amounts per Delivery Note Item.
+	Borrador already billed those DN rows; WHITE must not re-link them.
+	"""
+	for it in si.get("items") or []:
+		if hasattr(it, "dn_detail"):
+			it.dn_detail = None
+		if hasattr(it, "delivery_note"):
+			it.delivery_note = None
 
 
 def _is_si_partial_line_miss_error(exc) -> bool:
@@ -13674,26 +13691,17 @@ def _borrador_si_names_for_so(sales_order) -> list:
 
 
 def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
-	"""Credit overlapping Borrador SIs — upgrade, not a second cobro.
+	"""Full credit of Borrador SIs on this Pedido — Factura A/B/C replaces them.
 
-	No Payment Entry is created. Existing SO cobros stay; treasury routes them
-	to Cuenta A once WHITE is present. Credit notes clear the BLACK receivable
-	so the customer is not double-invoiced.
+	No Payment Entry. Existing SO cobros stay; treasury routes them to Cuenta A.
+	Full CN (not partial so_detail) so DN-linked Borrador rows stop counting as billed.
 	"""
 	from erpnext.controllers.sales_and_purchase_return import make_return_doc
 
-	want_by_detail = {}
-	for row in lines or []:
-		detail = cstr(row.get("so_detail") or "").strip()
-		qty = flt(row.get("qty"))
-		if detail and qty > 0:
-			want_by_detail[detail] = want_by_detail.get(detail, 0) + qty
-	if not want_by_detail:
-		return []
-
 	credited = []
 	white_name = cstr(getattr(white_si, "name", None) or "")
-	for bor_name in _borrador_si_names_for_so(so.name):
+	so_name = cstr(getattr(so, "name", None) or "")
+	for bor_name in _borrador_si_names_for_so(so_name):
 		frappe.flags.ignore_permissions = True
 		try:
 			bor = frappe.get_doc("Sales Invoice", bor_name)
@@ -13701,35 +13709,26 @@ def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
 			frappe.flags.ignore_permissions = False
 		if cint(bor.docstatus) != 1 or cint(getattr(bor, "is_return", 0) or 0):
 			continue
-		overlap = False
+		# Linked to this Pedido via item.so_detail / sales_order (or remarks tag).
+		linked = False
 		for it in bor.get("items") or []:
-			if cstr(getattr(it, "so_detail", None) or "") in want_by_detail:
-				overlap = True
+			if cstr(getattr(it, "sales_order", None) or "") == so_name:
+				linked = True
 				break
-		if not overlap:
+			if cstr(getattr(it, "so_detail", None) or "").strip():
+				linked = True
+				break
+		if not linked and so_name not in cstr(getattr(bor, "remarks", None) or ""):
+			# Still credit — Borrador list is already filtered to this SO.
+			linked = True
+		if not linked:
 			continue
 		try:
 			cn = make_return_doc("Sales Invoice", bor_name)
 			cn.flags.ignore_permissions = True
-			keep = []
-			for it in list(cn.get("items") or []):
-				detail = cstr(getattr(it, "so_detail", None) or "").strip()
-				want = flt(want_by_detail.get(detail) or 0)
-				if want <= 0:
-					continue
-				# Return docs use negative qty; cap to upgraded amount.
-				max_ret = abs(flt(it.qty))
-				ret_qty = min(max_ret, want)
-				if ret_qty <= 1e-9:
-					continue
-				it.qty = -ret_qty
-				want_by_detail[detail] = max(0.0, want - ret_qty)
-				keep.append(it)
-			if not keep:
-				continue
-			cn.set("items", keep)
+			# Full return — convert Borrador → WHITE without leaving DN billed_amt open.
 			prev = cstr(getattr(cn, "remarks", None) or "")
-			tag = f"upgrade_credit_for:{white_name} | upgraded_from_borrador:1 | no_new_payment:1"
+			tag = f"upgrade_credit_for:{white_name or 'pending'} | upgraded_from_borrador:1 | no_new_payment:1"
 			cn.remarks = f"{prev} | {tag}".strip(" |") if prev else tag
 			if cn.get("payments"):
 				cn.set("payments", [])
@@ -13744,6 +13743,7 @@ def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
 				frappe.get_traceback(),
 				f"Borrador credit after upgrade failed for {bor_name} → {white_name}",
 			)
+			_clear_frappe_throw_residue()
 	if credited:
 		frappe.db.commit()
 	return credited
@@ -13812,16 +13812,18 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 				return None, True
 			raise
 
+	borrador_names = _borrador_si_names_for_so(so.name) if fiscal else []
+	# Any open Borrador on this Pedido → Factura is a convert (credit + WHITE), not a 2nd bill.
+	will_upgrade = bool(fiscal and borrador_names)
+
 	built_after_reject = False
-	if not needs_upgrade:
+	if not will_upgrade and not needs_upgrade:
 		si, built_after_reject = _try_make_si_draft()
+		if built_after_reject and fiscal and _borrador_si_names_for_so(so.name):
+			will_upgrade = True
+			borrador_names = _borrador_si_names_for_so(so.name)
 
-	will_upgrade = bool(
-		fiscal and (needs_upgrade or built_after_reject) and _borrador_si_names_for_so(so.name)
-	)
-
-	# Credit Borrador FIRST so WHITE submit does not trip Over Billing Allowance
-	# (stock sums Borrador billed_amt + new SI amount against the SO line).
+	# Credit Borrador FIRST so WHITE does not trip DN/SO over-billing (Cannot overbill…).
 	credited = []
 	if will_upgrade:
 		credited = _settle_borrador_after_formal_upgrade(
@@ -13841,8 +13843,11 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		if hasattr(si, "customer_name"):
 			si.customer_name = cname
 
-	# DN/SO mapper + Customer.default_currency often leave INR on ARS companies.
+	# DN/SO mapper + Customer.default_currency often leave foreign currency on company docs.
 	_stamp_si_company_currency(si, getattr(so, "company", None) or getattr(si, "company", None))
+	# After Borrador (or any prior DN billing), never re-attach dn_detail on WHITE.
+	if will_upgrade or _sales_invoices_for_sales_order(so.name):
+		_strip_si_delivery_note_links(si)
 
 	is_upgrade = will_upgrade
 
@@ -13890,14 +13895,24 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 
 	def _insert_si_local(doc):
 		_stamp_si_company_currency(doc, getattr(so, "company", None) or getattr(doc, "company", None))
+		if is_upgrade or fiscal:
+			_strip_si_delivery_note_links(doc)
 		try:
 			doc.insert(ignore_permissions=True)
 		except Exception as e:
-			if not _is_exchange_rate_error(e):
+			if _is_exchange_rate_error(e):
+				_clear_frappe_throw_residue()
+				_stamp_si_company_currency(
+					doc, getattr(so, "company", None) or getattr(doc, "company", None)
+				)
+				_strip_si_delivery_note_links(doc)
+				doc.insert(ignore_permissions=True)
+			elif _is_over_billing_error(e):
+				_clear_frappe_throw_residue()
+				_strip_si_delivery_note_links(doc)
+				doc.insert(ignore_permissions=True)
+			else:
 				raise
-			_clear_frappe_throw_residue()
-			_stamp_si_company_currency(doc, getattr(so, "company", None) or getattr(doc, "company", None))
-			doc.insert(ignore_permissions=True)
 		doc.flags.ignore_permissions = True
 
 	_insert_si_local(si)
@@ -13907,19 +13922,21 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 	with _temporary_over_billing_allowance(allowance_need):
 		try:
 			_stamp_si_company_currency(si, getattr(so, "company", None))
+			_strip_si_delivery_note_links(si)
 			si.submit()
 		except Exception as e:
 			if _is_exchange_rate_error(e):
 				_clear_frappe_throw_residue()
 				_stamp_si_company_currency(si, getattr(so, "company", None))
+				_strip_si_delivery_note_links(si)
 				si.submit()
 			elif not _is_over_billing_error(e):
 				raise
 			else:
 				_clear_frappe_throw_residue()
-				# Borrador still open or allowance still short — settle + rebuild once.
+				# Borrador still open or DN double-count — settle + rebuild without dn_detail.
 				extra = []
-				if fiscal and _borrador_si_names_for_so(so.name):
+				if fiscal:
 					extra = _settle_borrador_after_formal_upgrade(
 						so, frappe._dict(name="pending"), lines
 					)
@@ -13936,6 +13953,7 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 				if so_cust:
 					si.customer = so_cust
 				_stamp_si_company_currency(si, getattr(so, "company", None))
+				_strip_si_delivery_note_links(si)
 				_apply_invoice_adj_pct(si, adj)
 				prev2 = cstr(getattr(si, "remarks", None) or "")
 				tag2 = (
@@ -13954,9 +13972,9 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 				except Exception:
 					pass
 				_insert_si_local(si)
-				# Cover adj% only — do not open a 100% window that would allow a true double bill.
 				with _temporary_over_billing_allowance(max(allowance_need, 50.0)):
 					_stamp_si_company_currency(si, getattr(so, "company", None))
+					_strip_si_delivery_note_links(si)
 					si.submit()
 	frappe.db.commit()
 
@@ -14061,6 +14079,13 @@ def get_preorder_invoice_state(preorder_name=None):
 		for r in lines
 		if flt(r.get("formal_remaining_qty")) > 1e-9 or flt(r.get("draft_remaining_qty")) > 1e-9
 	]
+	draft_remaining_amount = sum(
+		flt(r.get("draft_remaining_qty")) * flt(r.get("rate")) for r in lines
+	)
+	formal_remaining_amount = sum(
+		flt(r.get("formal_remaining_qty")) * flt(r.get("rate")) for r in lines
+	)
+	# Display/can_issue ceiling — max of draft vs formal left (upgrade still open).
 	remaining_amount = sum(flt(r.get("remaining_amount")) for r in remaining_lines)
 	has_si = bool(si_names) or bool(latest)
 	borrador_names = _borrador_si_names_for_so(preorder_name)
@@ -14084,8 +14109,17 @@ def get_preorder_invoice_state(preorder_name=None):
 	if bool(rec.get("invoiced")) and not bool(rec.get("partial")) and has_si and remaining_lines:
 		# Record said fully but qty remains (data drift) — prefer qty truth.
 		fully = False
-	partial = (has_si and not fully and bool(remaining_lines)) or bool(rec.get("partial"))
-	if fully:
+	# Borrador covered all draft qty; formal still open → convert, not "parcial".
+	borrador_upgrade_pending = bool(
+		has_borrador_si and not draft_left and formal_left and not has_formal_si and not fully
+	)
+	# True partial: some draft qty still left after an SI, or a formal SI left qty open.
+	partial = (
+		(has_si and not fully and draft_left)
+		or (has_formal_si and formal_left and not fully)
+		or bool(rec.get("partial"))
+	)
+	if fully or borrador_upgrade_pending:
 		partial = False
 
 	afip_ready = False
@@ -14129,13 +14163,17 @@ def get_preorder_invoice_state(preorder_name=None):
 		"preorder_name": preorder_name,
 		"invoiced": fully,
 		"partially_invoiced": partial,
+		"borrador_upgrade_pending": borrador_upgrade_pending,
 		"lines": lines,
 		"remaining_lines": remaining_lines,
 		"remaining_amount": remaining_amount,
+		"draft_remaining_amount": draft_remaining_amount,
+		"formal_remaining_amount": formal_remaining_amount,
 		"fully_invoiced": fully,
 		"billing": {
 			"invoiced": fully,
 			"partial": partial,
+			"borrador_upgrade_pending": borrador_upgrade_pending,
 			"source": rec.get("source") or ("silkos" if has_si else None),
 			"mode": billing_mode,
 			"sales_invoice": latest,

@@ -8637,6 +8637,18 @@
       "bug": "issue_preorder_invoice ignores stray currency=INR and fails controlled on null name (not INR↔ARS exchange 417)"
     },
     {
+      "id": "issue_preorder_invoice_cannot_overbill_msg_null_name",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.issue_preorder_invoice",
+      "args": {
+        "preorder_name": "",
+        "mode": "factura_a",
+        "adjustment_pct": 0
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "issue_preorder_invoice empty name is controlled error (Cannot overbill / DN double-bill must not leak as uncaught 417 on real pedidos)"
+    },
+    {
       "id": "mark_preorder_invoiced_external_empty_name",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.mark_preorder_invoiced_external",
       "args": {
