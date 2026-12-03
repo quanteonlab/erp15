@@ -13008,6 +13008,9 @@ def seed_tms_demo(reset=False):
 			"name",
 		)
 		qty = float(i + 1)
+		from erpnext.erpnext_integrations.ecommerce_api.company_context import company_currency
+
+		dn_currency = company_currency(company)
 		dn = frappe.get_doc({
 			"doctype": "Delivery Note",
 			"company": company,
@@ -13016,8 +13019,8 @@ def seed_tms_demo(reset=False):
 			"set_warehouse": warehouse,
 			"shipping_address_name": ship_addr,
 			"selling_price_list": "Standard Selling",
-			"currency": "ARS",
-			"price_list_currency": "ARS",
+			"currency": dn_currency,
+			"price_list_currency": dn_currency,
 			"conversion_rate": 1.0,
 			"plc_conversion_rate": 1.0,
 			# Last 2 customers demo day-ahead planning (Scenario 3).

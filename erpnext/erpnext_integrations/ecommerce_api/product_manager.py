@@ -31,10 +31,9 @@ def _ensure_buying_price_list() -> str:
     name = _default_buying_price_list()
     if frappe.db.exists("Price List", name):
         return name
-    currency = (
-        frappe.db.get_single_value("Global Defaults", "default_currency")
-        or "ARS"
-    )
+    from erpnext.erpnext_integrations.ecommerce_api.company_context import company_currency
+
+    currency = company_currency()
     frappe.get_doc(
         {
             "doctype": "Price List",

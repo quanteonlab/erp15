@@ -1003,13 +1003,13 @@ def _attach_pricing_rule_children(rules):
 
 
 def _default_pricing_currency():
-	company = frappe.db.get_single_value("Global Defaults", "default_company")
-	if company:
-		currency = frappe.db.get_value("Company", company, "default_currency")
-		if currency:
-			return currency, company
-	currency = frappe.db.get_single_value("Global Defaults", "default_currency")
-	return currency or "ARS", company
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import (
+		company_currency,
+		resolve_company,
+	)
+
+	company = resolve_company() or frappe.db.get_single_value("Global Defaults", "default_company")
+	return company_currency(company), company
 
 
 def _parse_target_list(raw):
@@ -6471,13 +6471,15 @@ def create_guest_preorder(
 		guest_preferred_hours=guest_preferred_hours,
 		guest_preferred_hour_slots=guest_preferred_hour_slots,
 	)
-	company_currency = frappe.db.get_value("Company", company, "default_currency") or "ARS"
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import company_currency as _co_cur
+
+	company_currency = _co_cur(company)
 	price_list_currency = (
 		frappe.db.get_value("Price List", price_list, "currency") if price_list else None
 	)
-	# A price list with no currency makes ERPNext look up None → ARS. Consultas
-	# are local quotes: use company currency and skip Currency Exchange.
-	if price_list and not price_list_currency:
+	# A price list with no / foreign currency makes ERPNext look up Currency Exchange.
+	# Consultas are company-local quotes: stamp company currency.
+	if price_list and cstr(price_list_currency or "").strip() != company_currency:
 		frappe.db.set_value("Price List", price_list, "currency", company_currency)
 		price_list_currency = company_currency
 	price_list_currency = price_list_currency or company_currency
@@ -6498,7 +6500,7 @@ def create_guest_preorder(
 		so.delivery_date = _next_business_delivery_date()
 	so.company = company
 	so.selling_price_list = price_list
-	# Consultas are local quotes. Do not look up Currency Exchange (None → ARS).
+	# Consultas are company-local quotes — skip Currency Exchange lookups.
 	so.currency = company_currency
 	so.conversion_rate = 1
 	so.price_list_currency = price_list_currency
@@ -13516,6 +13518,48 @@ def _sync_delivery_note_customer_for_so(sales_order=None) -> dict:
 	}
 
 
+def _company_currency_for(company=None) -> str:
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import company_currency
+
+	return company_currency(company)
+
+
+def _stamp_si_company_currency(si, company=None):
+	"""Force SI to Company.default_currency — avoid Currency Exchange on leftover party/PL currency.
+
+	Stock installs often leave Customer.default_currency or Price List as INR (or another
+	code) while Company uses a different currency; ``set_missing_values`` then 417s.
+	"""
+	co = cstr(company or getattr(si, "company", None) or "").strip()
+	company_currency = _company_currency_for(co)
+	si.company = co or si.company
+	si.currency = company_currency
+	si.conversion_rate = 1
+	pl = cstr(getattr(si, "selling_price_list", None) or "").strip()
+	if pl and frappe.db.exists("Price List", pl):
+		pl_cur = cstr(frappe.db.get_value("Price List", pl, "currency") or "").strip()
+		if pl_cur != company_currency:
+			frappe.db.set_value(
+				"Price List", pl, "currency", company_currency, update_modified=False
+			)
+	si.price_list_currency = company_currency
+	si.plc_conversion_rate = 1
+	# Customer.default_currency INR would otherwise flip the SI back on validate.
+	cust = cstr(getattr(si, "customer", None) or "").strip()
+	if cust and frappe.db.exists("Customer", cust):
+		cust_cur = cstr(frappe.db.get_value("Customer", cust, "default_currency") or "").strip()
+		if cust_cur and cust_cur != company_currency:
+			frappe.db.set_value(
+				"Customer", cust, "default_currency", company_currency, update_modified=False
+			)
+	return company_currency
+
+
+def _is_exchange_rate_error(exc) -> bool:
+	msg = cstr(exc).lower()
+	return "exchange rate" in msg or "currency exchange" in msg
+
+
 def _build_preorder_sales_invoice(so, lines):
 	"""Create a draft SI from SO lines — used to upgrade Borrador → Factura A/B/C.
 
@@ -13540,13 +13584,16 @@ def _build_preorder_sales_invoice(so, lines):
 		elif code:
 			by_code[code] = by_code.get(code, 0) + qty
 
+	company_currency = _company_currency_for(getattr(so, "company", None))
 	si = frappe.new_doc("Sales Invoice")
 	si.flags.ignore_permissions = True
 	si.customer = so.customer
 	si.company = so.company
-	si.currency = so.currency
+	si.currency = company_currency
 	si.selling_price_list = getattr(so, "selling_price_list", None)
-	si.conversion_rate = getattr(so, "conversion_rate", None) or 1
+	si.conversion_rate = 1
+	si.price_list_currency = company_currency
+	si.plc_conversion_rate = 1
 	si.set_warehouse = getattr(so, "set_warehouse", None)
 	si.ignore_pricing_rule = 1
 	if hasattr(si, "update_stock"):
@@ -13587,7 +13634,17 @@ def _build_preorder_sales_invoice(so, lines):
 		frappe.throw(_("No Sales Order lines for: {0}").format(", ".join(missing[:8])))
 	if not si.get("items"):
 		frappe.throw(_("No invoice lines left after selection"))
-	si.run_method("set_missing_values")
+	_stamp_si_company_currency(si, so.company)
+	try:
+		si.run_method("set_missing_values")
+	except Exception as e:
+		if _is_exchange_rate_error(e):
+			_clear_frappe_throw_residue()
+			_stamp_si_company_currency(si, so.company)
+			si.run_method("set_missing_values")
+		else:
+			raise
+	_stamp_si_company_currency(si, so.company)
 	try:
 		si.calculate_taxes_and_totals()
 	except Exception:
@@ -13784,6 +13841,9 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		if hasattr(si, "customer_name"):
 			si.customer_name = cname
 
+	# DN/SO mapper + Customer.default_currency often leave INR on ARS companies.
+	_stamp_si_company_currency(si, getattr(so, "company", None) or getattr(si, "company", None))
+
 	is_upgrade = will_upgrade
 
 	if adjustment_pct is None:
@@ -13827,58 +13887,77 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		si.set_advances()
 	except Exception:
 		pass
-	si.insert(ignore_permissions=True)
-	si.flags.ignore_permissions = True
+
+	def _insert_si_local(doc):
+		_stamp_si_company_currency(doc, getattr(so, "company", None) or getattr(doc, "company", None))
+		try:
+			doc.insert(ignore_permissions=True)
+		except Exception as e:
+			if not _is_exchange_rate_error(e):
+				raise
+			_clear_frappe_throw_residue()
+			_stamp_si_company_currency(doc, getattr(so, "company", None) or getattr(doc, "company", None))
+			doc.insert(ignore_permissions=True)
+		doc.flags.ignore_permissions = True
+
+	_insert_si_local(si)
 
 	# Recargo / upgrade often exceeds Accounts Settings over_billing_allowance (default 0).
 	allowance_need = abs(flt(adj))
 	with _temporary_over_billing_allowance(allowance_need):
 		try:
+			_stamp_si_company_currency(si, getattr(so, "company", None))
 			si.submit()
 		except Exception as e:
-			if not _is_over_billing_error(e):
-				raise
-			_clear_frappe_throw_residue()
-			# Borrador still open or allowance still short — settle + rebuild once.
-			extra = []
-			if fiscal and _borrador_si_names_for_so(so.name):
-				extra = _settle_borrador_after_formal_upgrade(
-					so, frappe._dict(name="pending"), lines
-				)
-				credited = list(credited or []) + list(extra or [])
-				is_upgrade = True
-			# Discard the failed draft SI if still draft.
-			try:
-				if si.name and cint(frappe.db.get_value("Sales Invoice", si.name, "docstatus") or 0) == 0:
-					frappe.delete_doc("Sales Invoice", si.name, ignore_permissions=True, force=True)
-					frappe.db.commit()
-			except Exception:
-				pass
-			si = _build_preorder_sales_invoice(so, lines)
-			if so_cust:
-				si.customer = so_cust
-			_apply_invoice_adj_pct(si, adj)
-			prev2 = cstr(getattr(si, "remarks", None) or "")
-			tag2 = (
-				f"sale_mode:{sale_mode} | invoice_mode:{mode_u} | is_borrador:{is_borrador}"
-				f" | adj_pct:{adj}"
-			)
-			if is_upgrade:
-				tag2 = f"{tag2} | upgraded_from_borrador:1 | no_new_payment:1"
-			si.remarks = f"{prev2} | {tag2}".strip(" |") if prev2 else tag2
-			if si.get("payments"):
-				si.set("payments", [])
-			if hasattr(si, "is_pos"):
-				si.is_pos = 0
-			try:
-				si.set_advances()
-			except Exception:
-				pass
-			si.insert(ignore_permissions=True)
-			si.flags.ignore_permissions = True
-			# Cover adj% only — do not open a 100% window that would allow a true double bill.
-			with _temporary_over_billing_allowance(max(allowance_need, 50.0)):
+			if _is_exchange_rate_error(e):
+				_clear_frappe_throw_residue()
+				_stamp_si_company_currency(si, getattr(so, "company", None))
 				si.submit()
+			elif not _is_over_billing_error(e):
+				raise
+			else:
+				_clear_frappe_throw_residue()
+				# Borrador still open or allowance still short — settle + rebuild once.
+				extra = []
+				if fiscal and _borrador_si_names_for_so(so.name):
+					extra = _settle_borrador_after_formal_upgrade(
+						so, frappe._dict(name="pending"), lines
+					)
+					credited = list(credited or []) + list(extra or [])
+					is_upgrade = True
+				# Discard the failed draft SI if still draft.
+				try:
+					if si.name and cint(frappe.db.get_value("Sales Invoice", si.name, "docstatus") or 0) == 0:
+						frappe.delete_doc("Sales Invoice", si.name, ignore_permissions=True, force=True)
+						frappe.db.commit()
+				except Exception:
+					pass
+				si = _build_preorder_sales_invoice(so, lines)
+				if so_cust:
+					si.customer = so_cust
+				_stamp_si_company_currency(si, getattr(so, "company", None))
+				_apply_invoice_adj_pct(si, adj)
+				prev2 = cstr(getattr(si, "remarks", None) or "")
+				tag2 = (
+					f"sale_mode:{sale_mode} | invoice_mode:{mode_u} | is_borrador:{is_borrador}"
+					f" | adj_pct:{adj}"
+				)
+				if is_upgrade:
+					tag2 = f"{tag2} | upgraded_from_borrador:1 | no_new_payment:1"
+				si.remarks = f"{prev2} | {tag2}".strip(" |") if prev2 else tag2
+				if si.get("payments"):
+					si.set("payments", [])
+				if hasattr(si, "is_pos"):
+					si.is_pos = 0
+				try:
+					si.set_advances()
+				except Exception:
+					pass
+				_insert_si_local(si)
+				# Cover adj% only — do not open a 100% window that would allow a true double bill.
+				with _temporary_over_billing_allowance(max(allowance_need, 50.0)):
+					_stamp_si_company_currency(si, getattr(so, "company", None))
+					si.submit()
 	frappe.db.commit()
 
 	# Fallback if upgrade was detected only after build and settle-before was skipped.
@@ -15938,13 +16017,14 @@ def create_mp_qr_preference(items, total_amount, receipt_number=None):
 	is_test = token.startswith("TEST-")
 	idempotency_key = frappe.generate_hash(length=32)
 
+	mp_currency = _company_currency_for()
 	mp_items = [
 		{
 			"id": str(item.get("item_code", f"ITEM-{i}")),
 			"title": str(item.get("item_name", "Product")),
 			"quantity": int(item.get("qty", 1)),
 			"unit_price": flt(item.get("rate", 0)),
-			"currency_id": "ARS",
+			"currency_id": mp_currency,
 		}
 		for i, item in enumerate(items)
 	]
@@ -17805,7 +17885,7 @@ def _ensure_price_list(price_list_name):
 			"price_list_name": price_list_name,
 			"enabled": 1,
 			"selling": 1,
-			"currency": frappe.defaults.get_global_default("currency") or "ARS",
+			"currency": _company_currency_for(),
 		}
 	).insert(ignore_permissions=True)
 

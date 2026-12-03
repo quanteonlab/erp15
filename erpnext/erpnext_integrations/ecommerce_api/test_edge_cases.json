@@ -8625,6 +8625,18 @@
       "bug": "issue_preorder_invoice stale so_detail + adj 50% with empty name is controlled error (not over-billing 417)"
     },
     {
+      "id": "issue_preorder_invoice_currency_noise_null_name",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.issue_preorder_invoice",
+      "args": {
+        "preorder_name": null,
+        "mode": "negro",
+        "currency": "INR"
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "issue_preorder_invoice ignores stray currency=INR and fails controlled on null name (not INR↔ARS exchange 417)"
+    },
+    {
       "id": "mark_preorder_invoiced_external_empty_name",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.mark_preorder_invoiced_external",
       "args": {

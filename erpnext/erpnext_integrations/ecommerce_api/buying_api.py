@@ -1580,12 +1580,12 @@ def force_retag_po_currency(currency=None, company=None):
 	base_* totals from transaction amounts. Skips cancelled POs and those
 	already in the target currency.
 	"""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import company_currency
+
 	company = resolve_company(company) or frappe.db.get_value("Company", {}, "name")
 	currency = _as_str(currency)
-	if not currency and company:
-		currency = _as_str(frappe.db.get_value("Company", company, "default_currency"))
 	if not currency:
-		currency = "ARS"
+		currency = company_currency(company)
 	if not frappe.db.exists("Currency", currency):
 		frappe.throw(_("Currency {0} not found").format(currency), frappe.ValidationError)
 	if not cint(frappe.db.get_value("Currency", currency, "enabled")):

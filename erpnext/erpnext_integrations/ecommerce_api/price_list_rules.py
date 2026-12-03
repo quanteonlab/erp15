@@ -16,7 +16,6 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
-DEFAULT_CURRENCY = "ARS"
 TRANSFER_LIST = "Transferencia"
 SELLING_LIST = "Standard Selling"
 BUYING_LIST = "Standard Buying"
@@ -138,11 +137,10 @@ def ensure_price_list_rule_fields() -> None:
 
 def ensure_transferencia_auto_defaults() -> None:
 	"""Create/enable Transferencia: Standard Selling × 103%; Standard Buying: × 65%."""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import company_currency
+
 	ensure_price_list_rule_fields()
-	currency = (
-		frappe.db.get_single_value("Global Defaults", "default_currency")
-		or DEFAULT_CURRENCY
-	)
+	currency = company_currency()
 
 	# Ensure Standard Selling exists (source for both defaults).
 	if not frappe.db.exists("Price List", SELLING_LIST):

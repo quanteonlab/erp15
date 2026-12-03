@@ -11,9 +11,33 @@ import json
 
 import frappe
 from frappe import _
-from frappe.utils import cint
+from frappe.utils import cint, cstr
 
 SHOP_UI_SCOPE = "settings.shop_ui"
+
+
+def company_currency(company=None) -> str:
+	"""Resolve transaction currency from Company settings (never invent a code).
+
+	Order: Company.default_currency → Global Defaults → system default.
+	Raises if none are set — callers must not fall back to a hardcoded ARS/INR.
+	"""
+	co = cstr(company or "").strip() or resolve_company()
+	if co:
+		cur = cstr(frappe.db.get_value("Company", co, "default_currency") or "").strip()
+		if cur:
+			return cur
+	for getter in (
+		lambda: frappe.db.get_single_value("Global Defaults", "default_currency"),
+		lambda: frappe.defaults.get_global_default("currency"),
+	):
+		try:
+			cur = cstr(getter() or "").strip()
+			if cur:
+				return cur
+		except Exception:
+			pass
+	frappe.throw(_("Set a default currency on the Company (or in Global Defaults)"))
 
 
 def is_multi_company_enabled() -> bool:
