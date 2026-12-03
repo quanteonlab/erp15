@@ -3131,7 +3131,10 @@ def suite_5_11_pos_session():
                 guest_notes="partial armado",
             )
             so_name = out.get("preorder_name") or out.get("name")
-            from erpnext.erpnext_integrations.ecommerce_api.api import _display_status
+            from erpnext.erpnext_integrations.ecommerce_api.api import (
+                _display_status,
+                _pipeline_base_status,
+            )
 
             # Consulta sheet must already allow weight edits (no promote-to-Orden first).
             sheet_consulta = oka.get_armado_order(so_name)
@@ -3206,7 +3209,8 @@ def suite_5_11_pos_session():
             )
             stored_flags = ((upd_flags.get("order") or {}).get("armado_progress") or {}).get("lines") or {}
             assert stored_flags[rows[0]["line_key"]]["packed"] is True, stored_flags
-            # Mid-armado Guardar → pipeline facet Armado (parcial) while still Orden.
+            # Mid-armado Guardar → facet Armado (parcial); ERP stays Orden but
+            # pipeline base is Armado (Preparado) for UI badge / stepper.
             assert (upd.get("order") or {}).get("display_status") == "Armado (parcial)", (
                 (upd.get("order") or {}).get("display_status"),
                 ((upd.get("order") or {}).get("progress_summary") or {}).get("bucket"),
@@ -3217,6 +3221,7 @@ def suite_5_11_pos_session():
                 (detail_partial.get("progress_summary") or {}).get("bucket"),
             )
             assert _display_status(frappe.get_doc("Sales Order", so_name)) == "Orden"
+            assert _pipeline_base_status("Armado (parcial)") == "Preparado"
             # Pack-only (no scale) must show "(manual)" in Actividad — not weighed_by noise.
             from erpnext.erpnext_integrations.ecommerce_api import doc_activity as da
 

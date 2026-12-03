@@ -1124,7 +1124,8 @@ def apply_armado_changed_display(row) -> dict | None:
 	"""Pipeline facets for mid-armado / stale pack (display only).
 
 	- Armado (cambios): pack is stale until re-confirmed.
-	- Armado (parcial): Orden with saved pack progress, not yet confirm→Preparado.
+	- Armado (parcial): Orden with saved pack progress, not yet confirm→Preparado
+	  (UI pipeline still shows Armado / yellow — see ``_pipeline_base_status``).
 	- Armado (Incompleto): Preparado without pack ready (force Preparado / skip Empaque).
 	- Delivery (armado incompleto): Delivery plan/pend without pack ready.
 
@@ -1146,6 +1147,8 @@ def apply_armado_changed_display(row) -> dict | None:
 	elif disp.startswith("Preparado"):
 		base = "Preparado"
 	elif disp == ARMADO_PARTIAL_DISPLAY:
+		# Facet applied on Orden pack progress — keep Orden for overlay rules below
+		# so we do not rewrite parcial → Armado (Incompleto).
 		base = "Orden"
 	elif disp == ARMADO_CHANGED_DISPLAY:
 		# Demoted rework sits on Orden; otherwise treat as Preparado facet.

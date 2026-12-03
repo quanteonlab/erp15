@@ -4516,6 +4516,28 @@
       "expect": "error"
     },
     {
+      "id": "update_customer_null_display_name",
+      "source": "regression",
+      "bug": "update_customer with null/empty customer_display_name must controlled error (missing customer), never wipe label or TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_customer",
+      "args": {
+        "customer_name": "",
+        "customer_display_name": null
+      },
+      "expect": "error"
+    },
+    {
+      "id": "update_customer_display_name_null_string",
+      "source": "regression",
+      "bug": "update_customer customer_display_name='null' string must controlled error (missing customer), never write literal null label",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_customer",
+      "args": {
+        "customer_name": "",
+        "customer_display_name": "null"
+      },
+      "expect": "error"
+    },
+    {
       "id": "create_customer_null_zone",
       "source": "regression",
       "bug": "create_customer with null zone + empty name is controlled error, not TypeError on custom_zone",

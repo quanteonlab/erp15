@@ -315,7 +315,10 @@ _CUSTOMER_SUGGESTION_FIELDS = (
 	"zone",
 	"client_access_pin",
 	"client_phone_e164",
+	# Display rename — stored as customer_display_name so apply via
+	# update_customer(docname, **change) does not collide with the lookup arg.
 	"customer_name",
+	"customer_display_name",
 	"territory",
 )
 
@@ -679,12 +682,18 @@ def _normalize_customer_suggestion_change(change) -> dict:
 	# Alias phone → mobile_no for update_customer
 	if "phone" in out and "mobile_no" not in out:
 		out["mobile_no"] = out["phone"]
+	# customer_name in a suggestion is the display label, not the doc id
+	if "customer_name" in out and "customer_display_name" not in out:
+		out["customer_display_name"] = out.pop("customer_name")
+	elif "customer_name" in out:
+		out.pop("customer_name", None)
 	return out
 
 
 def _customer_suggestion_summary(change: dict) -> str:
 	parts = []
 	for key in (
+		"customer_display_name",
 		"customer_name",
 		"phone",
 		"mobile_no",
@@ -795,9 +804,16 @@ def apply_pending_customer_suggestion(customer_name: str) -> dict | None:
 	if sug and change:
 		from erpnext.erpnext_integrations.ecommerce_api import api as guest_api
 
+		# Remap display rename so it never collides with update_customer lookup arg.
+		apply_change = dict(change)
+		if "customer_name" in apply_change and "customer_display_name" not in apply_change:
+			apply_change["customer_display_name"] = apply_change.pop("customer_name")
+		elif "customer_name" in apply_change:
+			apply_change.pop("customer_name", None)
+
 		frappe.flags.applying_creation_review_suggestion = True
 		try:
-			guest_api.update_customer(name, **change)
+			guest_api.update_customer(name, **apply_change)
 		finally:
 			frappe.flags.applying_creation_review_suggestion = False
 		clear_pending_customer_suggestion(name)

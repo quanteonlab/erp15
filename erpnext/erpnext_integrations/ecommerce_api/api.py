@@ -8405,10 +8405,9 @@ def _pipeline_base_status(status_or_display) -> str:
 		return s
 	if s.startswith("Completado"):
 		return "Completado"
-	# Mid-armado save facet — still Orden until confirm→Preparado.
-	if s == "Armado (parcial)":
-		return "Orden"
-	if s == "Armado (cambios)" or s.startswith("Armado ("):
+	# Mid-armado facets (parcial / cambios / incompleto) sit on Armado (Preparado).
+	# Stored ERP status may still be Orden until confirm→Preparado; UI pipeline uses this.
+	if s == "Armado (parcial)" or s == "Armado (cambios)" or s.startswith("Armado ("):
 		return "Preparado"
 	if s.startswith("Preparado"):
 		return "Preparado"
