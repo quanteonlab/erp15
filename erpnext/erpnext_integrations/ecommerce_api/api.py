@@ -4095,6 +4095,19 @@ def update_customer(customer_name, **kwargs):
 			kwargs["default_price_list"] = ""
 		else:
 			kwargs["default_price_list"] = cstr(raw_pl).strip()
+	# Display-name rename: lookup arg is also called ``customer_name``, so the FE
+	# sends ``customer_display_name`` for Customer.customer_name updates.
+	if "customer_display_name" in kwargs:
+		raw_label = kwargs.pop("customer_display_name")
+		if raw_label is None or (
+			isinstance(raw_label, str)
+			and cstr(raw_label).strip().lower() in ("", "null", "undefined", "none")
+		):
+			# Empty / dirty → leave existing label alone (never wipe to blank).
+			pass
+		else:
+			kwargs["customer_name"] = cstr(raw_label).strip()
+
 	# CRM TEL column aliases
 	if "phone" in kwargs and "mobile_no" not in kwargs:
 		kwargs["mobile_no"] = kwargs.get("phone")
