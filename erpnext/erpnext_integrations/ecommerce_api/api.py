@@ -2556,6 +2556,31 @@ def get_customer(customer_name=None, email=None):
 	result["addresses"] = address_list
 	result["contacts"] = contact_list
 
+	# Creation-review + pending seller suggestion (so CRM banner can show what changed).
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
+			FIELDNAME as CR_FIELD,
+			get_pending_customer_suggestion,
+			_human_customer_suggestion_summary,
+		)
+
+		if frappe.db.has_column("Customer", CR_FIELD):
+			result["creation_review"] = frappe.db.get_value("Customer", customer_name, CR_FIELD)
+		sug = get_pending_customer_suggestion(customer_name)
+		if isinstance(sug, dict) and isinstance(sug.get("change"), dict):
+			human = _human_customer_suggestion_summary(customer_name, sug["change"])
+			if human:
+				sug = dict(sug)
+				sug["summary"] = human
+			result["pending_suggestion"] = sug
+			if not result.get("review_actor"):
+				result["review_actor"] = cstr(sug.get("actor") or "") or None
+		else:
+			result["pending_suggestion"] = None
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"get_customer suggestion attach {customer_name}")
+		result.setdefault("pending_suggestion", None)
+
 	return result
 
 

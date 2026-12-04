@@ -397,6 +397,50 @@ def clear_pending_suggestion(preorder_name: str) -> bool:
 	return True
 
 
+_DETAIL_FIELD_LABELS = {
+	"guest_address": "dirección",
+	"address_line1": "dirección",
+	"address": "dirección",
+	"guest_name": "nombre",
+	"guest_phone": "teléfono",
+	"guest_email": "email",
+	"guest_cuil": "CUIT",
+	"guest_notes": "notas",
+	"guest_observation": "observación",
+	"guest_preferred_hours": "horario",
+	"guest_preferred_hour_slots": "franja horaria",
+	"guest_vehicle": "patente",
+	"customer": "cliente",
+	"customer_name": "nombre cliente",
+	"delivery_date": "fecha entrega",
+	"cashier_user": "cajero",
+	"seller_ref_user": "vendedor",
+	"warehouse": "depósito",
+	"trip_name": "MAT",
+	"vehicle": "patente",
+	"driver": "chofer",
+	"phone": "teléfono",
+	"mobile_no": "teléfono",
+	"tax_id": "CUIT",
+	"tax_category": "cond. fiscal",
+	"preferred_hours": "horario",
+	"preferred_hour_slots": "franja horaria",
+	"zone": "zona",
+	"territory": "territorio",
+	"customer_display_name": "nombre cliente",
+	"additional_discount_amount": "descuento",
+}
+
+# Keys that only control apply behavior — never show in admin summaries.
+_DETAIL_NOISE_KEYS = {
+	"update_customer_address",
+	"delivery_date_forced",
+	"new_name",
+	"paid_amount",
+	"advance_paid",
+}
+
+
 def _suggestion_summary(change: dict) -> str:
 	parts = []
 	if change.get("details"):
@@ -420,8 +464,21 @@ def _fmt_sug_num(v) -> str:
 	return cstr(round(n, 3))
 
 
+def _field_label(key: str) -> str:
+	return _DETAIL_FIELD_LABELS.get(key) or key.replace("_", " ")
+
+
+def _clip_val(v: str, limit: int = 48) -> str:
+	s = cstr(v or "").strip()
+	if not s:
+		return "—"
+	if len(s) > limit:
+		return s[: limit - 1] + "…"
+	return s
+
+
 def _human_suggestion_summary(preorder_name: str, change: dict) -> str:
-	"""Readable diffs vs live SO, e.g. ``ITEM qty 1 → 2``."""
+	"""Readable diffs vs live SO, e.g. ``dirección: vieja → nueva``."""
 	name = cstr(preorder_name or "").strip()
 	if not name or not isinstance(change, dict):
 		return _suggestion_summary(change or {})
@@ -453,16 +510,16 @@ def _human_suggestion_summary(preorder_name: str, change: dict) -> str:
 			if len(label) > 42:
 				label = label[:40] + "…"
 			if not cur:
-				parts.append(f"{label} qty {_fmt_sug_num(row.get('qty'))} (new)")
+				parts.append(f"{label} cant {_fmt_sug_num(row.get('qty'))} (nuevo)")
 				continue
 			diffs = []
 			if float(cur.get("qty") or 0) != float(row.get("qty") or 0):
-				diffs.append(f"qty {_fmt_sug_num(cur.get('qty'))} → {_fmt_sug_num(row.get('qty'))}")
+				diffs.append(f"cant {_fmt_sug_num(cur.get('qty'))} → {_fmt_sug_num(row.get('qty'))}")
 			if float(cur.get("rate") or 0) != float(row.get("rate") or 0):
-				diffs.append(f"rate {_fmt_sug_num(cur.get('rate'))} → {_fmt_sug_num(row.get('rate'))}")
+				diffs.append(f"precio {_fmt_sug_num(cur.get('rate'))} → {_fmt_sug_num(row.get('rate'))}")
 			if float(cur.get("discount_percentage") or 0) != float(row.get("discount_percentage") or 0):
 				diffs.append(
-					f"disc {_fmt_sug_num(cur.get('discount_percentage'))}% → {_fmt_sug_num(row.get('discount_percentage'))}%"
+					f"desc {_fmt_sug_num(cur.get('discount_percentage'))}% → {_fmt_sug_num(row.get('discount_percentage'))}%"
 				)
 			if diffs:
 				parts.append(f"{label} {' '.join(diffs)}")
@@ -472,19 +529,21 @@ def _human_suggestion_summary(preorder_name: str, change: dict) -> str:
 			label = cstr(cur.get("item_name") or code)
 			if len(label) > 42:
 				label = label[:40] + "…"
-			parts.append(f"{label} (remove)")
+			parts.append(f"{label} (quitar)")
 	details = change.get("details")
 	if isinstance(details, dict):
 		for key, next_v in details.items():
+			if key in _DETAIL_NOISE_KEYS:
+				continue
 			a = cstr(live.get(key) or "").strip()
 			b = cstr(next_v or "").strip()
 			if a != b:
-				parts.append(f"{key}: {a or '—'} → {b or '—'}")
+				parts.append(f"{_field_label(key)}: {_clip_val(a)} → {_clip_val(b)}")
 	if "additional_discount_amount" in change:
 		prev_amt = float(live.get("additional_discount_amount") or 0)
 		next_amt = float(change.get("additional_discount_amount") or 0)
 		if abs(prev_amt - next_amt) > 1e-9:
-			parts.append(f"discount {_fmt_sug_num(prev_amt)} → {_fmt_sug_num(next_amt)}")
+			parts.append(f"descuento {_fmt_sug_num(prev_amt)} → {_fmt_sug_num(next_amt)}")
 	logistics = change.get("logistics")
 	if isinstance(logistics, dict):
 		for key in ("warehouse", "trip_name", "vehicle", "driver"):
@@ -493,7 +552,7 @@ def _human_suggestion_summary(preorder_name: str, change: dict) -> str:
 			prev = cstr(live.get(key) or "").strip()
 			nxt = cstr(logistics.get(key) or "").strip()
 			if prev != nxt:
-				parts.append(f"{key}: {prev or '—'} → {nxt or '—'}")
+				parts.append(f"{_field_label(key)}: {_clip_val(prev)} → {_clip_val(nxt)}")
 	return "; ".join(parts) if parts else _suggestion_summary(change)
 
 
@@ -691,6 +750,7 @@ def _normalize_customer_suggestion_change(change) -> dict:
 
 
 def _customer_suggestion_summary(change: dict) -> str:
+	"""Fallback machine summary (keys only). Prefer ``_human_customer_suggestion_summary``."""
 	parts = []
 	for key in (
 		"customer_display_name",
@@ -708,8 +768,51 @@ def _customer_suggestion_summary(change: dict) -> str:
 		"territory",
 	):
 		if key in (change or {}):
-			parts.append(key)
-	return ",".join(parts) if parts else "suggestion"
+			parts.append(_field_label(key))
+	return ", ".join(parts) if parts else "suggestion"
+
+
+def _human_customer_suggestion_summary(customer_name: str, change: dict) -> str:
+	"""Readable Customer diffs, e.g. ``dirección: vieja → nueva``."""
+	name = cstr(customer_name or "").strip()
+	if not isinstance(change, dict) or not change:
+		return "suggestion"
+	live = {}
+	if name and frappe.db.exists("Customer", name):
+		try:
+			live["customer_display_name"] = cstr(
+				frappe.db.get_value("Customer", name, "customer_name") or ""
+			).strip()
+			live["phone"] = cstr(frappe.db.get_value("Customer", name, "mobile_no") or "").strip()
+			live["mobile_no"] = live["phone"]
+			live["tax_id"] = cstr(frappe.db.get_value("Customer", name, "tax_id") or "").strip()
+			live["tax_category"] = cstr(
+				frappe.db.get_value("Customer", name, "tax_category") or ""
+			).strip()
+			live["territory"] = cstr(frappe.db.get_value("Customer", name, "territory") or "").strip()
+			live["address_line1"] = cstr(_primary_address_line(name) or "").strip()
+			# Zone / preferred hours live on Address / custom fields — best-effort.
+			try:
+				from erpnext.erpnext_integrations.ecommerce_api.api import _customer_address_zone_map
+
+				geo = (_customer_address_zone_map([name]) or {}).get(name) or {}
+				live["zone"] = cstr(geo.get("zone") or geo.get("territory") or "").strip()
+			except Exception:
+				pass
+		except Exception:
+			live = {}
+	parts = []
+	for key, next_v in change.items():
+		if key in _DETAIL_NOISE_KEYS or key in ("client_access_pin",):
+			# PIN changes: say the field changed, not the value.
+			if key == "client_access_pin":
+				parts.append(f"{_field_label(key)}: (cambio)")
+			continue
+		a = cstr(live.get(key) or "").strip()
+		b = cstr(next_v or "").strip()
+		if a != b:
+			parts.append(f"{_field_label(key)}: {_clip_val(a)} → {_clip_val(b)}")
+	return "; ".join(parts) if parts else _customer_suggestion_summary(change)
 
 
 def get_pending_customer_suggestion(customer_name: str) -> dict | None:
@@ -770,7 +873,7 @@ def suggest_customer_change(customer_name=None, change=None):
 
 	from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_set
 
-	summary = _customer_suggestion_summary(merged)
+	summary = _human_customer_suggestion_summary(name, merged) or _customer_suggestion_summary(merged)
 	payload = {
 		"change": merged,
 		"actor": actor,
@@ -956,8 +1059,14 @@ def list_creation_reviews(kind="customer", status="Pending", limit=100, start=0)
 				status = cstr(data.get("status") or "pending").lower() if isinstance(data, dict) else ""
 				if isinstance(change, dict) and change and status != "rejected":
 					row["has_suggestion"] = True
-					row["suggestion_summary"] = data.get("summary") or _customer_suggestion_summary(change)
+					# Always recompute so Revisar shows field values, not stale "address_line1".
+					row["suggestion_summary"] = (
+						_human_customer_suggestion_summary(row["name"], change)
+						or data.get("summary")
+						or _customer_suggestion_summary(change)
+					)
 					row["suggestion_actor"] = cstr(data.get("actor") or "") or None
+					row["suggestion_change"] = change
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), "list_creation_reviews customer suggestion attach")
 		if not viewer_is_review_admin():
@@ -1060,8 +1169,14 @@ def list_creation_reviews(kind="customer", status="Pending", limit=100, start=0)
 			status = cstr(data.get("status") or "pending").lower() if isinstance(data, dict) else ""
 			if isinstance(change, dict) and change and status != "rejected":
 				row["has_suggestion"] = True
-				row["suggestion_summary"] = data.get("summary") or _suggestion_summary(change)
+				# Recompute human diffs so Revisar never shows only "details"/"suggestion".
+				row["suggestion_summary"] = (
+					_human_suggestion_summary(row["name"], change)
+					or data.get("summary")
+					or _suggestion_summary(change)
+				)
 				row["suggestion_actor"] = cstr(data.get("actor") or "") or None
+				row["suggestion_change"] = change
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "list_creation_reviews suggestion attach")
 

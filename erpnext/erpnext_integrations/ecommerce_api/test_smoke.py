@@ -6663,11 +6663,23 @@ def suite_5_15_creation_review():
                 "guest_notes"
             )
             assert detail.get("pending_suggestion"), detail
+            sug_sum = str((detail.get("pending_suggestion") or {}).get("summary") or "")
+            assert "notas" in sug_sum.lower() and "→" in sug_sum, sug_sum
             assert frappe.db.get_value("Sales Order", so_name, cr.FIELDNAME) == cr.STATUS_PENDING
 
             listed = api.list_creation_reviews(kind="order", status="Pending", limit=50)
             row = next((r for r in listed if r.get("name") == so_name), None)
             assert row and row.get("has_suggestion"), row
+            assert "notas" in str(row.get("suggestion_summary") or "").lower(), row
+
+            # Address suggestion must spell out the field for admin Revisar.
+            sug_addr = api.suggest_guest_preorder_change(
+                preorder_name=so_name,
+                change={"details": {"guest_address": "Calle Humana 123"}},
+            )
+            assert sug_addr.get("ok"), sug_addr
+            addr_sum = str((sug_addr.get("suggestion") or {}).get("summary") or "")
+            assert "dirección" in addr_sum.lower() and "→" in addr_sum, addr_sum
 
             confirmed = api.confirm_creation_review(kind="order", name=so_name)
             assert confirmed.get("ok") and confirmed.get("suggestion_applied"), confirmed
