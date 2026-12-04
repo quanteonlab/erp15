@@ -3839,6 +3839,37 @@ def suite_5_12_modules_read():
                 frappe.delete_doc("Lead", chk_lead.name, ignore_permissions=True, force=True)
             frappe.db.commit()
 
+        # Walk-in Customer (Consumidor Final) linked to a Lead must not SQL-crash
+        # get_lead_timeline (remarks column missing; never scan bucket SOs).
+        walkin_lead = None
+        try:
+            from erpnext.erpnext_integrations.ecommerce_api.api import _get_or_create_consumidor_final
+
+            cf = _get_or_create_consumidor_final()
+            wl = frappe.new_doc("Lead")
+            wl.lead_name = "Smoke Walkin Timeline"
+            wl.lead_owner = frappe.session.user
+            wl.flags.ignore_permissions = True
+            wl.insert(ignore_permissions=True)
+            walkin_lead = wl.name
+            frappe.db.set_value("Customer", cf, "lead_name", walkin_lead)
+            frappe.db.commit()
+            tl_walkin = pa.get_lead_timeline(walkin_lead)
+            assert isinstance(tl_walkin, dict) and "consultas" in tl_walkin, tl_walkin
+            assert isinstance(tl_walkin.get("consultas"), list)
+        finally:
+            if walkin_lead and frappe.db.exists("Lead", walkin_lead):
+                # Detach Customer.lead_name before deleting Lead.
+                for cust in frappe.get_all(
+                    "Customer",
+                    filters={"lead_name": walkin_lead},
+                    pluck="name",
+                    ignore_permissions=True,
+                ) or []:
+                    frappe.db.set_value("Customer", cust, "lead_name", None)
+                frappe.delete_doc("Lead", walkin_lead, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
         # upsert_lead: unknown Lead Source (e.g. UI default "Website") must not 500
         bad_src_name = None
         try:

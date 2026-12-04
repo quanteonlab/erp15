@@ -897,6 +897,39 @@
       "expect": "no_500"
     },
     {
+      "id": "import_catalog_csv_skip_line_and_fields_dirty",
+      "source": "regression",
+      "bug": "Preview skip_fields / skip_line_nos null/\"\" must not crash; line exclusion must count skipped_excluded",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-SKIP-LN,Edge Skip Line,Products,,,Nos,2,,,5,,En Stock,,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 10,
+        "source": "sistem",
+        "image_mode": "none",
+        "skip_fields": null,
+        "skip_line_nos": "[2]",
+        "file_name": "edge-skip-line.csv"
+      },
+      "expect": {"skipped_excluded": 1, "created_items": 0, "updated_items": 0}
+    },
+    {
+      "id": "preview_catalog_csv_preview_limit",
+      "source": "regression",
+      "bug": "preview_limit must clamp and return that many preview rows (default window 800)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.preview_catalog_csv_import",
+      "args": {
+        "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-PREV-1,A,Products,,,Nos,,,,,,En Stock,,\nEDGE-PREV-2,B,Products,,,Nos,,,,,,En Stock,,\nEDGE-PREV-3,C,Products,,,Nos,,,,,,En Stock,,\n",
+        "source": "sistem",
+        "preview_limit": 100
+      },
+      "expect": {"preview_limit": 100}
+    },
+    {
       "id": "import_catalog_csv_preserve_is_stock_item_on_update",
       "source": "regression",
       "bug": "Re-import must not force is_stock_item=1 on existing Items (submitted SO → Maintain Stock ValidationError)",
@@ -8781,6 +8814,36 @@
       "expect": "ok",
       "source": "regression",
       "bug": "count_preventa_attention returns count for acting user (i054)"
+    },
+    {
+      "id": "get_lead_timeline_null_lead",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.preventa_api.get_lead_timeline",
+      "args": {
+        "lead": null
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "get_lead_timeline null lead must be controlled ValidationError (not DoesNotExist/500)"
+    },
+    {
+      "id": "get_lead_timeline_empty_lead",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.preventa_api.get_lead_timeline",
+      "args": {
+        "lead": ""
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "get_lead_timeline empty lead must be controlled ValidationError"
+    },
+    {
+      "id": "get_lead_timeline_missing_lead",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.preventa_api.get_lead_timeline",
+      "args": {
+        "lead": "CRM-LEAD-DOES-NOT-EXIST"
+      },
+      "expect": "error",
+      "source": "regression",
+      "bug": "get_lead_timeline missing lead must be controlled DoesNotExistError, never SQL 1054 on remarks"
     },
     {
       "id": "mark_lead_attention_seen_null_lead",

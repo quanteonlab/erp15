@@ -2683,6 +2683,11 @@ def list_leads_admin(
 def get_lead_timeline(lead):
 	"""Shared payload for both the Kanban drawer and the CRM leads tab, so
 	the two surfaces can't drift."""
+	lead = cstr(lead or "").strip()
+	if not lead or lead.lower() in ("null", "undefined"):
+		frappe.throw(_("Lead is required"))
+	if not frappe.db.exists("Lead", lead):
+		frappe.throw(_("Lead {0} not found").format(lead), frappe.DoesNotExistError)
 	frappe.flags.ignore_permissions = True
 	doc = frappe.get_doc("Lead", lead)
 	frappe.flags.ignore_permissions = False
@@ -2774,37 +2779,65 @@ def _pending_orders_for_lead(lead: str, customer: str | None = None, owner_user:
 
 	customer = cstr(customer or "").strip()
 	if customer:
-		from erpnext.erpnext_integrations.ecommerce_api.api import GUEST_PREORDER_REMARKS_TAG
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			GUEST_PREORDER_REMARKS_TAG,
+			_guest_preorder_tag_fieldname,
+			_is_bucket_customer,
+		)
 
-		tag = GUEST_PREORDER_REMARKS_TAG
-		for row in frappe.get_all(
-			"Sales Order",
-			filters={"customer": customer, "docstatus": ["<", 2]},
-			or_filters=[["remarks", "like", f"%{tag}%"], ["terms", "like", f"%{tag}%"]],
-			fields=["name", "creation", "modified"],
-			order_by="modified desc",
-			limit_page_length=80,
-			ignore_permissions=True,
-		) or []:
-			name = cstr(row.name or "").strip()
-			if not name or name in so_meta:
-				continue
-			so_meta[name] = {
-				"source": "customer",
-				"linked_on": row.modified or row.creation,
-			}
+		# Walk-in buckets (Consumidor Final, …) share thousands of SOs — never
+		# scan them by customer; only Preventa Lead Consulta links apply.
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn and not _is_bucket_customer(customer):
+			tag = GUEST_PREORDER_REMARKS_TAG
+			for row in frappe.get_all(
+				"Sales Order",
+				filters={
+					"customer": customer,
+					"docstatus": ["<", 2],
+					tag_fn: ["like", f"%{tag}%"],
+				},
+				fields=["name", "creation", "modified"],
+				order_by="modified desc",
+				limit_page_length=80,
+				ignore_permissions=True,
+			) or []:
+				name = cstr(row.name or "").strip()
+				if not name or name in so_meta:
+					continue
+				so_meta[name] = {
+					"source": "customer",
+					"linked_on": row.modified or row.creation,
+				}
 
 	if not so_meta:
 		return []
 
+	so_names = list(so_meta.keys())
 	so_rows = frappe.get_all(
 		"Sales Order",
-		filters={"name": ["in", list(so_meta.keys())]},
+		filters={"name": ["in", so_names]},
 		fields=["name", "docstatus", "status", "grand_total", "advance_paid", "modified", "creation"],
 		ignore_permissions=True,
 	)
 	seen_map = _get_order_attention_seen_map(owner_user) if owner_user else {}
-	approved_at = _approved_order_outcomes_for_actor(owner_user, list(so_meta.keys()))
+	approved_at = _approved_order_outcomes_for_actor(owner_user, so_names)
+
+	items_by_parent: dict[str, list] = {}
+	for it in frappe.get_all(
+		"Sales Order Item",
+		filters={"parent": ["in", so_names]},
+		fields=["parent", "item_code", "item_name", "qty", "rate"],
+		ignore_permissions=True,
+	) or []:
+		items_by_parent.setdefault(cstr(it.parent), []).append(
+			{
+				"item_code": it.item_code,
+				"item_name": it.item_name,
+				"qty": it.qty,
+				"rate": it.rate,
+			}
+		)
 
 	pending = []
 	for row in so_rows or []:
@@ -2815,12 +2848,7 @@ def _pending_orders_for_lead(lead: str, customer: str | None = None, owner_user:
 		if disp_s.startswith("Completado") or disp_s == "Archivado":
 			continue
 		meta = so_meta.get(row.name) or {}
-		items = frappe.get_all(
-			"Sales Order Item",
-			filters={"parent": row.name},
-			fields=["item_code", "item_name", "qty", "rate"],
-			ignore_permissions=True,
-		)
+		items = items_by_parent.get(cstr(row.name), [])
 		# Hot signals: new link / never opened, or admin approved a suggestion.
 		# Do not use SO.modified (seller's own edits would re-yellow the tile).
 		events = []

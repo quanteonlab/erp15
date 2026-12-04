@@ -347,8 +347,16 @@ def update_purchase_order(
 		if supplier_changed:
 			force_notes.append(_("Supplier set to {0}").format(doc.supplier))
 		note = _as_str(notes)
-		if note and hasattr(doc, "remarks"):
-			frappe.db.set_value("Purchase Order", name, "remarks", note, update_modified=False)
+		if note:
+			# Some sites have no PO.remarks column — prefer remarks, else terms.
+			if frappe.db.has_column("Purchase Order", "remarks"):
+				frappe.db.set_value("Purchase Order", name, "remarks", note, update_modified=False)
+			elif frappe.db.has_column("Purchase Order", "terms"):
+				frappe.db.set_value("Purchase Order", name, "terms", note, update_modified=False)
+			try:
+				doc.add_comment("Comment", note)
+			except Exception:
+				pass
 		frappe.db.commit()
 		return {
 			"ok": True,
@@ -392,8 +400,11 @@ def update_purchase_order(
 		doc.status = "Draft"
 
 	note = _as_str(notes)
-	if note and hasattr(doc, "remarks"):
-		doc.remarks = note
+	if note:
+		if frappe.db.has_column("Purchase Order", "remarks") and hasattr(doc, "remarks"):
+			doc.remarks = note
+		elif frappe.db.has_column("Purchase Order", "terms") and hasattr(doc, "terms"):
+			doc.terms = note
 
 	doc.save(ignore_permissions=True)
 

@@ -2909,10 +2909,14 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 		frappe.log_error(frappe.get_traceback(), "confirm_armado weight obs")
 
 	# Remito + geocode — skip practice / scratch sessions (i060 Part D).
+	# Tag lives on remarks or terms depending on site schema (no SO.remarks here).
 	is_practice = False
 	try:
-		remarks = cstr(frappe.db.get_value("Sales Order", name, "remarks") or "")
-		is_practice = "armado_practice:1" in remarks
+		from erpnext.erpnext_integrations.ecommerce_api.api import _guest_preorder_tag_fieldname
+
+		tag_fn = _guest_preorder_tag_fieldname()
+		raw = cstr(frappe.db.get_value("Sales Order", name, tag_fn) or "") if tag_fn else ""
+		is_practice = "armado_practice:1" in raw
 	except Exception:
 		is_practice = False
 
@@ -3287,20 +3291,27 @@ def create_armado_scratch_order(
 	if not preorder_name:
 		frappe.throw(_("Could not create armado scratch order"))
 
-	# Ensure practice / ref tags survive on remarks.
+	# Practice / ref tags on the site's guest-tag column (remarks or terms).
 	try:
-		remarks = cstr(frappe.db.get_value("Sales Order", preorder_name, "remarks") or "")
-		need = []
-		if mode_s == "practice" and "armado_practice:1" not in remarks:
-			need.append("armado_practice:1")
-		if ref and f"armado_ref:{ref}" not in remarks:
-			need.append(f"armado_ref:{ref}")
-		if need:
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			_guest_preorder_tag_fieldname,
+			_update_guest_preorder_tag,
+		)
+
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn:
+			frappe.flags.ignore_permissions = True
+			so_tag = frappe.get_doc("Sales Order", preorder_name)
+			frappe.flags.ignore_permissions = False
+			if mode_s == "practice":
+				_update_guest_preorder_tag(so_tag, "armado_practice", "1")
+			if ref:
+				_update_guest_preorder_tag(so_tag, "armado_ref", ref)
 			frappe.db.set_value(
 				"Sales Order",
 				preorder_name,
-				"remarks",
-				(remarks + " " + " ".join(need)).strip(),
+				tag_fn,
+				getattr(so_tag, tag_fn, None),
 				update_modified=False,
 			)
 			frappe.db.commit()

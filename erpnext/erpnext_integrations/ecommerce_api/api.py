@@ -18511,19 +18511,69 @@ def get_catalog_csv_column_guide():
 	return CATALOG_CSV_COLUMN_GUIDE
 
 
+# Preview window sizes (not whitelisted — module constants only).
+_CATALOG_PREVIEW_LIMITS = (100, 400, 800, 1000, 2000)
+_DEFAULT_CATALOG_PREVIEW_LIMIT = 800
+
+
+def _normalize_catalog_preview_limit(raw) -> int:
+	"""Clamp preview size to the UI choices (default 800)."""
+	try:
+		n = cint(raw)
+	except Exception:
+		n = _DEFAULT_CATALOG_PREVIEW_LIMIT
+	if n in _CATALOG_PREVIEW_LIMITS:
+		return n
+	# Nearest allowed size (dirty clients / typos).
+	return min(_CATALOG_PREVIEW_LIMITS, key=lambda x: abs(x - (n or _DEFAULT_CATALOG_PREVIEW_LIMIT)))
+
+
+def _parse_catalog_skip_list(raw) -> list:
+	"""JSON list, comma string, or already-a-list → flat str list."""
+	import json
+
+	if raw in (None, "", "null", "undefined"):
+		return []
+	if isinstance(raw, (list, tuple, set)):
+		return [cstr(x).strip() for x in raw if cstr(x).strip()]
+	s = cstr(raw).strip()
+	if not s:
+		return []
+	if s[0] in "[{":
+		try:
+			parsed = json.loads(s)
+			if isinstance(parsed, (list, tuple)):
+				return [cstr(x).strip() for x in parsed if cstr(x).strip()]
+		except Exception:
+			pass
+	return [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+
+
+def _parse_catalog_skip_line_nos(raw) -> set[int]:
+	out: set[int] = set()
+	for part in _parse_catalog_skip_list(raw):
+		try:
+			out.add(cint(part))
+		except Exception:
+			continue
+	return out
+
+
 @frappe.whitelist()
-def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None):
+def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None, preview_limit=800):
 	"""Preview parsed CSV rows.
 
 	source="sistem": Migrar → Export products CSV (fixed headers).
 	source="mingsheng": stable column indexes (header names ignored).
 	source="airtable": fixed Airtable Productos headers.
 	source="custom": real header row + column_map (logical field → CSV header).
+	preview_limit: 100|400|800|1000|2000 (default 800).
 	"""
 	headers = []
 	resolved_map = None
 	csv_text = cstr(csv_text or "").lstrip("\ufeff")
 	src = cstr(source or "mingsheng").strip().lower() or "mingsheng"
+	limit = _normalize_catalog_preview_limit(preview_limit)
 	if src == "airtable":
 		parsed_rows, total_rows = _parse_airtable_catalog_csv(csv_text)
 	elif src == "sistem":
@@ -18541,7 +18591,8 @@ def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None):
 		"parsed_rows": len(parsed_rows),
 		"valid_rows": len(valid_rows),
 		"invalid_rows": len(invalid_rows),
-		"preview": parsed_rows[:25],
+		"preview": parsed_rows[:limit],
+		"preview_limit": limit,
 		"guide": CATALOG_CSV_COLUMN_GUIDE if src == "mingsheng" else None,
 	}
 	if src in ("custom", "sistem"):
@@ -18572,6 +18623,8 @@ def import_catalog_csv_products(
 	promo_style="threshold",
 	force_update_uom=0,
 	reject_on_error=0,
+	skip_fields=None,
+	skip_line_nos=None,
 ):
 	"""
 	Create/update Item + Item Price records from catalog CSV (permissive).
@@ -18598,6 +18651,10 @@ def import_catalog_csv_products(
 	reject_on_error: always on. Any hard row error/conflict aborts the whole
 	import (rollback, no live writes). Param kept for dirty/old clients;
 	falsy values are ignored.
+	skip_fields: logical field names to leave unchanged on *existing* Items
+	(e.g. stock_uom, price, cash_price, brand). New Items still use CSV values
+	for required fields.
+	skip_line_nos: CSV line numbers to skip entirely (preview row toggle).
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
 	from erpnext.erpnext_integrations.ecommerce_api.catalog_system_items import (
@@ -18613,6 +18670,8 @@ def import_catalog_csv_products(
 	# Catalog CSV import is strict: any hard row error aborts the whole file.
 	# (Param kept for dirty clients / old MCP callers; non-truthy values are ignored.)
 	reject_on_error = 1
+	skip_field_set = {cstr(f).strip().lower() for f in _parse_catalog_skip_list(skip_fields)}
+	skip_lines = _parse_catalog_skip_line_nos(skip_line_nos)
 	resolved_map = {}
 	# Excel UTF-8 BOM from Migrar export — strip so headers parse cleanly.
 	csv_text = cstr(csv_text or "").lstrip("\ufeff")
@@ -18675,6 +18734,8 @@ def import_catalog_csv_products(
 		"updated_items": 0,
 		"skipped_invalid": 0,
 		"skipped_existing": 0,
+		"skipped_excluded": 0,
+		"skip_fields": sorted(skip_field_set),
 		"price_updates": 0,
 		"barcode_updates": 0,
 		"image_updates": 0,
@@ -18789,6 +18850,11 @@ def import_catalog_csv_products(
 		if reject_on_error and hard_failure:
 			break
 		item_code = (row.get("item_code") or "").strip()
+		line_no = cint(row.get("line_no") or 0)
+		# Preview row toggle — exclude this CSV line entirely.
+		if line_no and line_no in skip_lines:
+			report["skipped_excluded"] += 1
+			continue
 		# System non-catalog Items (POS-CAJA, ENVIO-DELIVERY) — skip; never
 		# flip Maintain Stock / abort the whole import on SO history.
 		if is_system_catalog_sku(item_code):
@@ -18857,52 +18923,65 @@ def import_catalog_csv_products(
 		item_name = row["item_name"]
 		description = row["title_simplified"] or item_name
 		barcode = row.get("barcode")
+		existing_early = bool(frappe.db.exists("Item", item_code))
 
-		try:
-			target_uom = _resolve_uom_for_import(row.get("stock_uom"))
-		except Exception as exc:
-			hard_failure = True
-			report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
-			if not reject_on_error:
-				cir.enqueue_import_review(
-					session_name,
-					line_no=row.get("line_no"),
-					item_code=item_code,
-					reason_code=cir.REASON_UOM_RESOLVE_FAILED,
-					message=str(exc),
-					severity="error",
-					payload=payload,
-				)
-				report["review_created"] += 1
-			continue
+		def skip_field(name: str, *, is_existing: bool) -> bool:
+			"""Muted preview columns: leave existing Item fields unchanged."""
+			return bool(is_existing) and name in skip_field_set
 
-		try:
-			target_group = _resolve_item_group_for_import(
-				row.get("item_group"),
-				default_item_group=default_item_group,
-				create_missing_groups=create_missing_groups,
-				parent_item_group=row.get("parent_item_group"),
-			)
-		except Exception as exc:
-			hard_failure = True
-			report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
-			if not reject_on_error:
-				cir.enqueue_import_review(
-					session_name,
-					line_no=row.get("line_no"),
-					item_code=item_code,
-					reason_code=cir.REASON_GROUP_RESOLVE_FAILED,
-					message=str(exc),
-					severity="error",
-					payload=payload,
+		target_uom = None
+		if not skip_field("stock_uom", is_existing=existing_early):
+			try:
+				target_uom = _resolve_uom_for_import(row.get("stock_uom"))
+			except Exception as exc:
+				hard_failure = True
+				report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
+				if not reject_on_error:
+					cir.enqueue_import_review(
+						session_name,
+						line_no=row.get("line_no"),
+						item_code=item_code,
+						reason_code=cir.REASON_UOM_RESOLVE_FAILED,
+						message=str(exc),
+						severity="error",
+						payload=payload,
+					)
+					report["review_created"] += 1
+				continue
+
+		target_group = None
+		if not skip_field("item_group", is_existing=existing_early):
+			try:
+				target_group = _resolve_item_group_for_import(
+					row.get("item_group"),
+					default_item_group=default_item_group,
+					create_missing_groups=create_missing_groups,
+					parent_item_group=(
+						None
+						if skip_field("parent_item_group", is_existing=existing_early)
+						else row.get("parent_item_group")
+					),
 				)
-				report["review_created"] += 1
-			continue
+			except Exception as exc:
+				hard_failure = True
+				report["errors"].append({"line_no": row["line_no"], "errors": [str(exc)]})
+				if not reject_on_error:
+					cir.enqueue_import_review(
+						session_name,
+						line_no=row.get("line_no"),
+						item_code=item_code,
+						reason_code=cir.REASON_GROUP_RESOLVE_FAILED,
+						message=str(exc),
+						severity="error",
+						payload=payload,
+					)
+					report["review_created"] += 1
+				continue
 
 		live_item = None
 		uom_rewrite = None  # (prev_uom, target_uom) after successful save
 		try:
-			existing = frappe.db.exists("Item", item_code)
+			existing = existing_early or frappe.db.exists("Item", item_code)
 			if existing and not cint(update_existing):
 				report["skipped_existing"] += 1
 				continue
@@ -18915,25 +18994,30 @@ def import_catalog_csv_products(
 				item_doc.item_code = item_code
 				report["created_items"] += 1
 
-			item_doc.item_name = item_name
-			item_doc.description = description
-			item_doc.item_group = target_group
+			if not skip_field("item_name", is_existing=bool(existing)):
+				item_doc.item_name = item_name
+				item_doc.description = description
+				if frappe.db.has_column("Item", "custom_normalized_title"):
+					item_doc.custom_normalized_title = item_name
+			if target_group is not None:
+				item_doc.item_group = target_group
 			# UOM by SKU: new Items always take CSV UOM. Existing Items keep
 			# their stock_uom unless empty or force_update_uom=1.
 			# When force_update_uom changes an existing UOM, defer to
 			# force_rewrite_item_stock_uom after save (rewrites past txs).
-			if not existing:
-				item_doc.stock_uom = target_uom
-			else:
-				prev_uom = cstr(item_doc.stock_uom or "").strip()
-				if not prev_uom:
+			if target_uom is not None:
+				if not existing:
 					item_doc.stock_uom = target_uom
-				elif force_update_uom and prev_uom != cstr(target_uom):
-					uom_rewrite = (prev_uom, cstr(target_uom))
-					# Keep previous UOM on the doc so Item.validate does not throw
-					# on SLE history; rewrite after save.
-				elif force_update_uom:
-					item_doc.stock_uom = target_uom
+				else:
+					prev_uom = cstr(item_doc.stock_uom or "").strip()
+					if not prev_uom:
+						item_doc.stock_uom = target_uom
+					elif force_update_uom and prev_uom != cstr(target_uom):
+						uom_rewrite = (prev_uom, cstr(target_uom))
+						# Keep previous UOM on the doc so Item.validate does not throw
+						# on SLE history; rewrite after save.
+					elif force_update_uom:
+						item_doc.stock_uom = target_uom
 			# New catalog rows default to stock. Never flip Maintain Stock on update —
 			# ERPNext blocks is_stock_item changes when submitted SOs/SIs/SLEs exist
 			# (e.g. system non-stock POS-CAJA).
@@ -18942,33 +19026,33 @@ def import_catalog_csv_products(
 			item_doc.include_item_in_manufacturing = 0
 			# Estado (airtable) / status map → disabled (Agotado hides from catalog).
 			# When status is not mapped, leave existing Item.disabled unchanged on update.
-			if "disabled" in row:
-				item_doc.disabled = 1 if cint(row.get("disabled")) else 0
-			elif not existing:
-				item_doc.disabled = 0
+			if not skip_field("status", is_existing=bool(existing)):
+				if "disabled" in row:
+					item_doc.disabled = 1 if cint(row.get("disabled")) else 0
+				elif not existing:
+					item_doc.disabled = 0
 
-			brand_name = _ensure_brand_for_import(row.get("brand"), create_missing=1)
-			if brand_name:
-				item_doc.brand = brand_name
-			elif source == "airtable":
-				# Marca mapped: empty clears brand on re-import.
-				item_doc.brand = None
-			elif source == "custom" and "brand" in row:
-				item_doc.brand = None
-
-			if frappe.db.has_column("Item", "custom_normalized_title"):
-				# Keep catalog display title = Producto (not Etiquetas/Clase).
-				item_doc.custom_normalized_title = item_name
+			if not skip_field("brand", is_existing=bool(existing)):
+				brand_name = _ensure_brand_for_import(row.get("brand"), create_missing=1)
+				if brand_name:
+					item_doc.brand = brand_name
+				elif source == "airtable":
+					# Marca mapped: empty clears brand on re-import.
+					item_doc.brand = None
+				elif source == "custom" and "brand" in row:
+					item_doc.brand = None
 
 			# Pack / measure fields (Airtable + custom + Migrar/sistem export round-trip).
 			if source in ("airtable", "custom", "sistem"):
 				if (
-					row.get("pack_qty") is not None
+					not skip_field("pack_qty", is_existing=bool(existing))
+					and row.get("pack_qty") is not None
 					and frappe.db.has_column("Item", "custom_pack_qty")
 				):
 					item_doc.custom_pack_qty = flt(row.get("pack_qty"))
 				elif (
-					source == "airtable"
+					not skip_field("pack_qty", is_existing=bool(existing))
+					and source == "airtable"
 					and frappe.db.has_column("Item", "custom_pack_qty")
 					and not getattr(item_doc, "custom_pack_qty", None)
 				):
@@ -18977,29 +19061,36 @@ def import_catalog_csv_products(
 					if pack_from_name > 1:
 						item_doc.custom_pack_qty = pack_from_name
 				if (
-					row.get("pack_size") is not None
+					not skip_field("pack_size", is_existing=bool(existing))
+					and row.get("pack_size") is not None
 					and frappe.db.has_column("Item", "custom_pack_size")
 				):
 					item_doc.custom_pack_size = flt(row.get("pack_size"))
 				unit_val = cstr(row.get("unit") or "").strip()
-				if unit_val and frappe.db.has_column("Item", "custom_pack_unit"):
+				if (
+					not skip_field("unit", is_existing=bool(existing))
+					and unit_val
+					and frappe.db.has_column("Item", "custom_pack_unit")
+				):
 					item_doc.custom_pack_unit = unit_val
 
 			# Defer remote images until after insert/save so we can materialize
 			# a local 256×256 thumb (same as Product Manager). Broken links
 			# fall back to the remote URL + a warning — never abort the row.
-			pending_image_url = cstr(row.get("image_url") or "").strip()
-			if pending_image_url and _should_apply_catalog_image(
-				item_doc.image, pending_image_url, image_mode
-			):
-				if not _is_remote_image_url(pending_image_url) and not pending_image_url.startswith(
-					"data:image/"
+			pending_image_url = ""
+			if not skip_field("image_url", is_existing=bool(existing)):
+				pending_image_url = cstr(row.get("image_url") or "").strip()
+				if pending_image_url and _should_apply_catalog_image(
+					item_doc.image, pending_image_url, image_mode
 				):
-					# Local /files/ path or relative — set directly on the doc.
-					item_doc.image = pending_image_url
+					if not _is_remote_image_url(pending_image_url) and not pending_image_url.startswith(
+						"data:image/"
+					):
+						# Local /files/ path or relative — set directly on the doc.
+						item_doc.image = pending_image_url
+						pending_image_url = ""
+				else:
 					pending_image_url = ""
-			else:
-				pending_image_url = ""
 
 			if existing:
 				item_doc.save(ignore_permissions=True)
@@ -19033,7 +19124,7 @@ def import_catalog_csv_products(
 						}
 					)
 
-			if barcode:
+			if barcode and not skip_field("barcode", is_existing=bool(existing)):
 				existing_same = frappe.db.exists(
 					"Item Barcode", {"parent": item_doc.item_code, "barcode": barcode}
 				)
@@ -19067,9 +19158,15 @@ def import_catalog_csv_products(
 			# Primary catalog / POS price:
 			# - airtable: Efectivo (cash_price) → price_list (+ cash_price_list)
 			# - sistem / mingsheng / custom: price column → price_list (+ optional transfer list)
+			skip_price = skip_field("price", is_existing=bool(existing))
+			skip_cash = skip_field("cash_price", is_existing=bool(existing))
 			if source == "airtable":
 				# Transferencia only lands on the payment-method list.
-				if transfer_price_list and flt(row.get("price")) > 0:
+				if (
+					not skip_price
+					and transfer_price_list
+					and flt(row.get("price")) > 0
+				):
 					try:
 						if _upsert_item_price(item_doc.item_code, transfer_price_list, row["price"]):
 							report["price_updates"] += 1
@@ -19095,7 +19192,7 @@ def import_catalog_csv_products(
 				cash_targets = [price_list]
 				if cash_price_list and cash_price_list != price_list:
 					cash_targets.append(cash_price_list)
-				if flt(row.get("cash_price")) > 0:
+				if not skip_cash and flt(row.get("cash_price")) > 0:
 					for target_list in cash_targets:
 						try:
 							if _upsert_item_price(item_doc.item_code, target_list, row["cash_price"]):
@@ -19127,7 +19224,7 @@ def import_catalog_csv_products(
 				):
 					price_targets.append(transfer_price_list)
 
-				if flt(row.get("price")) > 0:
+				if not skip_price and flt(row.get("price")) > 0:
 					for target_list in price_targets:
 						try:
 							if _upsert_item_price(item_doc.item_code, target_list, row["price"]):
@@ -19152,7 +19249,7 @@ def import_catalog_csv_products(
 							report["review_created"] += 1
 
 				write_cash = source == "custom" and resolved_map.get("cash_price")
-				if write_cash and flt(row.get("cash_price")) > 0:
+				if not skip_cash and write_cash and flt(row.get("cash_price")) > 0:
 					try:
 						if _upsert_item_price(item_doc.item_code, cash_price_list, row["cash_price"]):
 							report["price_updates"] += 1
@@ -19174,7 +19271,8 @@ def import_catalog_csv_products(
 
 			# Buying / cost price (custom + Migrar/sistem export round-trip → Standard Buying).
 			if (
-				source in ("custom", "sistem")
+				not skip_field("cost_price", is_existing=bool(existing))
+				and source in ("custom", "sistem")
 				and resolved_map.get("cost_price")
 				and flt(row.get("cost_price")) > 0
 			):
@@ -19194,7 +19292,11 @@ def import_catalog_csv_products(
 					)
 
 			# Tags (pipe or comma separated) — custom + Migrar/sistem export round-trip.
-			if source in ("custom", "sistem") and resolved_map.get("tags"):
+			if (
+				not skip_field("tags", is_existing=bool(existing))
+				and source in ("custom", "sistem")
+				and resolved_map.get("tags")
+			):
 				try:
 					from erpnext.erpnext_integrations.ecommerce_api.tags_api import set_tags_for_doc
 
@@ -19214,8 +19316,13 @@ def import_catalog_csv_products(
 					)
 
 			# Airtable Oferta (+ Cantidad) / custom offer_rate → Pricing Rule (Rate).
-			if import_promotions and (
-				source == "airtable" or (source == "custom" and resolved_map.get("offer_rate"))
+			if (
+				import_promotions
+				and not skip_field("offer_rate", is_existing=bool(existing))
+				and (
+					source == "airtable"
+					or (source == "custom" and resolved_map.get("offer_rate"))
+				)
 			):
 				try:
 					# Efectivo (cash_price) is the unit list Airtable compares Oferta to;
