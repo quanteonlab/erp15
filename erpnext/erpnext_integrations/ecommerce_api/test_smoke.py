@@ -2187,6 +2187,8 @@ def suite_5_9_master_data():
 
     def check_create_guest_preorder_pickup_window():
         """Staff «viene a retirar»: create stamps pickup mode + 30-min window tag."""
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
         so_name = None
         try:
             api.ensure_guest_preorder_fulfillment_fields()
@@ -2204,6 +2206,22 @@ def suite_5_9_master_data():
             detail = api.get_guest_preorder(so_name)
             assert detail.get("fulfillment_mode") == "customer_pickup", detail
             assert detail.get("pickup_window") == "14:30-15:00", detail
+            # Armado sheet + list must surface retiro how (not blank / route).
+            sheet = oka.get_armado_order(so_name)
+            order = (sheet or {}).get("order") or sheet or {}
+            assert order.get("fulfillment_mode") == "customer_pickup", order
+            assert order.get("pickup_window") == "14:30-15:00", order
+            due = str(order.get("delivery_date") or detail.get("delivery_date") or "")[:10]
+            listed = oka.list_armado_orders(
+                delivery_date=due or "all", limit=120, include_completed=1
+            )
+            hit = next(
+                (r for r in (listed.get("orders") or []) if r.get("name") == so_name),
+                None,
+            )
+            assert hit, f"pickup SO missing from armado list due={due!r}"
+            assert hit.get("fulfillment_mode") == "customer_pickup", hit
+            assert hit.get("pickup_window") == "14:30-15:00", hit
             # Missing window must throw controlled (not TypeError).
             threw = False
             try:
@@ -2223,6 +2241,196 @@ def suite_5_9_master_data():
                     frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
                 except Exception:
                     pass
+            frappe.db.commit()
+
+    def check_armado_handoff_loaded_picked():
+        """Listos checkbox: pack-ready → Delivery (loaded|picked); dirty kind controlled."""
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+        frappe.set_user("Administrator")
+        stock = frappe.get_all(
+            "Item",
+            filters={"disabled": 0, "is_stock_item": 1},
+            fields=["item_code"],
+            limit=1,
+        )
+        assert stock, "need a stock item"
+        so_route = None
+        so_pick = None
+
+        def _pack_confirm(so_name):
+            api.set_guest_preorder_status(so_name, "Orden")
+            sheet = oka.get_armado_order(so_name)
+            rows = (sheet.get("order") or {}).get("items") or []
+            assert rows, sheet
+            packed = {rows[0]["line_key"]: True}
+            items = [
+                {
+                    "item_code": r["item_code"],
+                    "qty": r.get("qty") or 1,
+                    "rate": r.get("rate") or 10,
+                }
+                for r in rows
+            ]
+            extra = {r["line_key"]: True for r in rows[1:]}
+            packed.update(extra)
+            oka.update_armado_items(
+                preorder_name=so_name,
+                items=items,
+                packed=packed,
+                box_count=1,
+            )
+            confirmed = oka.confirm_armado(
+                preorder_name=so_name, packed=packed, box_count=1
+            )
+            assert confirmed.get("ok"), confirmed
+
+        def _drop(name):
+            if not name or not frappe.db.exists("Sales Order", name):
+                return
+            try:
+                doc = frappe.get_doc("Sales Order", name)
+                if cint(doc.docstatus) == 1:
+                    doc.cancel()
+                frappe.delete_doc("Sales Order", name, ignore_permissions=True, force=True)
+            except Exception:
+                pass
+
+        try:
+            out = api.create_guest_preorder(
+                items=[{"item_code": stock[0].item_code, "qty": 1, "rate": 10}],
+                guest_name="Smoke Handoff Load",
+                guest_notes="handoff loaded",
+            )
+            so_route = out.get("preorder_name") or out.get("name")
+            assert so_route, out
+            _pack_confirm(so_route)
+            marked = oka.mark_armado_handoff(preorder_name=so_route, kind="loaded")
+            assert marked.get("ok"), marked
+            order = marked.get("order") or {}
+            assert order.get("display_status") == "Delivery (loaded)", order.get("display_status")
+            assert (order.get("handoff") or {}).get("kind") == "loaded", order.get("handoff")
+            detail = api.get_guest_preorder(so_route)
+            assert detail.get("display_status") == "Delivery (loaded)", detail.get("display_status")
+            threw = False
+            try:
+                oka.mark_armado_handoff(preorder_name=so_route, kind=None)
+            except Exception:
+                threw = True
+            assert threw, "null handoff kind must fail"
+            out_p = api.create_guest_preorder(
+                items=[{"item_code": stock[0].item_code, "qty": 1, "rate": 10}],
+                guest_name="Smoke Handoff Pick",
+                guest_notes="handoff picked",
+                fulfillment_mode="customer_pickup",
+                pickup_window_start="10:00",
+            )
+            so_pick = out_p.get("preorder_name") or out_p.get("name")
+            assert so_pick, out_p
+            _pack_confirm(so_pick)
+            marked_p = oka.mark_armado_handoff(preorder_name=so_pick, kind="picked")
+            od_p = marked_p.get("order") or {}
+            assert od_p.get("display_status") == "Delivery (picked)", od_p.get("display_status")
+            assert (od_p.get("handoff") or {}).get("kind") == "picked", od_p.get("handoff")
+            cleared = oka.clear_armado_handoff(preorder_name=so_pick)
+            co = cleared.get("order") or {}
+            assert not (co.get("handoff") or {}).get("kind"), co.get("handoff")
+        finally:
+            _drop(so_route)
+            _drop(so_pick)
+            frappe.db.commit()
+
+    def check_record_pickup_pod():
+        """Retiro PoD: recipient+signature, then Delivery (picked) + pod on Pedidos."""
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+        frappe.set_user("Administrator")
+        stock = frappe.get_all(
+            "Item",
+            filters={"disabled": 0, "is_stock_item": 1},
+            fields=["item_code"],
+            limit=1,
+        )
+        assert stock, "need a stock item"
+        so_name = None
+        sig = (
+            "data:image/png;base64,"
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwADhAGAhVMF/QAAAABJRU5ErkJggg=="
+        )
+
+        def _pack_confirm(name):
+            api.set_guest_preorder_status(name, "Orden")
+            sheet = oka.get_armado_order(name)
+            rows = (sheet.get("order") or {}).get("items") or []
+            assert rows, sheet
+            packed = {r["line_key"]: True for r in rows}
+            items = [
+                {
+                    "item_code": r["item_code"],
+                    "qty": r.get("qty") or 1,
+                    "rate": r.get("rate") or 10,
+                }
+                for r in rows
+            ]
+            oka.update_armado_items(
+                preorder_name=name, items=items, packed=packed, box_count=1
+            )
+            confirmed = oka.confirm_armado(
+                preorder_name=name, packed=packed, box_count=1
+            )
+            assert confirmed.get("ok"), confirmed
+
+        def _drop(name):
+            if not name or not frappe.db.exists("Sales Order", name):
+                return
+            try:
+                doc = frappe.get_doc("Sales Order", name)
+                if cint(doc.docstatus) == 1:
+                    doc.cancel()
+                frappe.delete_doc("Sales Order", name, ignore_permissions=True, force=True)
+            except Exception:
+                pass
+
+        try:
+            out = api.create_guest_preorder(
+                items=[{"item_code": stock[0].item_code, "qty": 1, "rate": 10}],
+                guest_name="Smoke Pickup PoD",
+                guest_notes="pickup pod",
+                fulfillment_mode="customer_pickup",
+                pickup_window_start="11:00",
+            )
+            so_name = out.get("preorder_name") or out.get("name")
+            assert so_name, out
+            _pack_confirm(so_name)
+            lines = oka.get_delivery_check_items(sales_order=so_name)
+            assert lines.get("ok"), lines
+            assert (lines.get("cajas") or [{}])[0].get("items"), lines
+            threw = False
+            try:
+                oka.record_pickup_pod(preorder_name=so_name, outcome="Delivered")
+            except Exception:
+                threw = True
+            assert threw, "pickup PoD without recipient must fail"
+            res = oka.record_pickup_pod(
+                preorder_name=so_name,
+                outcome="Delivered",
+                recipient_name="Ana Test",
+                recipient_id_number="30111222",
+                signature_base64=sig,
+            )
+            assert res.get("ok"), res
+            order = res.get("order") or {}
+            assert order.get("display_status") == "Delivery (picked)", order.get("display_status")
+            pod = res.get("pod") or order.get("pod") or {}
+            assert pod.get("recipient_name") == "Ana Test", pod
+            assert pod.get("outcome") == "Delivered", pod
+            detail = api.get_guest_preorder(so_name)
+            assert detail.get("display_status") == "Delivery (picked)", detail.get("display_status")
+            dpod = detail.get("pod") or {}
+            assert dpod.get("recipient_name") == "Ana Test", dpod
+            assert dpod.get("recipient_id_number") == "30111222", dpod
+        finally:
+            _drop(so_name)
             frappe.db.commit()
 
     def check_orden_planner_remito_and_address_gate():
@@ -2509,6 +2717,8 @@ def suite_5_9_master_data():
     )
     _run("5.9.17b Delivery MAT gate + #parcial/#devolucion", check_delivery_mat_gate_and_outcome_tags, "S2")
     _run("5.9.17d create guest preorder with pickup window", check_create_guest_preorder_pickup_window, "S2")
+    _run("5.9.17e armado handoff loaded/picked facets", check_armado_handoff_loaded_picked, "S2")
+    _run("5.9.17f pickup PoD then Delivery (picked)", check_record_pickup_pod, "S2")
     _run("5.9.18 RM zona = TMS zones + custom_zone", check_crm_rm_zone_options, "S3")
     _run(
         "5.9.18b search_customers assigned scope no leak",
@@ -3840,7 +4050,10 @@ def check_return_capture_registry():
 # ── Suite 5.12 — Preventa / staff / devices / floors / print / TMS ────────────
 
 def smoke_custom_login_username():
-    """Empleados USUARIO (LOGIN) handle must resolve + authenticate (not only email)."""
+    """Empleados USUARIO (LOGIN) handle must resolve + authenticate (not only email).
+
+    Once a User is assigned, both the login email and the custom handle work.
+    """
     from erpnext.erpnext_integrations.ecommerce_api import employee_api as ea
     from frappe.core.doctype.user.user import User
     from frappe.utils.password import update_password as _update_password
@@ -3848,6 +4061,8 @@ def smoke_custom_login_username():
     handle = f"u{frappe.generate_hash(length=8)}"
     pwd = "SmokeUser1!"
     user_id = f"smoke.handle.{handle}@employees.local"
+    emp_name = None
+    minted_user = None
     prev_in_test = getattr(frappe.flags, "in_test", False)
     try:
         # User.insert enqueues contact jobs; keep this check runnable without Redis queue.
@@ -3878,11 +4093,67 @@ def smoke_custom_login_username():
         lookup = ea.check_staff_login(username=handle)
         assert cint(lookup.get("exists_username")) == 1, lookup
         assert lookup.get("user") == user_id, lookup
+        by_email = ea.check_staff_login(email=user_id)
+        assert cint(by_email.get("exists_email")) == 1, by_email
+        assert by_email.get("user") == user_id, by_email
 
         found = User.find_by_credentials(handle, pwd, validate_password=True)
         assert found and found.get("name") == user_id and found.get("is_authenticated"), found
+        found_email = User.find_by_credentials(user_id, pwd, validate_password=True)
+        assert (
+            found_email
+            and found_email.get("name") == user_id
+            and found_email.get("is_authenticated")
+        ), found_email
+
+        # create_employee_user: EMAIL field may be the handle (no @); mint email + keep username.
+        emp_handle = f"{handle}b"
+        saved = ea.save_employee(
+            None,
+            {
+                "employee_name": f"Smoke Login {handle}",
+                "status": "Active",
+                "prefered_email": handle,
+                "username": emp_handle,
+            },
+        )
+        emp_name = (saved.get("employee") or {}).get("name")
+        assert emp_name, saved
+        created = ea.create_employee_user(
+            emp_name,
+            email=handle,
+            username=emp_handle,
+            password=pwd,
+        )
+        minted_user = created.get("user_id")
+        assert created.get("username") == emp_handle, created
+        assert created.get("email") and "@" in created["email"], created
+        by_e = ea.check_staff_login(email=created["email"])
+        assert by_e.get("user") == minted_user, by_e
+        by_u = ea.check_staff_login(username=emp_handle)
+        assert by_u.get("user") == minted_user, by_u
+        reset = ea.reset_employee_user_password(emp_name, password=pwd)
+        assert reset.get("username") == emp_handle, reset
+        assert reset.get("email") == created["email"], reset
+        found_mint_u = User.find_by_credentials(emp_handle, pwd, validate_password=True)
+        assert (
+            found_mint_u
+            and found_mint_u.get("name") == minted_user
+            and found_mint_u.get("is_authenticated")
+        ), found_mint_u
+        found_mint_e = User.find_by_credentials(created["email"], pwd, validate_password=True)
+        assert (
+            found_mint_e
+            and found_mint_e.get("name") == minted_user
+            and found_mint_e.get("is_authenticated")
+        ), found_mint_e
     finally:
         frappe.flags.in_test = prev_in_test
+        if emp_name and frappe.db.exists("Employee", emp_name):
+            frappe.db.set_value("Employee", emp_name, "user_id", None)
+            frappe.delete_doc("Employee", emp_name, ignore_permissions=True, force=1)
+        if minted_user and frappe.db.exists("User", minted_user):
+            frappe.delete_doc("User", minted_user, ignore_permissions=True, force=1)
         if frappe.db.exists("User", user_id):
             frappe.delete_doc("User", user_id, ignore_permissions=True, force=1)
         frappe.db.commit()

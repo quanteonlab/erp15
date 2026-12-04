@@ -1364,7 +1364,10 @@ def save_employee(name=None, data=None):
 				doc.set(key, data[key])
 		if "ctc" in data:
 			doc.ctc = flt(data.get("ctc"))
-		email_in = (data.get("prefered_email") or data.get("company_email") or "").strip()
+		raw_email = (data.get("prefered_email") or data.get("company_email") or "").strip()
+		email_in, handle = _coerce_staff_login_fields(raw_email, data.get("username"))
+		if handle and not cstr(data.get("username") or "").strip():
+			data["username"] = handle
 		if email_in:
 			_sync_employee_login_email(doc, email_in)
 		doc.insert(ignore_permissions=True)
@@ -1381,11 +1384,14 @@ def save_employee(name=None, data=None):
 		email_keys = {"company_email", "prefered_email"}
 		email_in = None
 		if "prefered_email" in data or "company_email" in data:
-			email_in = (
+			raw_email = (
 				data.get("prefered_email")
 				if data.get("prefered_email") not in (None, "")
 				else data.get("company_email")
 			)
+			email_in, handle = _coerce_staff_login_fields(raw_email, data.get("username"))
+			if handle and not cstr(data.get("username") or "").strip():
+				data["username"] = handle
 			if email_in not in (None, ""):
 				changes.extend(_sync_employee_login_email(doc, str(email_in)))
 		for key in tracked:
@@ -1650,6 +1656,21 @@ def _ensure_username_login_enabled() -> dict:
 	return {"ok": True, "changed": True}
 
 
+def _coerce_staff_login_fields(email=None, username=None) -> tuple[str, str]:
+	"""If EMAIL was filled with a login handle (no @), treat it as username.
+
+	Empleados UI often gets the employee code pasted into EMAIL; that is not a
+	Frappe login email (User.name). Custom handles live on User.username.
+	"""
+	email_s = cstr(email or "").strip()
+	user_s = cstr(username or "").strip()
+	if email_s and "@" not in email_s:
+		if not user_s:
+			user_s = email_s
+		email_s = ""
+	return email_s, user_s
+
+
 def _normalize_login_username(raw) -> str:
 	"""Custom login handle (employee code / username). Blank → login via email only."""
 	import re
@@ -1832,7 +1853,10 @@ def create_employee_user(employee, email=None, roles=None, password=None, userna
 	if emp.user_id and frappe.db.exists("User", emp.user_id):
 		frappe.throw(_("Employee already has user {0}").format(emp.user_id))
 
-	requested_email = (email or emp.prefered_email or emp.company_email or emp.personal_email or "").strip()
+	raw_email = (email or emp.prefered_email or emp.company_email or emp.personal_email or "").strip()
+	requested_email, handle = _coerce_staff_login_fields(raw_email, wanted_username or username)
+	if handle and not wanted_username:
+		wanted_username = _normalize_login_username(handle)
 	linked_existing = False
 	user_name = None
 
@@ -1853,7 +1877,8 @@ def create_employee_user(employee, email=None, roles=None, password=None, userna
 		requested_email, emp.employee_name or emp.name
 	)
 	emp.prefered_contact_email = "Company Email"
-	emp.company_email = emp.company_email or login_email
+	if not emp.company_email or "@" not in cstr(emp.company_email):
+		emp.company_email = login_email
 	emp.prefered_email = login_email
 	emp.save(ignore_permissions=True)
 
@@ -1937,6 +1962,7 @@ def reset_employee_user_password(employee, password=None):
 		"ok": True,
 		"user_id": user.name,
 		"email": user.email,
+		"username": frappe.db.get_value("User", user.name, "username") or None,
 		"password": password,
 		"password_was_set": chosen is not None,
 	}

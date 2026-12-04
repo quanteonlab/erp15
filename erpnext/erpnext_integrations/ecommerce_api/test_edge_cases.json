@@ -10950,6 +10950,120 @@
       "expect": "ok"
     },
     {
+      "id": "get_armado_order_pickup_how_fields",
+      "source": "regression",
+      "bug": "get_armado_order for customer_pickup must return fulfillment_mode + pickup_window so Armado/Empaque replace Patente with retiro how",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.get_armado_order",
+      "args": {
+        "preorder_name": "SAL-ORD-2026-01208"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "list_armado_orders_includes_pickup_fields",
+      "source": "regression",
+      "bug": "list_armado_orders must stamp fulfillment_mode/pickup_window for retiro chips (never crash when custom columns missing)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.list_armado_orders",
+      "args": {
+        "delivery_date": "all",
+        "limit": 20,
+        "include_completed": "1"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "mark_armado_handoff_null_kind",
+      "source": "regression",
+      "bug": "mark_armado_handoff null kind must controlled-fail (not TypeError/500)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.mark_armado_handoff",
+      "args": {
+        "preorder_name": null,
+        "kind": null,
+        "pin": null
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "mark_armado_handoff_dirty_kind",
+      "source": "regression",
+      "bug": "mark_armado_handoff kind=null string / garbage must controlled-fail",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.mark_armado_handoff",
+      "args": {
+        "preorder_name": "",
+        "kind": "null",
+        "pin": ""
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "clear_armado_handoff_null_name",
+      "source": "regression",
+      "bug": "clear_armado_handoff null name must not 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.clear_armado_handoff",
+      "args": {
+        "preorder_name": null,
+        "pin": null
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "record_pickup_pod_null_name",
+      "source": "regression",
+      "bug": "record_pickup_pod null order must controlled-fail (not TypeError/500)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.record_pickup_pod",
+      "args": {
+        "preorder_name": null,
+        "outcome": null,
+        "recipient_name": null,
+        "recipient_id_number": null,
+        "signature_base64": null,
+        "credit_items": null,
+        "payments": null
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "record_pickup_pod_dirty_outcome",
+      "source": "regression",
+      "bug": "record_pickup_pod empty/garbage outcome must controlled-fail",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.record_pickup_pod",
+      "args": {
+        "preorder_name": "",
+        "outcome": "null",
+        "recipient_name": "",
+        "recipient_id_number": "undefined",
+        "photos_base64": "null"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "get_delivery_check_items_so_null",
+      "source": "regression",
+      "bug": "get_delivery_check_items with null DN+SO must controlled-fail",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.get_delivery_check_items",
+      "args": {
+        "delivery_note": null,
+        "sales_order": null
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "save_employee_email_is_login_handle_ok",
+      "source": "regression",
+      "bug": "save_employee with prefered_email=employee code (no @) must not throw Invalid email — treat as username",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.save_employee",
+      "args": {
+        "name": null,
+        "data": {
+          "employee_name": "Edge Handle As Email Emp",
+          "status": "Active",
+          "prefered_email": "33909495",
+          "username": "33909495"
+        }
+      },
+      "expect": "ok"
+    },
+    {
       "id": "update_guest_preorder_logistics_pickup_no_wh_safe",
       "source": "regression",
       "bug": "logistics re-stamp customer_pickup without warehouse must not throw location-required (staff create before depósito)",

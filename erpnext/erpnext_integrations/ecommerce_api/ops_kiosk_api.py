@@ -204,6 +204,72 @@ def _empty_armado_progress() -> dict:
 	return {"lines": {}, "boxes": {"count": 0, "by": "", "at": ""}, "events": []}
 
 
+def _handoff_public(progress: dict | None) -> dict | None:
+	h = (progress or {}).get("handoff") if isinstance(progress, dict) else None
+	if not isinstance(h, dict):
+		return None
+	from erpnext.erpnext_integrations.ecommerce_api.api import _normalize_handoff_kind
+
+	kind = _normalize_handoff_kind(h.get("kind"))
+	if not kind:
+		return None
+	return {
+		"kind": kind,
+		"at": cstr(h.get("at") or "").strip() or None,
+		"by": cstr(h.get("by") or "").strip() or None,
+	}
+
+
+def _blankish(raw) -> bool:
+	s = cstr(raw or "").strip().lower()
+	return s in ("", "null", "undefined", "none")
+
+
+def _pod_public(progress: dict | None) -> dict | None:
+	"""Warehouse pickup PoD (same fields Pedidos shows for route delivery)."""
+	p = (progress or {}).get("pod") if isinstance(progress, dict) else None
+	if not isinstance(p, dict):
+		return None
+	outcome = cstr(p.get("outcome") or "").strip()
+	if outcome not in ("Delivered", "Partial"):
+		return None
+	photos = p.get("photo_urls") if isinstance(p.get("photo_urls"), list) else []
+	payments = p.get("payments") if isinstance(p.get("payments"), list) else []
+	return {
+		"recipient_name": cstr(p.get("recipient_name") or "").strip() or None,
+		"recipient_id_number": cstr(p.get("recipient_id_number") or "").strip() or None,
+		"signature": cstr(p.get("signature") or "").strip() or None,
+		"notes": cstr(p.get("notes") or "").strip() or None,
+		"captured_at": cstr(p.get("captured_at") or "").strip() or None,
+		"outcome": outcome,
+		"photo_urls": [cstr(u).strip() for u in photos if cstr(u).strip()][:12],
+		"amount_collected": flt(p.get("amount_collected") or 0) or None,
+		"payment_method": cstr(p.get("payment_method") or "").strip() or None,
+		"payments": payments,
+		"credit_note": cstr(p.get("credit_note") or "").strip() or None,
+		"via": cstr(p.get("via") or "pickup").strip() or "pickup",
+	}
+
+
+def _apply_handoff_list_facet(order: dict) -> None:
+	"""Stamp Delivery (loaded|picked) on list rows when the handoff is set."""
+	if not isinstance(order, dict):
+		return
+	h = order.get("handoff") if isinstance(order.get("handoff"), dict) else None
+	kind = cstr((h or {}).get("kind") or order.get("handoff_kind") or "").strip().lower()
+	if kind not in ("loaded", "picked"):
+		return
+	disp = cstr(order.get("display_status") or order.get("status") or "")
+	if not (disp.startswith("Delivery") or disp in ("En Delivery", "Preparado")):
+		return
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		DELIVERY_LOADED_LABEL,
+		DELIVERY_PICKED_LABEL,
+	)
+
+	order["display_status"] = DELIVERY_LOADED_LABEL if kind == "loaded" else DELIVERY_PICKED_LABEL
+
+
 def _clear_armado_progress(so_name: str) -> bool:
 	"""Wipe pack progress when Pedidos explicitly reverts Armado/Preparado → Orden.
 
@@ -242,6 +308,12 @@ def _load_armado_progress(so_name: str) -> dict:
 	base["amended_after_pack"] = 1 if cint(data.get("amended_after_pack")) else 0
 	base["remito_desynced"] = 1 if cint(data.get("remito_desynced")) else 0
 	base["awaiting_rearm"] = 1 if cint(data.get("awaiting_rearm")) else 0
+	h = data.get("handoff") if isinstance(data.get("handoff"), dict) else None
+	if h:
+		base["handoff"] = h
+	pod = data.get("pod") if isinstance(data.get("pod"), dict) else None
+	if pod:
+		base["pod"] = pod
 	base["lines"] = lines
 	base["boxes"] = {
 		"count": cint(boxes.get("count")),
@@ -1402,6 +1474,7 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 		if last_saved_by and last_saved_by not in seen_workers:
 			armado_workers.append(last_saved_by)
 	admin_max = 1 if isinstance(progress, dict) and cint(progress.get("admin_max_revised")) else 0
+	handoff = _handoff_public(progress)
 	fp_changed = 1 if _armado_changed_since_save(item_rows, progress) else 0
 	return {
 		"packed": packed,
@@ -1427,6 +1500,8 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 		}
 		if last_event
 		else None,
+		"handoff": handoff,
+		"pod": _pod_public(progress),
 	}
 
 
@@ -1479,6 +1554,18 @@ def _attach_armado_progress_summaries(orders: list, *, reopen_changed_completed:
 		order["items_count"] = summary["item_count"]
 		order["qty_total"] = summary["qty_total"]
 		order["progress_summary"] = summary
+		h = summary.get("handoff") if isinstance(summary.get("handoff"), dict) else None
+		if h:
+			order["handoff"] = h
+			order["handoff_kind"] = h.get("kind")
+			order["handoff_at"] = h.get("at")
+			order["handoff_by"] = h.get("by")
+			_apply_handoff_list_facet(order)
+		pod = summary.get("pod") if isinstance(summary.get("pod"), dict) else None
+		if pod and not (isinstance(order.get("pod"), dict) and order["pod"].get("outcome")):
+			order["pod"] = pod
+			if not order.get("delivery_at"):
+				order["delivery_at"] = pod.get("captured_at")
 
 
 def _attach_armado_list_progress(orders: list) -> None:
@@ -1531,6 +1618,18 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 	detail["armado_write_locked"] = 1 if _armado_trip_in_route(so.name) else 0
 	disp = _display_status(so)
 	detail["display_status"] = disp
+	h = _handoff_public(progress)
+	if h:
+		detail["handoff"] = h
+		detail["handoff_kind"] = h.get("kind")
+		detail["handoff_at"] = h.get("at")
+		detail["handoff_by"] = h.get("by")
+		_apply_handoff_list_facet(detail)
+	pod = _pod_public(progress)
+	if pod:
+		detail["pod"] = pod
+		if not detail.get("delivery_at"):
+			detail["delivery_at"] = pod.get("captured_at")
 	apply_armado_changed_display(detail)
 	# Writable gate uses stored pipeline step (not Armado facets).
 	# Orden + Consulta writable (weigh before promote). Preparado / Delivery stay
@@ -1787,6 +1886,8 @@ def _armado_progress_public(so_name: str) -> dict | None:
 		"last_saved_at": summary.get("last_saved_at") or "",
 		"last_saved_by": summary.get("last_saved_by") or "",
 		"last_event": summary.get("last_event"),
+		"handoff": summary.get("handoff"),
+		"pod": summary.get("pod"),
 		"lines": out_lines,
 		"events": (progress.get("events") or [])[-ARMADO_PROGRESS_EVENT_CAP:],
 	}
@@ -1892,6 +1993,14 @@ def _append_changed_since_armado(out: list, *, due, tag_field) -> None:
 	]
 	if tag_field:
 		fields.append(tag_field)
+	if frappe.db.has_column("Sales Order", "custom_fulfillment_mode"):
+		fields.append("custom_fulfillment_mode")
+	if frappe.db.has_column("Sales Order", "custom_pickup_location"):
+		fields.append("custom_pickup_location")
+	if frappe.db.has_column("Sales Order", "custom_pickup_location_kind"):
+		fields.append("custom_pickup_location_kind")
+	if frappe.db.has_column("Sales Order", "custom_pickup_eta"):
+		fields.append("custom_pickup_eta")
 	added = 0
 	for row in schemas or []:
 		if added >= 80:
@@ -1922,29 +2031,46 @@ def _append_changed_since_armado(out: list, *, due, tag_field) -> None:
 		if not _armado_changed_since_save(items, progress):
 			continue
 		tag = str(so.get(tag_field) or "") if tag_field else ""
-		out.append(
-			{
-				"name": so.name,
-				"customer": so.customer,
-				"customer_name": so.customer_name or so.customer,
-				"delivery_date": str(so.delivery_date or ""),
-				"transaction_date": str(so.transaction_date or ""),
-				"grand_total": flt(so.grand_total),
-				"currency": so.currency,
-				"docstatus": cint(so.docstatus),
-				"status": so.status,
-				"display_status": disp,
-				"is_guest": "guest_preorder=1" in tag,
-				"ean13": armado_ean13_for_order(so.name),
-				"items_count": 0,
-				"qty_total": 0,
-				"completed": 0 if base == "Orden" else 1,
-				"modified": str(so.modified or ""),
-				"practice": 1 if "armado_practice:1" in tag else 0,
-			}
-		)
+		changed_row = {
+			"name": so.name,
+			"customer": so.customer,
+			"customer_name": so.customer_name or so.customer,
+			"delivery_date": str(so.delivery_date or ""),
+			"transaction_date": str(so.transaction_date or ""),
+			"grand_total": flt(so.grand_total),
+			"currency": so.currency,
+			"docstatus": cint(so.docstatus),
+			"status": so.status,
+			"display_status": disp,
+			"is_guest": "guest_preorder=1" in tag,
+			"ean13": armado_ean13_for_order(so.name),
+			"items_count": 0,
+			"qty_total": 0,
+			"completed": 0 if base == "Orden" else 1,
+			"modified": str(so.modified or ""),
+			"practice": 1 if "armado_practice:1" in tag else 0,
+		}
+		changed_row.update(_armado_list_pickup_fields(so))
+		out.append(changed_row)
 		seen.add(so.name)
 		added += 1
+
+
+def _armado_list_pickup_fields(so_or_dict) -> dict:
+	"""Fulfillment snapshot for Armado list rows (retiro chip vs patente)."""
+	from erpnext.erpnext_integrations.ecommerce_api.api import _pickup_location_fields
+
+	try:
+		return _pickup_location_fields(so_or_dict)
+	except Exception:
+		return {
+			"fulfillment_mode": "route",
+			"pickup_location": None,
+			"pickup_location_kind": None,
+			"pickup_eta": None,
+			"pickup_location_label": None,
+			"pickup_window": None,
+		}
 
 
 @frappe.whitelist(allow_guest=True)
@@ -1999,6 +2125,15 @@ def list_armado_orders(delivery_date=None, limit=80, include_completed=None):
 	]
 	if tag_field:
 		fields.append(tag_field)
+	# Customer-pickup snapshot for Armado list chips (retiro day/window vs patente).
+	if frappe.db.has_column("Sales Order", "custom_fulfillment_mode"):
+		fields.append("custom_fulfillment_mode")
+	if frappe.db.has_column("Sales Order", "custom_pickup_location"):
+		fields.append("custom_pickup_location")
+	if frappe.db.has_column("Sales Order", "custom_pickup_location_kind"):
+		fields.append("custom_pickup_location_kind")
+	if frappe.db.has_column("Sales Order", "custom_pickup_eta"):
+		fields.append("custom_pickup_eta")
 
 	rows = frappe.get_all(
 		"Sales Order",
@@ -2047,26 +2182,26 @@ def list_armado_orders(delivery_date=None, limit=80, include_completed=None):
 		tag = str(r.get(tag_field) or "") if tag_field else ""
 		is_guest = "guest_preorder=1" in tag
 		ean13 = armado_ean13_for_order(r.name)
-		out.append(
-			{
-				"name": r.name,
-				"customer": r.customer,
-				"customer_name": r.customer_name or r.customer,
-				"delivery_date": str(r.delivery_date or ""),
-				"transaction_date": str(r.transaction_date or ""),
-				"grand_total": flt(r.grand_total),
-				"currency": r.currency,
-				"docstatus": cint(r.docstatus),
-				"status": r.status,
-				"display_status": disp,
-				"is_guest": is_guest,
-				"ean13": ean13,
-				"items_count": 0,
-				"qty_total": 0,
-				"completed": 0,
-				"practice": 1 if "armado_practice:1" in tag else 0,
-			}
-		)
+		row = {
+			"name": r.name,
+			"customer": r.customer,
+			"customer_name": r.customer_name or r.customer,
+			"delivery_date": str(r.delivery_date or ""),
+			"transaction_date": str(r.transaction_date or ""),
+			"grand_total": flt(r.grand_total),
+			"currency": r.currency,
+			"docstatus": cint(r.docstatus),
+			"status": r.status,
+			"display_status": disp,
+			"is_guest": is_guest,
+			"ean13": ean13,
+			"items_count": 0,
+			"qty_total": 0,
+			"completed": 0,
+			"practice": 1 if "armado_practice:1" in tag else 0,
+		}
+		row.update(_armado_list_pickup_fields(r))
+		out.append(row)
 		if len(out) >= limit:
 			break
 
@@ -2100,27 +2235,27 @@ def list_armado_orders(delivery_date=None, limit=80, include_completed=None):
 			if base_disp not in ("Preparado", "Delivery"):
 				continue
 			tag = str(r.get(tag_field) or "") if tag_field else ""
-			out.append(
-				{
-					"name": r.name,
-					"customer": r.customer,
-					"customer_name": r.customer_name or r.customer,
-					"delivery_date": str(r.delivery_date or ""),
-					"transaction_date": str(r.transaction_date or ""),
-					"grand_total": flt(r.grand_total),
-					"currency": r.currency,
-					"docstatus": cint(r.docstatus),
-					"status": r.status,
-					"display_status": disp,
-					"is_guest": "guest_preorder=1" in tag,
-					"ean13": armado_ean13_for_order(r.name),
-					"items_count": 0,
-					"qty_total": 0,
-					"completed": 1,
-					"modified": str(getattr(r, "modified", "") or ""),
-					"practice": 1 if "armado_practice:1" in tag else 0,
-				}
-			)
+			row = {
+				"name": r.name,
+				"customer": r.customer,
+				"customer_name": r.customer_name or r.customer,
+				"delivery_date": str(r.delivery_date or ""),
+				"transaction_date": str(r.transaction_date or ""),
+				"grand_total": flt(r.grand_total),
+				"currency": r.currency,
+				"docstatus": cint(r.docstatus),
+				"status": r.status,
+				"display_status": disp,
+				"is_guest": "guest_preorder=1" in tag,
+				"ean13": armado_ean13_for_order(r.name),
+				"items_count": 0,
+				"qty_total": 0,
+				"completed": 1,
+				"modified": str(getattr(r, "modified", "") or ""),
+				"practice": 1 if "armado_practice:1" in tag else 0,
+			}
+			row.update(_armado_list_pickup_fields(r))
+			out.append(row)
 			if len(out) >= limit * 2:
 				break
 
@@ -2300,7 +2435,10 @@ def get_armado_order(preorder_name=None):
 
 	if not detail:
 		# Non-guest SO — serialize similarly
-		from erpnext.erpnext_integrations.ecommerce_api.api import _item_line_weight_fields
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			_item_line_weight_fields,
+			_pickup_location_fields,
+		)
 
 		detail = {
 			"name": so.name,
@@ -2331,6 +2469,13 @@ def get_armado_order(preorder_name=None):
 				for d in (so.items or [])
 			],
 		}
+		detail.update(_pickup_location_fields(so))
+	else:
+		# Guest path already serializes fulfillment; refresh from SO so Armado
+		# never falls through to Patente when pickup_window / mode is set.
+		from erpnext.erpnext_integrations.ecommerce_api.api import _pickup_location_fields
+
+		detail.update(_pickup_location_fields(so))
 
 	sku_to_loc, _unused = _floor_sku_locations(company=so.company)
 	codes = [
@@ -2385,17 +2530,23 @@ def _fill_armado_vehicle_suggestion(detail: dict, so) -> None:
 
 	Order: existing guest_vehicle / trip plate → SO tag → zone owning driver's
 	Vehicle. Display-only (no write); Guardar still persists via save_armado_vehicle.
+	Skipped for customer_pickup — Armado/Empaque show retiro day/window instead.
 	"""
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_guest_preorder_tag_text,
+		_is_customer_pickup,
+		_parse_remarks_tags,
+		_resolve_vehicle_ref,
+	)
+
+	if _is_customer_pickup(so) or _is_customer_pickup(detail):
+		return
+
 	if cstr(
 		detail.get("vehicle_plate") or detail.get("guest_vehicle") or detail.get("vehicle") or ""
 	).strip():
 		return
 
-	from erpnext.erpnext_integrations.ecommerce_api.api import (
-		_guest_preorder_tag_text,
-		_parse_remarks_tags,
-		_resolve_vehicle_ref,
-	)
 
 	tags = _parse_remarks_tags(_guest_preorder_tag_text(so))
 	gv = cstr(tags.get("guest_vehicle") or "").strip()
@@ -2949,6 +3100,430 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 	}
 
 
+def _normalize_armado_handoff_kind(raw) -> str | None:
+	from erpnext.erpnext_integrations.ecommerce_api.api import _normalize_handoff_kind
+
+	return _normalize_handoff_kind(raw)
+
+
+@frappe.whitelist(allow_guest=True)
+def mark_armado_handoff(preorder_name=None, kind=None, pin=None):
+	"""Stamp loaded/picked (who/when) and promote Preparado → Delivery.
+
+	``kind`` is coerced from fulfillment: customer_pickup → picked, else loaded.
+	Idempotent when the same handoff is already set.
+	"""
+	identity = _require_ops_operator(pin)
+	preorder_name = str(preorder_name or "").strip()
+	if (
+		not preorder_name
+		or preorder_name.lower() in ("null", "undefined", "none")
+		or not frappe.db.exists("Sales Order", preorder_name)
+	):
+		frappe.throw(_("Order not found"))
+
+	raw_kind = _normalize_armado_handoff_kind(kind)
+	if cstr(kind or "").strip().lower() in ("", "null", "undefined", "none") or raw_kind is None:
+		if cstr(kind or "").strip().lower() in ("", "null", "undefined", "none"):
+			frappe.throw(_("Handoff kind required"))
+		frappe.throw(_("Handoff kind must be loaded or picked"))
+
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		DELIVERY_LOADED_LABEL,
+		DELIVERY_PICKED_LABEL,
+		_display_status,
+		_guest_preorder_tag_fieldname,
+		_is_customer_pickup,
+		_is_guest_preorder_sales_order,
+		_pipeline_base_status,
+		_update_guest_preorder_tag,
+		set_guest_preorder_status,
+	)
+
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", preorder_name)
+	frappe.flags.ignore_permissions = False
+	if not _is_guest_preorder_sales_order(so):
+		frappe.throw(_("Only guest preorders can be marked in armado"))
+
+	disp = _display_status(so)
+	base = _pipeline_base_status(disp)
+	if base == "Completado":
+		frappe.throw(_("Cannot mark handoff when Completado"))
+
+	want = "picked" if _is_customer_pickup(so) else "loaded"
+	raw_kind = want
+
+	_armado_gate_ready(preorder_name)
+	progress = _load_armado_progress(preorder_name)
+	existing = _handoff_public(progress)
+	already = bool(existing and existing.get("kind") == raw_kind and base == "Delivery")
+	if not already:
+		progress["handoff"] = {
+			"kind": raw_kind,
+			"at": cstr(frappe.utils.now()),
+			"by": _operator_label(identity),
+		}
+		progress.setdefault("events", []).append(
+			_progress_event(
+				identity,
+				via="armado_handoff",
+				action="handoff",
+				item_codes=[],
+				detail=raw_kind,
+			)
+		)
+		_save_armado_progress(preorder_name, progress)
+		_update_guest_preorder_tag(so, "handoff", raw_kind)
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn:
+			frappe.db.set_value("Sales Order", so.name, tag_fn, getattr(so, tag_fn, None))
+		if base != "Delivery":
+			set_guest_preorder_status(
+				preorder_name,
+				"Delivery",
+				source="armado",
+				ensure_planner_remito=0,
+				allow_no_mat=1,
+			)
+		frappe.db.commit()
+
+	out = get_armado_order(preorder_name)
+	order = out.get("order") if isinstance(out, dict) else None
+	facet = DELIVERY_PICKED_LABEL if raw_kind == "picked" else DELIVERY_LOADED_LABEL
+	return {
+		"ok": True,
+		"already": 1 if already else 0,
+		"handoff": (order or {}).get("handoff") or progress.get("handoff"),
+		"display_status": (order or {}).get("display_status") or facet,
+		"order": order,
+	}
+
+
+def _coerce_json_list(raw, *, cap=80):
+	if isinstance(raw, str):
+		s = raw.strip()
+		if _blankish(s):
+			return []
+		try:
+			raw = frappe.parse_json(s)
+		except Exception:
+			return []
+	if isinstance(raw, dict):
+		raw = [raw]
+	if not isinstance(raw, (list, tuple)):
+		return []
+	out = []
+	for row in list(raw)[:cap]:
+		if isinstance(row, dict):
+			out.append(row)
+	return out
+
+
+def _coerce_data_url_list(raw, *, cap=8):
+	if isinstance(raw, str):
+		s = raw.strip()
+		if _blankish(s):
+			return []
+		try:
+			raw = frappe.parse_json(s)
+		except Exception:
+			return [s] if s.lower().startswith("data:") else []
+	if not isinstance(raw, (list, tuple)):
+		return []
+	out = []
+	for row in list(raw)[:cap]:
+		if isinstance(row, dict):
+			blob = row.get("data") or row.get("image") or row.get("base64")
+			if blob:
+				out.append(cstr(blob))
+		else:
+			s = cstr(row or "").strip()
+			if s and not _blankish(s):
+				out.append(s)
+	return out
+
+
+def _save_so_data_url(so_name: str, filename: str, data_url) -> str | None:
+	raw = cstr(data_url or "").strip()
+	if _blankish(raw):
+		return None
+	from frappe.utils.file_manager import save_file
+
+	payload = raw.split(",", 1)[1] if raw.lower().startswith("data:") and "," in raw else raw
+	file_doc = save_file(
+		filename,
+		payload,
+		"Sales Order",
+		so_name,
+		decode=True,
+		is_private=1,
+	)
+	return cstr(getattr(file_doc, "file_url", None) or "") or None
+
+
+@frappe.whitelist(allow_guest=True)
+def record_pickup_pod(
+	preorder_name=None,
+	outcome=None,
+	recipient_name=None,
+	recipient_id_number=None,
+	signature_base64=None,
+	notes=None,
+	pin=None,
+	credit_items=None,
+	payments=None,
+	amount_collected=None,
+	payment_method=None,
+	photos_base64=None,
+):
+	"""Warehouse retiro PoD — same recipient/signature rules as delivery, then picked handoff."""
+	identity = _require_ops_operator(pin)
+	preorder_name = "" if _blankish(preorder_name) else str(preorder_name or "").strip()
+	if not preorder_name or not frappe.db.exists("Sales Order", preorder_name):
+		frappe.throw(_("Order not found"))
+
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_is_customer_pickup,
+		_is_guest_preorder_sales_order,
+	)
+	from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+		_create_credit_note_for_items,
+		_load_tms_settings,
+		_mark_so_after_pod,
+		_normalize_delivery_payments,
+		_record_so_receive_payment,
+		_stamp_delivery_outcome_tags,
+	)
+	from frappe.utils import now_datetime
+
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", preorder_name)
+	frappe.flags.ignore_permissions = False
+	if not _is_guest_preorder_sales_order(so):
+		frappe.throw(_("Only guest preorders can be marked in armado"))
+	if not _is_customer_pickup(so):
+		frappe.throw(_("Pickup proof is only for customer pickup orders"))
+
+	outcome_raw = cstr(outcome or "").strip()
+	if _blankish(outcome_raw):
+		frappe.throw(_("Outcome required"))
+	if outcome_raw not in ("Delivered", "Partial"):
+		frappe.throw(_("Invalid outcome: {0}").format(outcome_raw))
+
+	who = cstr(recipient_name or "").strip()
+	dni = cstr(recipient_id_number or "").strip()
+	if _blankish(who):
+		who = ""
+	if _blankish(dni):
+		dni = ""
+	if not who or not dni:
+		frappe.throw(_("Recipient name and ID/DNI are required to complete a delivery."))
+
+	settings = _load_tms_settings()
+	signature_required = cstr(settings.get("require_signature") or "always") != "never"
+	sig_raw = "" if _blankish(signature_base64) else cstr(signature_base64 or "").strip()
+	if signature_required and not sig_raw:
+		frappe.throw(_("A signature is required to complete a delivery."))
+
+	note_text = "" if _blankish(notes) else cstr(notes or "").strip()
+	sig_url = None
+	if sig_raw:
+		try:
+			sig_url = _save_so_data_url(
+				preorder_name, f"pickup-pod-signature-{preorder_name}.png", sig_raw
+			)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "pickup pod signature")
+			if signature_required:
+				frappe.throw(_("A signature is required to complete a delivery."))
+
+	photo_urls = []
+	for i, raw_blob in enumerate(_coerce_data_url_list(photos_base64, cap=8)):
+		url = None
+		try:
+			url = _save_so_data_url(
+				preorder_name, f"pickup-pod-photo-{preorder_name}-{i + 1}.jpg", raw_blob
+			)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "pickup pod photo")
+		if url:
+			photo_urls.append(url)
+
+	credit_note = None
+	has_returns = False
+	shortfalls = _coerce_json_list(credit_items, cap=80)
+	clean_short = []
+	for raw in shortfalls:
+		code = cstr(raw.get("item_code") or "").strip()
+		qty = abs(flt(raw.get("qty")))
+		if not code or qty <= 0:
+			continue
+		clean_short.append(
+			{
+				"item_code": code,
+				"item_name": cstr(raw.get("item_name") or code),
+				"qty": qty,
+				"rate": flt(raw.get("rate") or 0),
+			}
+		)
+	if outcome_raw == "Partial" and clean_short:
+		has_returns = True
+		if settings.get("auto_credit_note_on_partial", True):
+			try:
+				cn = _create_credit_note_for_items(
+					customer=so.customer,
+					items=clean_short,
+					return_against=None,
+					reason=note_text[:200] or "Partial pickup shortfall",
+					reason_code="partial",
+				)
+				credit_note = (cn or {}).get("invoice_id")
+			except Exception:
+				frappe.log_error(frappe.get_traceback(), "pickup pod credit note")
+
+	pay_rows = _normalize_delivery_payments(
+		payments, amount_collected=amount_collected, payment_method=payment_method
+	)
+	collected = 0.0
+	pay_methods = []
+	for p in pay_rows:
+		amt = flt(p.get("amount") or 0)
+		if amt <= 0:
+			continue
+		collected += amt
+		pay_methods.append(cstr(p.get("method") or "Cash"))
+
+	captured_at = str(now_datetime())
+	progress = _load_armado_progress(preorder_name)
+	progress["pod"] = {
+		"outcome": outcome_raw,
+		"recipient_name": who,
+		"recipient_id_number": dni,
+		"signature": sig_url,
+		"notes": note_text or None,
+		"captured_at": captured_at,
+		"photo_urls": photo_urls,
+		"amount_collected": collected or None,
+		"payment_method": " + ".join(pay_methods) if pay_methods else None,
+		"payments": pay_rows,
+		"credit_note": credit_note,
+		"via": "pickup",
+		"by": _operator_label(identity),
+	}
+	progress.setdefault("events", []).append(
+		_progress_event(
+			identity,
+			via="armado_handoff",
+			action="pickup_pod",
+			item_codes=[r["item_code"] for r in clean_short[:12]],
+			detail=outcome_raw,
+		)
+	)
+	_save_armado_progress(preorder_name, progress)
+	frappe.db.commit()
+
+	# Handoff while still Preparado/Delivery — payments may later opt-in Completado.
+	handoff = mark_armado_handoff(preorder_name=preorder_name, kind="picked", pin=pin)
+
+	for p in pay_rows:
+		amt = flt(p.get("amount") or 0)
+		if amt <= 0:
+			continue
+		try:
+			_record_so_receive_payment(preorder_name, amt, p.get("method"))
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "pickup pod payment")
+
+	_stamp_delivery_outcome_tags(preorder_name, outcome_raw, has_returns=has_returns)
+	_mark_so_after_pod(preorder_name, outcome=outcome_raw, has_returns=has_returns)
+	frappe.db.commit()
+
+	out = get_armado_order(preorder_name)
+	order = out.get("order") if isinstance(out, dict) else None
+	return {
+		"ok": True,
+		"outcome": outcome_raw,
+		"credit_note": credit_note,
+		"pod": _pod_public(_load_armado_progress(preorder_name)),
+		"handoff": (handoff or {}).get("handoff") if isinstance(handoff, dict) else None,
+		"display_status": (order or {}).get("display_status")
+		or ((handoff or {}).get("display_status") if isinstance(handoff, dict) else None),
+		"order": order,
+	}
+
+
+@frappe.whitelist(allow_guest=True)
+def clear_armado_handoff(preorder_name=None, pin=None):
+	"""Clear loaded/picked stamp. Demotes Delivery → Preparado when the MAT has not left."""
+	identity = _require_ops_operator(pin)
+	preorder_name = str(preorder_name or "").strip()
+	if (
+		not preorder_name
+		or preorder_name.lower() in ("null", "undefined", "none")
+		or not frappe.db.exists("Sales Order", preorder_name)
+	):
+		frappe.throw(_("Order not found"))
+
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_display_status,
+		_guest_preorder_tag_fieldname,
+		_is_guest_preorder_sales_order,
+		_pipeline_base_status,
+		_update_guest_preorder_tag,
+		set_guest_preorder_status,
+	)
+
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", preorder_name)
+	frappe.flags.ignore_permissions = False
+	if not _is_guest_preorder_sales_order(so):
+		frappe.throw(_("Only guest preorders can be marked in armado"))
+
+	disp = _display_status(so)
+	base = _pipeline_base_status(disp)
+	if base == "Completado":
+		frappe.throw(_("Cannot clear handoff when Completado"))
+
+	_require_armado_not_in_route(preorder_name, identity)
+
+	progress = _load_armado_progress(preorder_name)
+	had = bool(_handoff_public(progress))
+	if had:
+		progress.pop("handoff", None)
+		progress.pop("pod", None)
+		progress.setdefault("events", []).append(
+			_progress_event(
+				identity,
+				via="armado_handoff",
+				action="handoff_clear",
+				item_codes=[],
+				detail="",
+			)
+		)
+		_save_armado_progress(preorder_name, progress)
+		_update_guest_preorder_tag(so, "handoff", None)
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn:
+			frappe.db.set_value("Sales Order", so.name, tag_fn, getattr(so, tag_fn, None))
+
+	if base == "Delivery":
+		set_guest_preorder_status(
+			preorder_name,
+			"Preparado",
+			source="armado",
+			ensure_planner_remito=0,
+		)
+	frappe.db.commit()
+	out = get_armado_order(preorder_name)
+	order = out.get("order") if isinstance(out, dict) else None
+	return {
+		"ok": True,
+		"cleared": 1 if had else 0,
+		"order": order,
+	}
+
+
 @frappe.whitelist(allow_guest=True)
 def archive_armado(preorder_name=None, pin=None):
 	"""Cancel/archive the current armado Sales Order. Requires company admin PIN.
@@ -3031,79 +3606,99 @@ def get_sku_locations(item_codes=None):
 	}
 
 
-@frappe.whitelist(allow_guest=True)
-def get_delivery_check_items(delivery_note=None):
-	"""Items for Entregas verification checklist, grouped as one 'caja' per DN (per cliente)."""
-	delivery_note = str(delivery_note or "").strip()
-	if (
-		not delivery_note
-		or delivery_note.lower() in ("null", "undefined", "none")
-		or not frappe.db.exists("Delivery Note", delivery_note)
-	):
-		frappe.throw(_("Delivery Note not found"))
-
+def _check_line_payload(d, *, sales_order=None) -> dict | None:
 	from erpnext.erpnext_integrations.ecommerce_api.api import _item_line_weight_fields
 	from erpnext.erpnext_integrations.ecommerce_api.weight_policy import line_weight_policy
 
-	frappe.flags.ignore_permissions = True
-	dn = frappe.get_doc("Delivery Note", delivery_note)
-	frappe.flags.ignore_permissions = False
+	code = cstr(getattr(d, "item_code", None) or "").strip()
+	if not code:
+		return None
+	qty = flt(d.qty)
+	rate = flt(getattr(d, "rate", None) or 0)
+	# Agreed line total: WEIGHT is rate×measured kg, never rate×units.
+	agreed = flt(line_weight_policy(d)["amount"])
+	weight = _item_line_weight_fields(
+		d.item_code,
+		line_uom=getattr(d, "uom", None),
+		line_weight_per_unit=getattr(d, "weight_per_unit", None),
+		line_total_weight=getattr(d, "total_weight", None),
+		line_qty=qty,
+	)
+	return {
+		"idx": cint(getattr(d, "idx", None) or 0),
+		"item_code": code,
+		"item_name": d.item_name,
+		"qty": qty,
+		"uom": d.uom,
+		"rate": rate,
+		"amount": agreed,
+		"total_weight": weight.get("total_weight"),
+		"weight_per_unit": weight.get("weight_per_unit"),
+		"is_weight_based": bool(weight.get("is_weight_based")),
+		"against_sales_order": getattr(d, "against_sales_order", None) or sales_order,
+	}
+
+
+def _delivery_check_payload(doc, *, caja_id: str, sales_order: str | None, delivery_note: str | None):
 	items = []
-	for d in dn.items or []:
-		code = cstr(getattr(d, "item_code", None) or "").strip()
-		if not code:
-			continue
-		qty = flt(d.qty)
-		rate = flt(getattr(d, "rate", None) or 0)
-		# Agreed line total: WEIGHT is rate×measured kg, never rate×units.
-		# Unweighed WEIGHT stays 0 (Armado required) — do not fall back to qty×rate.
-		agreed = flt(line_weight_policy(d)["amount"])
-		weight = _item_line_weight_fields(
-			d.item_code,
-			line_uom=getattr(d, "uom", None),
-			line_weight_per_unit=getattr(d, "weight_per_unit", None),
-			line_total_weight=getattr(d, "total_weight", None),
-			line_qty=qty,
-		)
-		items.append(
-			{
-				# Stable per DN child-row — same item_code can appear on multiple lines.
-				"idx": cint(getattr(d, "idx", None) or 0),
-				"item_code": code,
-				"item_name": d.item_name,
-				"qty": qty,
-				"uom": d.uom,
-				"rate": rate,
-				"amount": agreed,
-				"total_weight": weight.get("total_weight"),
-				"weight_per_unit": weight.get("weight_per_unit"),
-				"is_weight_based": bool(weight.get("is_weight_based")),
-				"against_sales_order": getattr(d, "against_sales_order", None),
-			}
-		)
-	sales_order = ""
-	for row in items:
-		sales_order = str(row.get("against_sales_order") or "").strip()
-		if sales_order:
-			break
-	armado_progress = _armado_progress_public(sales_order) if sales_order else None
+	for d in doc.items or []:
+		row = _check_line_payload(d, sales_order=sales_order)
+		if row:
+			items.append(row)
+	so_name = cstr(sales_order or "").strip()
+	if not so_name:
+		for row in items:
+			so_name = str(row.get("against_sales_order") or "").strip()
+			if so_name:
+				break
+	armado_progress = _armado_progress_public(so_name) if so_name else None
+	customer = getattr(doc, "customer", None)
+	customer_name = getattr(doc, "customer_name", None) or customer
 	return {
 		"ok": True,
-		"delivery_note": dn.name,
-		"customer": dn.customer,
-		"customer_name": dn.customer_name or dn.customer,
-		"sales_order": sales_order or None,
+		"delivery_note": cstr(delivery_note or "").strip() or None,
+		"customer": customer,
+		"customer_name": customer_name,
+		"sales_order": so_name or None,
 		"armado_progress": armado_progress,
 		"cajas": [
 			{
-				"id": dn.name,
-				"label": dn.name,
-				"customer": dn.customer,
-				"customer_name": dn.customer_name or dn.customer,
+				"id": caja_id,
+				"label": caja_id,
+				"customer": customer,
+				"customer_name": customer_name,
 				"items": items,
 			}
 		],
 	}
+
+
+@frappe.whitelist(allow_guest=True)
+def get_delivery_check_items(delivery_note=None, sales_order=None):
+	"""Items for Entregas / retiro verification — DN when present, else Sales Order lines."""
+	delivery_note = "" if _blankish(delivery_note) else str(delivery_note or "").strip()
+	sales_order = "" if _blankish(sales_order) else str(sales_order or "").strip()
+	if not delivery_note and sales_order:
+		from erpnext.erpnext_integrations.ecommerce_api.api import _delivery_note_for_sales_order
+
+		dn = cstr(_delivery_note_for_sales_order(sales_order) or "").strip()
+		if dn:
+			delivery_note = dn
+	if delivery_note and frappe.db.exists("Delivery Note", delivery_note):
+		frappe.flags.ignore_permissions = True
+		dn = frappe.get_doc("Delivery Note", delivery_note)
+		frappe.flags.ignore_permissions = False
+		return _delivery_check_payload(
+			dn, caja_id=dn.name, sales_order=sales_order or None, delivery_note=dn.name
+		)
+	if sales_order and frappe.db.exists("Sales Order", sales_order):
+		frappe.flags.ignore_permissions = True
+		so = frappe.get_doc("Sales Order", sales_order)
+		frappe.flags.ignore_permissions = False
+		return _delivery_check_payload(
+			so, caja_id=so.name, sales_order=so.name, delivery_note=None
+		)
+	frappe.throw(_("Delivery Note not found"))
 
 
 CARGO_CHECK_SCOPE = "cargo_check"

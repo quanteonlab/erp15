@@ -7575,6 +7575,7 @@ def get_guest_preorders_list(
 
 		for o in filtered:
 			apply_armado_changed_display(o)
+			_apply_tms_display_status(o)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "attach armado list progress")
 
@@ -7800,6 +7801,9 @@ def get_guest_preorder(preorder_name):
 	if payload.get("fulfillment_mode") == FULFILLMENT_MODE_PICKUP and payload.get("pickup_location"):
 		if payload.get("pickup_location_kind") == "warehouse" and not payload.get("warehouse"):
 			payload["warehouse"] = payload["pickup_location"]
+	kind = _handoff_kind_of(so)
+	if kind:
+		payload["handoff_kind"] = kind
 	# Recompute display after fulfillment fields are on the payload.
 	payload["display_status"] = _display_status(so)
 	_apply_tms_display_status(payload)
@@ -7817,6 +7821,20 @@ def get_guest_preorder(preorder_name):
 		payload["armado_progress"] = _armado_progress_public(preorder_name)
 		# Mirror list chip for responsibility_trace (armado workers).
 		pub = payload.get("armado_progress") or {}
+		h = pub.get("handoff") if isinstance(pub, dict) else None
+		if isinstance(h, dict) and h.get("kind"):
+			payload["handoff"] = h
+			payload["handoff_kind"] = h.get("kind")
+			payload["handoff_at"] = h.get("at")
+			payload["handoff_by"] = h.get("by")
+			_apply_tms_display_status(payload)
+		pod = pub.get("pod") if isinstance(pub, dict) else None
+		if isinstance(pod, dict) and pod.get("outcome") and not (
+			isinstance(payload.get("pod"), dict) and payload["pod"].get("outcome")
+		):
+			payload["pod"] = pod
+			if not payload.get("delivery_at"):
+				payload["delivery_at"] = pod.get("captured_at")
 		workers = []
 		seen = set()
 		for line in pub.get("lines") or []:
@@ -8019,6 +8037,8 @@ DELIVERY_PEND_LABEL = "Delivery (plan)"
 DELIVERY_ON_LABEL = "Delivery (on)"
 DELIVERY_PARTIAL_LABEL = "Delivery (partial)"
 DELIVERY_DONE_LABEL = "Delivery (done)"
+DELIVERY_LOADED_LABEL = "Delivery (loaded)"
+DELIVERY_PICKED_LABEL = "Delivery (picked)"
 FULFILLMENT_MODE_ROUTE = "route"
 FULFILLMENT_MODE_PICKUP = "customer_pickup"
 FULFILLMENT_MODES = frozenset({FULFILLMENT_MODE_ROUTE, FULFILLMENT_MODE_PICKUP})
@@ -8166,6 +8186,40 @@ def _delivery_pickup_facet(so_or_dict) -> str | None:
 	fields = _pickup_location_fields(so_or_dict)
 	label = fields.get("pickup_location_label") or "Retiro"
 	return f"Delivery ({label})"
+
+
+def _normalize_handoff_kind(raw) -> str | None:
+	kind = cstr(raw or "").strip().lower()
+	if kind in ("loaded", "load", "cargar"):
+		return "loaded"
+	if kind in ("picked", "pickup", "retirar"):
+		return "picked"
+	return None
+
+
+def _handoff_kind_of(so_or_dict) -> str | None:
+	"""loaded | picked from payload / remarks tag, else None."""
+	if isinstance(so_or_dict, dict):
+		h = so_or_dict.get("handoff")
+		if isinstance(h, dict):
+			kind = _normalize_handoff_kind(h.get("kind"))
+			if kind:
+				return kind
+		kind = _normalize_handoff_kind(so_or_dict.get("handoff_kind"))
+		if kind:
+			return kind
+	return _normalize_handoff_kind(
+		_parse_remarks_tags(_guest_preorder_tag_text(so_or_dict)).get("handoff")
+	)
+
+
+def _handoff_delivery_facet(so_or_dict) -> str | None:
+	kind = _handoff_kind_of(so_or_dict)
+	if kind == "loaded":
+		return DELIVERY_LOADED_LABEL
+	if kind == "picked":
+		return DELIVERY_PICKED_LABEL
+	return None
 
 
 def _normalize_fulfillment_mode(raw) -> str:
@@ -9013,7 +9067,10 @@ def set_guest_preorder_status(
 				title=_("Pipeline locked"),
 			)
 		if effective_base == "Delivery":
-			armado_rework = pipeline_source == "armado" and target_status == "Orden"
+			armado_rework = pipeline_source == "armado" and target_status in (
+				"Orden",
+				"Preparado",
+			)
 			if not armado_rework or trip_st in ("In Transit", "Completed"):
 				frappe.throw(
 					_("Cannot be changed to previous steps when on {0}").format(
@@ -11070,12 +11127,21 @@ def _apply_tms_display_status(row):
 	base = _pipeline_base_status(disp)
 	if base == "Completado" or disp in ("Cancelled", "Closed", "Archivado"):
 		return row
+	erp = cstr(row.get("status") or "").strip()
+	on_delivery = (
+		base == "Delivery"
+		or disp.startswith("Delivery")
+		or disp == "En Delivery"
+		or erp in ("Delivery", "En Delivery")
+	)
+	# Armado Listos checkbox: loaded/picked wins over Wh / plan overlays.
+	handoff_facet = _handoff_delivery_facet(row)
+	if handoff_facet and on_delivery:
+		row["display_status"] = handoff_facet
+		return row
 	# Customer pickup keeps Delivery (Wh10…) — never plan/on/partial/done.
 	pickup = _delivery_pickup_facet(row)
-	if pickup and (
-		base == "Delivery"
-		or cstr(row.get("status") or "").strip() in ("Delivery", "En Delivery")
-	):
+	if pickup and on_delivery:
 		row["display_status"] = pickup
 		return row
 	trip_st = cstr(row.get("trip_status") or "").strip()
