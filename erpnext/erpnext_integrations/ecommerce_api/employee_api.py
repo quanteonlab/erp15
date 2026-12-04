@@ -1618,12 +1618,36 @@ def check_staff_login(username=None, email=None):
 	}
 
 
-def _ensure_username_login_enabled() -> None:
-	"""Frappe only resolves User.username at login when this System Setting is on."""
+def ensure_username_login_enabled() -> dict:
+	"""Turn on System Settings ``allow_login_using_user_name`` (idempotent).
+
+	Frappe only resolves ``User.username`` at ``/api/method/login`` when this is
+	on. Custom Empleados handles (e.g. ``45678912``) require it for Desk login;
+	SilkOS login also resolves the handle → email before calling login.
+	Wired into ``after_migrate``.
+	"""
+	out = _ensure_username_login_enabled()
+	if out.get("changed"):
+		frappe.db.commit()
+	return out
+
+
+def _ensure_username_login_enabled() -> dict:
+	"""Turn on System Settings ``allow_login_using_user_name`` (idempotent).
+
+	Does not commit — callers that need persistence immediately (migrate) commit.
+	``save_employee`` commits at the end of the write.
+	"""
 	if cint(frappe.db.get_single_value("System Settings", "allow_login_using_user_name")):
-		return
+		return {"ok": True, "changed": False}
+	prev = frappe.flags.ignore_permissions
 	frappe.flags.ignore_permissions = True
-	frappe.db.set_single_value("System Settings", "allow_login_using_user_name", 1)
+	try:
+		frappe.db.set_single_value("System Settings", "allow_login_using_user_name", 1)
+		frappe.clear_cache(doctype="System Settings")
+	finally:
+		frappe.flags.ignore_permissions = prev
+	return {"ok": True, "changed": True}
 
 
 def _normalize_login_username(raw) -> str:

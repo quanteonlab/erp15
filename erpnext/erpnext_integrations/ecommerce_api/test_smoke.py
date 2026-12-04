@@ -3798,6 +3798,55 @@ def check_return_capture_registry():
 
 # ── Suite 5.12 — Preventa / staff / devices / floors / print / TMS ────────────
 
+def smoke_custom_login_username():
+    """Empleados USUARIO (LOGIN) handle must resolve + authenticate (not only email)."""
+    from erpnext.erpnext_integrations.ecommerce_api import employee_api as ea
+    from frappe.core.doctype.user.user import User
+    from frappe.utils.password import update_password as _update_password
+
+    handle = f"u{frappe.generate_hash(length=8)}"
+    pwd = "SmokeUser1!"
+    user_id = f"smoke.handle.{handle}@employees.local"
+    prev_in_test = getattr(frappe.flags, "in_test", False)
+    try:
+        # User.insert enqueues contact jobs; keep this check runnable without Redis queue.
+        frappe.flags.in_test = True
+        ea.ensure_username_login_enabled()
+        assert cint(
+            frappe.db.get_single_value("System Settings", "allow_login_using_user_name")
+        ), "allow_login_using_user_name must be on for custom handles"
+
+        if frappe.db.exists("User", user_id):
+            frappe.delete_doc("User", user_id, ignore_permissions=True, force=1)
+        user = frappe.get_doc(
+            {
+                "doctype": "User",
+                "email": user_id,
+                "first_name": "Smoke",
+                "last_name": handle,
+                "send_welcome_email": 0,
+                "user_type": "System User",
+            }
+        )
+        user.insert(ignore_permissions=True)
+        _update_password(user_id, pwd)
+        stored = ea._set_user_login_username(user_id, handle)
+        assert stored == handle, stored
+        frappe.db.commit()
+
+        lookup = ea.check_staff_login(username=handle)
+        assert cint(lookup.get("exists_username")) == 1, lookup
+        assert lookup.get("user") == user_id, lookup
+
+        found = User.find_by_credentials(handle, pwd, validate_password=True)
+        assert found and found.get("name") == user_id and found.get("is_authenticated"), found
+    finally:
+        frappe.flags.in_test = prev_in_test
+        if frappe.db.exists("User", user_id):
+            frappe.delete_doc("User", user_id, ignore_permissions=True, force=1)
+        frappe.db.commit()
+
+
 def suite_5_12_modules_read():
     print("\n[Suite 5.12] Preventa / staff / devices / floors / print / TMS / UI")
 
@@ -4208,6 +4257,9 @@ def suite_5_12_modules_read():
             finally:
                 if dup and dup.get("group", {}).get("name"):
                     ea.delete_employee_group(dup["group"]["name"])
+
+    def check_custom_login_username():
+        smoke_custom_login_username()
 
     def check_devices():
         from erpnext.erpnext_integrations.ecommerce_api import device_link_api as dla
@@ -6071,6 +6123,7 @@ def suite_5_12_modules_read():
     else:
         _skip("5.12.1 preventa settings + board", "Preventa DocTypes not migrated on this site", "S3")
     _run("5.12.2 employee permissions/list/groups", check_employees, "S3")
+    _run("5.12.2b custom login username (User.username)", check_custom_login_username, "S2")
     _run("5.12.3 device link + push status", check_devices, "S3")
     _run("5.12.4 get_floors", check_floors, "S3")
 

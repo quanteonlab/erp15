@@ -10795,6 +10795,17 @@
       "expect": "ok"
     },
     {
+      "id": "check_staff_login_numeric_handle_ok",
+      "source": "regression",
+      "bug": "check_staff_login with a numeric custom handle (Empleados USUARIO) must not TypeError — SilkOS login resolves handle→email via this",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.check_staff_login",
+      "args": {
+        "username": "45678912",
+        "email": null
+      },
+      "expect": "ok"
+    },
+    {
       "id": "create_driver_quick_null_name_fail",
       "source": "regression",
       "bug": "create_driver_quick with null full_name must controlled fail (single-token name path must not TypeError)",
