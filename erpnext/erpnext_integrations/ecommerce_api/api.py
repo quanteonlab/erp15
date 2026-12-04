@@ -6604,6 +6604,26 @@ def create_guest_preorder(
 		remarks_parts.append(f"guest_name:{_sanitize_guest_tag(guest_name)}")
 	if guest_email:
 		remarks_parts.append(f"guest_email:{_sanitize_guest_tag(guest_email)}")
+	pickup_window_tag = _normalize_pickup_window_start(pickup_window_start)
+	# Staff-only: storefront / anonymous shop must not stamp customer_pickup.
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.company_context import (
+			is_anonymous_shop_request,
+		)
+
+		_anon_shop = is_anonymous_shop_request()
+	except Exception:
+		_anon_shop = False
+	create_as_pickup = (
+		(not _anon_shop)
+		and fulfillment_mode is not None
+		and _normalize_fulfillment_mode(fulfillment_mode) == FULFILLMENT_MODE_PICKUP
+	)
+	if create_as_pickup and not pickup_window_tag:
+		frappe.throw(_("Pickup time window (30 min) is required when the customer will pick up."))
+	if create_as_pickup:
+		# Pickup replaces delivery fee / delivery:1 tag even if the client also sent is_delivery.
+		is_delivery = 0
 	if cint(is_delivery):
 		remarks_parts.append("delivery:1")
 	if guest_address:
@@ -6620,15 +6640,7 @@ def create_guest_preorder(
 		remarks_parts.append(
 			f"guest_preferred_hour_slots:{_sanitize_guest_tag(guest_preferred_hour_slots)}"
 		)
-	pickup_window_tag = _normalize_pickup_window_start(pickup_window_start)
-	create_as_pickup = (
-		_normalize_fulfillment_mode(fulfillment_mode) == FULFILLMENT_MODE_PICKUP
-		if fulfillment_mode is not None
-		else False
-	)
-	if create_as_pickup and not pickup_window_tag:
-		frappe.throw(_("Pickup time window (30 min) is required when the customer will pick up."))
-	if pickup_window_tag:
+	if pickup_window_tag and create_as_pickup:
 		remarks_parts.append(f"pickup_window:{_sanitize_guest_tag(pickup_window_tag)}")
 	if guest_observation:
 		remarks_parts.append(f"guest_observation:{_sanitize_guest_tag(guest_observation)}")
@@ -8218,10 +8230,13 @@ def _set_fulfillment_on_so(
 		updates = {
 			"custom_fulfillment_mode": FULFILLMENT_MODE_PICKUP,
 		}
-		if loc or not allow_empty_location:
-			updates["custom_pickup_location"] = loc or None
-			updates["custom_pickup_location_kind"] = (kind or "warehouse") if loc else None
-		elif pickup_location is not None:
+		# Only write location when a real value is provided. Omitted / empty with
+		# allow_empty_location keeps any depósito already stamped (staff create
+		# before ops picks warehouse; logistics autosave must not wipe it).
+		if loc:
+			updates["custom_pickup_location"] = loc
+			updates["custom_pickup_location_kind"] = kind or "warehouse"
+		elif not allow_empty_location and pickup_location is not None:
 			updates["custom_pickup_location"] = None
 			updates["custom_pickup_location_kind"] = None
 		if pickup_eta is not None:
@@ -8247,6 +8262,12 @@ def _set_fulfillment_on_so(
 	for field, val in updates.items():
 		so.db_set(field, val, update_modified=False)
 		setattr(so, field, val)
+	# Drop stale 30-min window when leaving pickup.
+	if clear_if_route:
+		_update_guest_preorder_tag(so, "pickup_window", None)
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn:
+			frappe.db.set_value("Sales Order", name, tag_fn, getattr(so, tag_fn, None))
 
 
 def ensure_guest_preorder_status_options():
@@ -9046,17 +9067,25 @@ def set_guest_preorder_status(
 		or pickup_location_kind is not None
 		or pickup_eta is not None
 	):
+		# allow_empty only when location was omitted — never wipe an existing depósito
+		# with an empty string from a promote/status call.
 		_set_fulfillment_on_so(
 			so,
 			fulfillment_mode=fulfillment_mode,
 			pickup_location=pickup_location,
 			pickup_location_kind=pickup_location_kind,
 			pickup_eta=pickup_eta if pickup_eta is not None else delivery_date_override,
-			allow_empty_location=True if create_as_pickup else False,
+			allow_empty_location=bool(create_as_pickup and pickup_location is None),
 		)
 		so.reload()
 	if pickup_window_tag:
 		_update_guest_preorder_tag(so, "pickup_window", pickup_window_tag)
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn:
+			frappe.db.set_value("Sales Order", so.name, tag_fn, getattr(so, tag_fn, None))
+	elif create_as_pickup is False and fulfillment_mode is not None:
+		# Explicit route promote: clear any leftover pickup window tag.
+		_update_guest_preorder_tag(so, "pickup_window", None)
 		tag_fn = _guest_preorder_tag_fieldname()
 		if tag_fn:
 			frappe.db.set_value("Sales Order", so.name, tag_fn, getattr(so, tag_fn, None))
@@ -11686,12 +11715,20 @@ def update_guest_preorder_logistics(
 		kind = pickup_location_kind
 		if kind is None and loc is not None:
 			kind = "warehouse"
+		# Staff create may stamp pickup before depósito is chosen. Logistics
+		# autosave (vehicle / patente) re-sends mode without warehouse — keep
+		# allow_empty so we never throw or wipe an existing location.
+		_loc_omitted = loc is None or cstr(loc).strip() == ""
 		_set_fulfillment_on_so(
 			so,
 			fulfillment_mode=fulfillment_mode,
-			pickup_location=loc,
-			pickup_location_kind=kind,
+			# Omit empty location so _set_fulfillment keeps prior depósito.
+			pickup_location=None if _loc_omitted else loc,
+			pickup_location_kind=None if _loc_omitted else kind,
 			pickup_eta=pickup_eta,
+			allow_empty_location=_normalize_fulfillment_mode(fulfillment_mode)
+			== FULFILLMENT_MODE_PICKUP
+			and _loc_omitted,
 		)
 		so.reload()
 		# Pickup replaces MAT — clear draft trip stop when switching to pickup.

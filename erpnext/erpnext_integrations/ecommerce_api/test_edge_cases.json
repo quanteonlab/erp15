@@ -10948,6 +10948,21 @@
         "delivery_date": null
       },
       "expect": "ok"
+    },
+    {
+      "id": "update_guest_preorder_logistics_pickup_no_wh_safe",
+      "source": "regression",
+      "bug": "logistics re-stamp customer_pickup without warehouse must not throw location-required (staff create before depósito)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_guest_preorder_logistics",
+      "args": {
+        "preorder_name": null,
+        "fulfillment_mode": "customer_pickup",
+        "pickup_location": null,
+        "pickup_location_kind": null,
+        "warehouse": "",
+        "vehicle": null
+      },
+      "expect": "no_500"
     }
   ]
 }
