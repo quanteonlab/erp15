@@ -10903,6 +10903,51 @@
         "to_date": ""
       },
       "expect": "ok"
+    },
+    {
+      "id": "create_guest_preorder_pickup_null_window_safe",
+      "source": "regression",
+      "bug": "customer_pickup without pickup_window_start must controlled-fail (not TypeError/500)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [],
+        "guest_notes": "edge pickup missing window",
+        "guest_name": "edge",
+        "fulfillment_mode": "customer_pickup",
+        "pickup_window_start": null,
+        "pickup_eta": null
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "create_guest_preorder_pickup_dirty_window_safe",
+      "source": "regression",
+      "bug": "customer_pickup with dirty pickup_window_start (\"null\"/garbage) must controlled-fail",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [],
+        "guest_notes": "edge pickup dirty window",
+        "guest_name": "edge",
+        "fulfillment_mode": "customer_pickup",
+        "pickup_window_start": "null"
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "create_guest_preorder_pickup_window_ok",
+      "source": "regression",
+      "bug": "customer_pickup + HH:MM window stamps fulfillment without warehouse and returns ok",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [],
+        "guest_notes": "edge pickup with window",
+        "guest_name": "edge",
+        "fulfillment_mode": "customer_pickup",
+        "pickup_window_start": "10:00",
+        "pickup_eta": null,
+        "delivery_date": null
+      },
+      "expect": "ok"
     }
   ]
 }

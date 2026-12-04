@@ -5175,6 +5175,41 @@ def _sanitize_guest_tag(value) -> str:
 	return str(value or "").replace("|", " ").strip()[:240]
 
 
+def _normalize_pickup_window_start(raw) -> str | None:
+	"""Normalize a 30-min pickup start to ``HH:MM-HH:MM``, or None.
+
+	Accepts ``HH:MM``, ``H:MM``, or a full ``HH:MM-HH:MM`` range (end ignored /
+	recomputed). Dirty nulls and garbage return None.
+	"""
+	s = cstr(raw or "").strip()
+	if not s or s.lower() in ("null", "undefined", "none", "-", "—"):
+		return None
+	start = s
+	if "-" in s:
+		start = s.split("-", 1)[0].strip()
+	m = re.match(r"^(\d{1,2}):(\d{2})$", start)
+	if not m:
+		return None
+	hh = int(m.group(1))
+	mm = int(m.group(2))
+	if hh > 23 or mm > 59:
+		return None
+	# Snap to :00 / :30 so the stored window is always a clean half-hour.
+	mm = 0 if mm < 30 else 30
+	eh, em = hh, mm + 30
+	if em >= 60:
+		eh += 1
+		em = 0
+	if eh > 23:
+		return None
+	return f"{hh:02d}:{mm:02d}-{eh:02d}:{em:02d}"
+
+
+def _pickup_window_from_so(so_or_dict) -> str | None:
+	raw = cstr(_parse_remarks_tags(_guest_preorder_tag_text(so_or_dict)).get("pickup_window") or "").strip()
+	return raw or None
+
+
 def _resolve_vehicle_ref(raw) -> tuple[str | None, str | None]:
 	"""Map free patente text → (Vehicle name or None, display plate).
 
@@ -6316,6 +6351,10 @@ def create_guest_preorder(
 	guest_browser_id=None,
 	guest_browser_secret=None,
 	client_pin=None,
+	fulfillment_mode=None,
+	pickup_eta=None,
+	pickup_window_start=None,
+	pickup_location=None,
 ):
 	"""
 	Create a draft Sales Order to represent a guest preorder (no payment).
@@ -6332,6 +6371,12 @@ def create_guest_preorder(
 	``client_pin``: catalog client PIN (6 digits). When valid, the SO is created as
 	Orden for that Customer and parked in Revisar (yellow tag) for the assigned
 	salesman or any admin — not a walk-in Consulta.
+
+	``fulfillment_mode`` / ``pickup_eta`` / ``pickup_window_start``: staff
+	«viene a retirar» at create. Mode ``customer_pickup`` stamps fulfillment
+	(location optional until ops sets depósito), ``pickup_eta`` = visit day,
+	``pickup_window_start`` = ``HH:MM`` start of a mandatory 30-min window
+	(stored as ``pickup_window:HH:MM-HH:MM`` tag).
 
 	``customer``: optional Customer override for known parties (e.g. seed data,
 	a repeat order placed from the client tracking portal for a known
@@ -6575,6 +6620,16 @@ def create_guest_preorder(
 		remarks_parts.append(
 			f"guest_preferred_hour_slots:{_sanitize_guest_tag(guest_preferred_hour_slots)}"
 		)
+	pickup_window_tag = _normalize_pickup_window_start(pickup_window_start)
+	create_as_pickup = (
+		_normalize_fulfillment_mode(fulfillment_mode) == FULFILLMENT_MODE_PICKUP
+		if fulfillment_mode is not None
+		else False
+	)
+	if create_as_pickup and not pickup_window_tag:
+		frappe.throw(_("Pickup time window (30 min) is required when the customer will pick up."))
+	if pickup_window_tag:
+		remarks_parts.append(f"pickup_window:{_sanitize_guest_tag(pickup_window_tag)}")
 	if guest_observation:
 		remarks_parts.append(f"guest_observation:{_sanitize_guest_tag(guest_observation)}")
 	if mode_of_payment:
@@ -6730,6 +6785,16 @@ def create_guest_preorder(
 	if acting and frappe.db.exists("User", acting) and so.owner != acting:
 		so.db_set("owner", acting)
 
+	# Staff «viene a retirar»: stamp fulfillment at create (depósito optional).
+	if create_as_pickup:
+		_set_fulfillment_on_so(
+			so,
+			fulfillment_mode=FULFILLMENT_MODE_PICKUP,
+			pickup_location=pickup_location,
+			pickup_eta=pickup_eta or delivery_date,
+			allow_empty_location=True,
+		)
+
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
 			maybe_mark_creation_review_pending,
@@ -6826,6 +6891,15 @@ def create_guest_preorder(
 		frappe.flags.ignore_permissions = True
 		so = frappe.get_doc("Sales Order", so_name)
 		frappe.flags.ignore_permissions = False
+		# Promote reloads the doc — re-stamp pickup so custom fields survive.
+		if create_as_pickup:
+			_set_fulfillment_on_so(
+				so,
+				fulfillment_mode=FULFILLMENT_MODE_PICKUP,
+				pickup_location=pickup_location,
+				pickup_eta=pickup_eta or delivery_date,
+				allow_empty_location=True,
+			)
 
 	if portal_client:
 		try:
@@ -8044,6 +8118,7 @@ def _pickup_location_fields(so_or_dict) -> dict:
 		"pickup_location_kind": kind or None,
 		"pickup_eta": str(eta_ymd) if eta_ymd else None,
 		"pickup_location_label": label,
+		"pickup_window": _pickup_window_from_so(so_or_dict),
 	}
 
 
@@ -8111,6 +8186,7 @@ def _set_fulfillment_on_so(
 	pickup_eta=None,
 	*,
 	clear_if_route=True,
+	allow_empty_location=False,
 ):
 	"""Write fulfillment custom fields on a Sales Order doc (db_set)."""
 	ensure_guest_preorder_fulfillment_fields()
@@ -8135,22 +8211,26 @@ def _set_fulfillment_on_so(
 	eta = _coerce_optional_ymd(pickup_eta) if pickup_eta is not None else None
 
 	if mode == FULFILLMENT_MODE_PICKUP:
-		if not loc:
+		if not loc and not allow_empty_location:
 			frappe.throw(_("Pickup location (warehouse or point) is required for customer pickup."))
-		if kind == "warehouse" and not frappe.db.exists("Warehouse", loc):
+		if loc and kind == "warehouse" and not frappe.db.exists("Warehouse", loc):
 			frappe.throw(_("Warehouse {0} not found").format(loc))
 		updates = {
 			"custom_fulfillment_mode": FULFILLMENT_MODE_PICKUP,
-			"custom_pickup_location": loc,
-			"custom_pickup_location_kind": kind or "warehouse",
 		}
+		if loc or not allow_empty_location:
+			updates["custom_pickup_location"] = loc or None
+			updates["custom_pickup_location_kind"] = (kind or "warehouse") if loc else None
+		elif pickup_location is not None:
+			updates["custom_pickup_location"] = None
+			updates["custom_pickup_location_kind"] = None
 		if pickup_eta is not None:
 			updates["custom_pickup_eta"] = eta
 		for field, val in updates.items():
 			so.db_set(field, val, update_modified=False)
 			setattr(so, field, val)
 		# Also stamp warehouse tag for logistics UIs that still read tags.
-		if (kind or "warehouse") == "warehouse":
+		if loc and (kind or "warehouse") == "warehouse":
 			_update_guest_preorder_tag(so, "warehouse", loc)
 			tag_fn = _guest_preorder_tag_fieldname()
 			if tag_fn:

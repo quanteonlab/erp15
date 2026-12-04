@@ -2185,6 +2185,46 @@ def suite_5_9_master_data():
                     pass
             frappe.db.commit()
 
+    def check_create_guest_preorder_pickup_window():
+        """Staff «viene a retirar»: create stamps pickup mode + 30-min window tag."""
+        so_name = None
+        try:
+            api.ensure_guest_preorder_fulfillment_fields()
+            out = api.create_guest_preorder(
+                items=[],
+                guest_notes="smoke staff pickup window",
+                guest_name="Smoke Pickup",
+                fulfillment_mode="customer_pickup",
+                pickup_window_start="14:30",
+                pickup_eta=None,
+                delivery_date=None,
+            )
+            so_name = out.get("preorder_name") or out.get("name")
+            assert so_name, out
+            detail = api.get_guest_preorder(so_name)
+            assert detail.get("fulfillment_mode") == "customer_pickup", detail
+            assert detail.get("pickup_window") == "14:30-15:00", detail
+            # Missing window must throw controlled (not TypeError).
+            threw = False
+            try:
+                api.create_guest_preorder(
+                    items=[],
+                    guest_notes="smoke pickup missing window",
+                    guest_name="Smoke Pickup Bad",
+                    fulfillment_mode="customer_pickup",
+                    pickup_window_start=None,
+                )
+            except Exception:
+                threw = True
+            assert threw, "pickup without window must fail"
+        finally:
+            if so_name and frappe.db.exists("Sales Order", so_name):
+                try:
+                    frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+                except Exception:
+                    pass
+            frappe.db.commit()
+
     def check_orden_planner_remito_and_address_gate():
         """Orden → next-business-day Entrega; planner lists SO without remito."""
         from frappe.utils import add_days, getdate
@@ -2468,6 +2508,7 @@ def suite_5_9_master_data():
         "S2",
     )
     _run("5.9.17b Delivery MAT gate + #parcial/#devolucion", check_delivery_mat_gate_and_outcome_tags, "S2")
+    _run("5.9.17c create guest preorder with pickup window", check_create_guest_preorder_pickup_window, "S2")
     _run("5.9.18 RM zona = TMS zones + custom_zone", check_crm_rm_zone_options, "S3")
     _run(
         "5.9.18b search_customers assigned scope no leak",
