@@ -2508,7 +2508,7 @@ def suite_5_9_master_data():
         "S2",
     )
     _run("5.9.17b Delivery MAT gate + #parcial/#devolucion", check_delivery_mat_gate_and_outcome_tags, "S2")
-    _run("5.9.17c create guest preorder with pickup window", check_create_guest_preorder_pickup_window, "S2")
+    _run("5.9.17d create guest preorder with pickup window", check_create_guest_preorder_pickup_window, "S2")
     _run("5.9.18 RM zona = TMS zones + custom_zone", check_crm_rm_zone_options, "S3")
     _run(
         "5.9.18b search_customers assigned scope no leak",

@@ -8865,6 +8865,7 @@ def set_guest_preorder_status(
 	pickup_location=None,
 	pickup_location_kind=None,
 	pickup_eta=None,
+	pickup_window_start=None,
 	clear_armado=0,
 ):
 	"""
@@ -8888,8 +8889,10 @@ def set_guest_preorder_status(
 	(UI warns first; ops can opt out for the session).
 
 	``fulfillment_mode`` / ``pickup_location`` / ``pickup_location_kind`` /
-	``pickup_eta``: optional customer-pickup modality. When mode is
-	``customer_pickup``, MAT is not required (pickup replaces route delivery).
+	``pickup_eta`` / ``pickup_window_start``: optional customer-pickup modality.
+	When mode is ``customer_pickup``, MAT is not required (pickup replaces route
+	delivery). ``pickup_window_start`` (``HH:MM``) stamps a 30-min ``pickup_window``
+	remarks tag; required when creating pickup at promote.
 
 	``delivery_date`` / ``delivery_date_forced`` (Orden only): seller-confirmed
 	delivery day (ordenDeliveryDateMode = ask_on_convert). When a valid date is
@@ -8964,6 +8967,7 @@ def set_guest_preorder_status(
 			pickup_location=pickup_location,
 			pickup_location_kind=pickup_location_kind,
 			pickup_eta=pickup_eta,
+			pickup_window_start=pickup_window_start,
 		)
 
 	current = _display_status(so)
@@ -9027,6 +9031,15 @@ def set_guest_preorder_status(
 			)
 
 	# Apply / refresh fulfillment modality before the MAT gate.
+	pickup_window_tag = _normalize_pickup_window_start(pickup_window_start)
+	create_as_pickup = (
+		_normalize_fulfillment_mode(fulfillment_mode) == FULFILLMENT_MODE_PICKUP
+		if fulfillment_mode is not None
+		else False
+	)
+	if create_as_pickup and not pickup_window_tag and pickup_window_start is not None:
+		# Explicit pickup promote without a valid window → controlled fail.
+		frappe.throw(_("Pickup time window (30 min) is required when the customer will pick up."))
 	if (
 		fulfillment_mode is not None
 		or pickup_location is not None
@@ -9038,9 +9051,15 @@ def set_guest_preorder_status(
 			fulfillment_mode=fulfillment_mode,
 			pickup_location=pickup_location,
 			pickup_location_kind=pickup_location_kind,
-			pickup_eta=pickup_eta,
+			pickup_eta=pickup_eta if pickup_eta is not None else delivery_date_override,
+			allow_empty_location=True if create_as_pickup else False,
 		)
 		so.reload()
+	if pickup_window_tag:
+		_update_guest_preorder_tag(so, "pickup_window", pickup_window_tag)
+		tag_fn = _guest_preorder_tag_fieldname()
+		if tag_fn:
+			frappe.db.set_value("Sales Order", so.name, tag_fn, getattr(so, tag_fn, None))
 
 	# Delivery normally wants a linked MAT (same pattern as Consulta → real client).
 	# Ops may proceed without one via allow_no_mat (UI warn / session skip).
