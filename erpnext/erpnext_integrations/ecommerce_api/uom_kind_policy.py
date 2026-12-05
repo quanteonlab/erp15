@@ -327,7 +327,15 @@ def is_builtin_uom(name) -> bool:
 		return False
 	if raw in _BUILTIN_KIND:
 		return True
-	return _norm_key(raw) in {k.lower() for k in _BUILTIN_KIND}
+	key = _norm_key(raw)
+	if key in {k.lower() for k in _BUILTIN_KIND}:
+		return True
+	# Catalog aliases of the three classics (Box → CAJA, Unit → Nos, …).
+	if key in _CONTENEDOR_NAME_TOKENS or key in _UNIDAD_NAME_TOKENS:
+		return True
+	if key in ("weight", "por peso", "porpeso"):
+		return True
+	return False
 
 
 def _uom_usage_count(uom_name: str) -> int:
