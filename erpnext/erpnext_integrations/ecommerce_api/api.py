@@ -3276,9 +3276,10 @@ def create_customer(
 	if zone_val:
 		_set_customer_zone_and_address(customer.name, zone=zone_val)
 
-	# CRM table create may pass one/many salesmen (user ids or display labels).
-	# When omitted → auto-assign acting salesman (floor / Orden temporal clients).
-	# Explicit empty list clears assignment (no auto-assign).
+	# CRM / Orden / POS / Rutas / Consulta may pass salesmen (ids or labels).
+	# Non-admin sellers who create a client always get themselves assigned —
+	# every entry point (PartySearchPicker, CreateClientSidePanel, RM, map pin,
+	# Relate consulta). Explicit empty list only clears when a sales admin does it.
 	acting = ""
 	assigned_salesmen: list[str] = []
 	try:
@@ -3291,28 +3292,41 @@ def create_customer(
 		)
 
 		acting = cstr(_acting_username() or "").strip()
-		if explicit_salesmen:
-			assigned_salesmen = _set_customer_salesmen_users(customer.name, salesmen_list)
-		elif acting and acting not in ("Guest", "Administrator"):
-			# Staff creating a client from Nuevo pedido / Pedidos / Orden must
-			# auto-own it even when their group is orden-only (no ops.preventa).
-			may_own = (
-				_is_sales_admin()
-				or _can_app("tables.crm")
-				or _can_app("ops.catalog")
-				or _can_app("ops.preventa")
-				or _can_app("ops.orden")
-				or _can_app("ops.pos")
-				or _can_app("tables.orders")
-				or _can_app("tables.orders.own")
-				or _can_app("tables.orders.all")
-				or _can_app("sales.commit_assigned")
-				or _can_app("sales.commit_all")
-				or _can_app("sales.see_assigned")
-				or _can_app("sales.see_all")
-			)
-			if may_own:
-				assigned_salesmen = _set_customer_salesmen_users(customer.name, [acting])
+		is_admin_actor = (not acting) or acting in ("Guest", "Administrator") or _is_sales_admin()
+		# Floor seller / cashier / orden staff who can create clients.
+		may_own = (not is_admin_actor) and (
+			_can_app("tables.crm")
+			or _can_app("ops.catalog")
+			or _can_app("ops.preventa")
+			or _can_app("ops.orden")
+			or _can_app("ops.pos")
+			or _can_app("ops.delivery")
+			or _can_app("tables.orders")
+			or _can_app("tables.orders.own")
+			or _can_app("tables.orders.all")
+			or _can_app("sales.commit_assigned")
+			or _can_app("sales.commit_all")
+			or _can_app("sales.see_assigned")
+			or _can_app("sales.see_all")
+		)
+
+		target_salesmen = list(salesmen_list) if explicit_salesmen else []
+		if may_own and acting:
+			# Creator always owns the new client, even if UI omitted / cleared chips.
+			if not target_salesmen:
+				target_salesmen = [acting]
+			elif acting not in {cstr(x).strip() for x in target_salesmen}:
+				target_salesmen = [acting] + list(target_salesmen)
+		elif explicit_salesmen:
+			# Admin (or non-seller API key): honor explicit list, including clear.
+			target_salesmen = list(salesmen_list)
+		elif not is_admin_actor and acting:
+			# Acting staff without the may_own matrix still auto-own (fail-open for
+			# custom groups that can reach create_customer).
+			target_salesmen = [acting]
+
+		if target_salesmen or (explicit_salesmen and is_admin_actor):
+			assigned_salesmen = _set_customer_salesmen_users(customer.name, target_salesmen)
 		if not assigned_salesmen:
 			assigned_salesmen = customer_salesmen(customer.name)
 	except Exception:

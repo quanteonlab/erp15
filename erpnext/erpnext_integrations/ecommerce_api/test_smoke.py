@@ -4422,6 +4422,28 @@ def suite_5_12_modules_read():
                     )
                     assert auto_cust
                     assert seller in (created_auto.get("salesmen") or []), created_auto
+                    # Explicit empty salesmen from a seller must still auto-own (not clear).
+                    empty_cust = None
+                    try:
+                        created_empty = api.create_customer(
+                            customer_name=f"Smoke Empty Salesmen {frappe.generate_hash(length=6)}",
+                            tax_id="20-30000001-2",
+                            address_line1="Smoke Calle 101",
+                            salesmen=[],
+                        )
+                        empty_cust = (
+                            created_empty.get("name")
+                            if isinstance(created_empty, dict)
+                            else created_empty
+                        )
+                        assert empty_cust
+                        assert seller in (created_empty.get("salesmen") or []), created_empty
+                    finally:
+                        if empty_cust and frappe.db.exists("Customer", empty_cust):
+                            frappe.delete_doc(
+                                "Customer", empty_cust, ignore_permissions=True, force=True
+                            )
+                        frappe.db.commit()
                     # Seller create without CUIT/address must fail when setting is on.
                     blocked = False
                     try:
