@@ -11090,6 +11090,46 @@
         "vehicle": null
       },
       "expect": "no_500"
+    },
+    {
+      "id": "delete_uom_name_null",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.delete_uom",
+      "args": {
+        "name": null
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "delete_uom name=null must controlled fail — never TypeError/500"
+    },
+    {
+      "id": "delete_uom_name_empty",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.delete_uom",
+      "args": {
+        "name": ""
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "delete_uom name=\"\" must controlled fail — never disable a blank UOM"
+    },
+    {
+      "id": "delete_uom_name_null_string",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.delete_uom",
+      "args": {
+        "name": "null"
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "delete_uom name=\"null\" must controlled fail — never treat the string as a UOM"
+    },
+    {
+      "id": "delete_uom_builtin_weight",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.delete_uom",
+      "args": {
+        "name": "WEIGHT"
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "delete_uom WEIGHT must refuse built-in UOMs — never disable WEIGHT"
     }
   ]
 }

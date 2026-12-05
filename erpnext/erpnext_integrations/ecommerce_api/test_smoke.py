@@ -2933,6 +2933,59 @@ def suite_5_10_product_manager():
         all_uoms = pm.list_uoms(catalog_only=0)
         assert isinstance(all_uoms, list) and len(all_uoms) >= len(uoms or [])
 
+    def check_uom_add_remove():
+        assert hasattr(pm, "delete_uom"), "delete_uom missing on product_manager"
+        label = f"SMKUDM{frappe.generate_hash(length=6)}"
+        sku = None
+        try:
+            created = pm.ensure_product_lookup(kind="uom", name=label, uom_kind="contenedor")
+            assert created.get("ok") and created.get("name") == label, created
+            names = {u.get("name") for u in pm.list_uoms() if isinstance(u, dict)}
+            assert label in names, names
+
+            out = pm.delete_uom(label)
+            assert out.get("ok") and out.get("name") == label, out
+            assert not cint(frappe.db.get_value("UOM", label, "enabled"))
+            names2 = {u.get("name") for u in pm.list_uoms() if isinstance(u, dict)}
+            assert label not in names2
+
+            pm.ensure_product_lookup(kind="uom", name=label, uom_kind="unidad")
+            assert cint(frappe.db.get_value("UOM", label, "enabled")) == 1
+            listed = [u for u in pm.list_uoms() if isinstance(u, dict) and u.get("name") == label]
+            assert listed and listed[0].get("kind") == "unidad", listed
+
+            row = pm.create_product_row(
+                None,
+                {"source_title": f"Smoke UDM {label}", "stock_uom": label},
+                activate=0,
+            )
+            sku = row.get("item_code")
+            threw_in_use = False
+            try:
+                pm.delete_uom(label)
+            except Exception:
+                threw_in_use = True
+            assert threw_in_use, "delete_uom must block UOMs still on an Item"
+            assert cint(frappe.db.get_value("UOM", label, "enabled")) == 1
+
+            threw_builtin = False
+            try:
+                pm.delete_uom("WEIGHT")
+            except Exception:
+                threw_builtin = True
+            assert threw_builtin, "delete_uom must block built-in WEIGHT"
+            if frappe.db.exists("UOM", "WEIGHT"):
+                assert cint(frappe.db.get_value("UOM", "WEIGHT", "enabled")) == 1
+        finally:
+            if sku and frappe.db.exists("Item", sku):
+                frappe.delete_doc("Item", sku, ignore_permissions=True, force=True)
+            if frappe.db.exists("UOM", label):
+                try:
+                    pm.delete_uom(label)
+                except Exception:
+                    frappe.db.set_value("UOM", label, "enabled", 0, update_modified=False)
+            frappe.db.commit()
+
     def check_unit_sku_leaf_factor_and_cycle():
         """p20 — nested pack product of packs; cycle rejected on save."""
         from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import (
@@ -3199,6 +3252,7 @@ def suite_5_10_product_manager():
     _run("5.10.1b get_item_price_chart", check_item_price_chart, "S2")
     _run("5.10.2 get_product_rows page", check_product_rows, "S2")
     _run("5.10.3 list_uoms", check_uoms, "S3")
+    _run("5.10.3c add/remove catalog UOM", check_uom_add_remove, "S3")
     _run("5.10.3b unit_sku leaf_factor + cycle", check_unit_sku_leaf_factor_and_cycle, "S3")
     _run("5.10.4 list_item_attribute_names", check_attr_names, "S3")
     _run("5.10.5 get_brand_suggestions", check_brand_suggestions, "S3")

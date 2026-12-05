@@ -1452,6 +1452,24 @@ def list_uoms(catalog_only=1):
     return list_uoms_with_kind(catalog_only=catalog_only)
 
 
+@frappe.whitelist()
+def delete_uom(name=None):
+    """Disable a custom catalog UOM (Settings → General). Built-ins stay locked.
+
+    In-use UOMs (Item stock/weight UOM or conversion rows) cannot be removed.
+    Re-add via ``ensure_product_lookup`` to re-enable.
+    """
+    frappe.has_permission("Item", "write", throw=True)
+    if isinstance(name, (list, dict, tuple)):
+        frappe.throw(_("Name is required"))
+    label = cstr(name).strip() if name is not None else ""
+    from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import delete_catalog_uom
+
+    out = delete_catalog_uom(label)
+    frappe.db.commit()
+    return out
+
+
 @frappe.whitelist(allow_guest=True)
 def get_unit_sku_graph(item_code=None):
     """Pack DAG slice for one SKU: path to leaf, parents that pack this SKU, contents helper."""

@@ -302,6 +302,12 @@ def ensure_uom_with_kind(name: str, kind: str | None = None) -> str | None:
 		frappe.get_doc(doc).insert(ignore_permissions=True)
 		return uom_name
 
+	# Re-enable if previously removed from the catalog picker.
+	if frappe.db.has_column("UOM", "enabled") and not cint(
+		frappe.db.get_value("UOM", uom_name, "enabled")
+	):
+		frappe.db.set_value("UOM", uom_name, "enabled", 1, update_modified=False)
+
 	if want_kind and frappe.db.has_column("UOM", "custom_uom_kind"):
 		cur = cstr(frappe.db.get_value("UOM", uom_name, "custom_uom_kind") or "").strip()
 		if locked and cur and cur != locked:
@@ -313,6 +319,55 @@ def ensure_uom_with_kind(name: str, kind: str | None = None) -> str | None:
 			elif not cur:
 				frappe.db.set_value("UOM", uom_name, "custom_uom_kind", locked, update_modified=False)
 	return uom_name
+
+
+def is_builtin_uom(name) -> bool:
+	raw = _norm(name)
+	if not raw:
+		return False
+	if raw in _BUILTIN_KIND:
+		return True
+	return _norm_key(raw) in {k.lower() for k in _BUILTIN_KIND}
+
+
+def _uom_usage_count(uom_name: str) -> int:
+	"""How many catalog rows still point at this UOM (Item + conversions)."""
+	import frappe
+
+	n = 0
+	checks = [("Item", "stock_uom")]
+	if frappe.db.has_column("Item", "weight_uom"):
+		checks.append(("Item", "weight_uom"))
+	if frappe.db.exists("DocType", "UOM Conversion Detail"):
+		checks.append(("UOM Conversion Detail", "uom"))
+	if frappe.db.exists("DocType", "UOM Conversion Factor"):
+		checks.append(("UOM Conversion Factor", "from_uom"))
+		checks.append(("UOM Conversion Factor", "to_uom"))
+	for dt, field in checks:
+		try:
+			n += cint(frappe.db.count(dt, {field: uom_name}) or 0)
+		except Exception:
+			continue
+	return n
+
+
+def delete_catalog_uom(name: str) -> dict:
+	"""Disable a custom catalog UOM. Built-ins and in-use UOMs stay."""
+	import frappe
+
+	uom_name = _norm(name)
+	if not uom_name or uom_name.lower() in ("null", "undefined"):
+		frappe.throw(_("Name is required"))
+	if is_builtin_uom(uom_name):
+		frappe.throw(_("Cannot remove built-in UOM"))
+	if not frappe.db.exists("UOM", uom_name):
+		frappe.throw(_("UOM not found"))
+	if _uom_usage_count(uom_name):
+		frappe.throw(_("UOM is in use"))
+	if not frappe.db.has_column("UOM", "enabled"):
+		frappe.throw(_("Cannot remove UOM"))
+	frappe.db.set_value("UOM", uom_name, "enabled", 0)
+	return {"ok": True, "name": uom_name}
 
 
 def _item_pack_link(item_code: str) -> tuple[str | None, float]:
