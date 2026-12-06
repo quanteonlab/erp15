@@ -4788,7 +4788,6 @@ def suite_5_12_modules_read():
             "peso_display",
             "um_display",
             "rate",
-            "discount_percentage",
             "amount",
         ], sienw_paths
         assert any(
@@ -4822,7 +4821,29 @@ def suite_5_12_modules_read():
         ), sienw
         obs_box = next(e for e in sienw if isinstance(e, dict) and e.get("id") == "starter-sienw-obs-box")
         assert float(obs_box.get("y") or 0) >= 250, obs_box
-        assert sienw_items.get("id") == "starter-sienw-items-v6", sienw_items.get("id")
+        assert sienw_items.get("id") == "starter-sienw-items-v7", sienw_items.get("id")
+        # Non-fiscal invoice: no Cond. IVA / Tax status / dummy Tax ID / empty Disc.
+        assert not any(
+            isinstance(e, dict)
+            and (
+                e.get("fieldPath") == "tax_category"
+                or str(e.get("staticText") or "") in ("Tax status:", "Cond. IVA:", "IVA:", "Disc.")
+                or e.get("id") in ("starter-sienw-taxst", "starter-sienw-taxst-label")
+            )
+            for e in sienw
+        ), sienw
+        nro_path = nro.get("fieldPath")
+        assert nro_path in ("doc_no", "pedido_ref"), nro
+        assert pta._printable_tax_id("00000000000") == ""
+        assert pta._printable_tax_id("20-12345678-9") == "20-12345678-9"
+        wt_code = pta._enrich_print_line_item(
+            {"item_code": "SMOKE-WT", "qty": 1, "uom": "WEIGHT", "total_weight": 1.2}
+        )
+        assert wt_code.get("line_weigh_code") == "AW:SMOKE-WT", wt_code
+        nos_code = pta._enrich_print_line_item(
+            {"item_code": "SMOKE-NOS", "qty": 1, "uom": "Nos", "total_weight": 0}
+        )
+        assert not nos_code.get("line_weigh_code"), nos_code
         # Official EN + ES + CH seeded names (gift_core / ensure_starter).
         starter_names = {
             s.get("template_name")
@@ -4832,6 +4853,7 @@ def suite_5_12_modules_read():
         assert "Invoice (no valid.) with weights" in starter_names, starter_names
         assert "Factura No valid. Con pesos" in starter_names, starter_names
         assert "CH - Invoice (no valid.) with weights" in starter_names, starter_names
+        assert "Armado códigos peso (A4)" in starter_names, starter_names
         es_sienw = next(
             s
             for s in pta._STARTER_TEMPLATES
@@ -4843,7 +4865,7 @@ def suite_5_12_modules_read():
         )
         assert es_items, es_sienw
         es_labels = [c.get("label") for c in (es_items.get("columns") or [])]
-        assert es_labels == ["Detalle", "Unid", "Peso", "UM", "Precio", "Dto", "Total"], es_labels
+        assert es_labels == ["Detalle", "Unid", "Peso", "UM", "Precio", "Total"], es_labels
         es_els = es_sienw.get("elements") or []
         es_header = next(
             (e for e in es_els if isinstance(e, dict) and e.get("id") == "starter-sienw-title"),
@@ -4928,6 +4950,20 @@ def suite_5_12_modules_read():
             and str(e.get("id") or "").startswith("starter-dnrem-m")
             for e in remito_els
         ), remito_els
+        # Remito is not a factura — no Cond. IVA.
+        assert not any(
+            isinstance(e, dict)
+            and (
+                e.get("fieldPath") == "tax_category"
+                or str(e.get("staticText") or "") in ("Cond. IVA:", "IVA:", "Tax status:")
+            )
+            for e in remito_els
+        ), remito_els
+        fa_els = pta._ar_factura_abc_a4_elements(letter="A", cod="01", id_prefix="starter-fa-a")
+        assert any(
+            isinstance(e, dict) and e.get("fieldPath") == "tax_category" for e in fa_els
+        ), fa_els
+        assert "Armado códigos peso (A4)" in starter_names, starter_names
         assert pta._short_person_name("Administrator Administrator") == "Administrator A."
         tear_els = pta._dn_remito_a4_elements(layout="tearoff")
         tear_bar = next(

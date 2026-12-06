@@ -60,6 +60,8 @@ _STAFF_CRED_FIELDS = [
 # Synthetic "Delivery Checklist" (armado de pedido) — bound from Sales Order + warehouse/floor.
 _DELIVERY_CHECKLIST_FIELDS = [
 	{"fieldname": "name", "label": "Pedido", "fieldtype": "Data"},
+	{"fieldname": "pedido_ref", "label": "Pedido", "fieldtype": "Data"},
+	{"fieldname": "doc_no", "label": "N° documento", "fieldtype": "Data"},
 	{"fieldname": "customer_name", "label": "Cliente", "fieldtype": "Data"},
 	{"fieldname": "customer_address", "label": "Dirección", "fieldtype": "Small Text"},
 	{"fieldname": "tax_id", "label": "CUIT", "fieldtype": "Data"},
@@ -98,6 +100,7 @@ _DELIVERY_CHECKLIST_CHILD_FIELDS = [
 	{"fieldname": "warehouse", "label": "Desde", "fieldtype": "Data"},
 	{"fieldname": "location", "label": "Ubicación", "fieldtype": "Data"},
 	{"fieldname": "barcode", "label": "Codigo de Barras", "fieldtype": "Data"},
+	{"fieldname": "line_weigh_code", "label": "Código de peso", "fieldtype": "Data"},
 	{"fieldname": "is_weight_based", "label": "Por peso", "fieldtype": "Check"},
 	{"fieldname": "tax_rate", "label": "% Alic", "fieldtype": "Data"},
 	{"fieldname": "rate", "label": "Precio unitario", "fieldtype": "Currency"},
@@ -463,6 +466,10 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 		out["amount"] = "" if blank_unknown_weight_amount else 0
 	elif not _positive_float(out.get("amount")) and policy["amount"] > 0:
 		out["amount"] = round(policy["amount"], 2)
+	if weight_based or _is_catalog_weight_uom(tx_uom) or _line_needs_measured_weight(out):
+		out["line_weigh_code"] = _line_weigh_code(item_code)
+	else:
+		out["line_weigh_code"] = ""
 	if frappe.utils.cint(out.get("armado_missing")):
 		out["amount"] = 0
 		out["net_amount"] = 0
@@ -1191,7 +1198,7 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 			else ["tax_id", "tax_category", "territory", "primary_address"],
 			as_dict=True,
 		) or {}
-		tax_id = cust.get("tax_id") or ""
+		tax_id = _printable_tax_id(cust.get("tax_id"))
 		tax_category = cust.get("tax_category") or ""
 		zona = cust.get("territory") or ""
 		horario = cust.get("custom_preferred_hours") or ""
@@ -1380,6 +1387,7 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 		# Remito / SI tabs reuse this checklist when no linked DN exists —
 		# Pedido: must show the Sales Order name (Remito badge may stay empty).
 		"pedido_ref": so.name,
+		"doc_no": so.name,
 		"_map": map_out,
 	}
 	_print_totals_without_missing(doc, dropped_net)
@@ -1492,6 +1500,23 @@ def _so_print_header_row(so_name):
 	return frappe.db.get_value("Sales Order", so_name, fields, as_dict=True)
 
 
+def _printable_tax_id(raw) -> str:
+	"""CUIT/Tax ID for remito/invoice paper. Dummy all-zero IDs print blank."""
+	text = cstr(raw or "").strip()
+	if not text or text.lower() in ("null", "none", "undefined", "-"):
+		return ""
+	digits = "".join(ch for ch in text if ch.isdigit())
+	if digits and set(digits) <= {"0"}:
+		return ""
+	return text
+
+
+def _line_weigh_code(item_code) -> str:
+	"""Scannable pack-then-weigh token (Armado códigos de peso)."""
+	code = cstr(item_code or "").strip()
+	return f"AW:{code}" if code else ""
+
+
 def _party_print_meta(party_type: str, party_name: str | None) -> dict:
 	"""Shared customer/supplier fields for compact remito headers."""
 	out = {
@@ -1515,7 +1540,7 @@ def _party_print_meta(party_type: str, party_name: str | None) -> dict:
 		if frappe.db.has_column("Supplier", "supplier_primary_address"):
 			fields.append("supplier_primary_address")
 	row = frappe.db.get_value(party_type, party_name, fields, as_dict=True) or {}
-	out["tax_id"] = row.get("tax_id") or ""
+	out["tax_id"] = _printable_tax_id(row.get("tax_id"))
 	out["tax_category"] = row.get("tax_category") or ""
 	out["zona"] = row.get("territory") or ""
 	out["horario"] = row.get("custom_preferred_hours") or ""
@@ -1809,6 +1834,11 @@ def _enrich_commercial_print_doc(source_doctype: str, data: dict, rows: list) ->
 		if source_doctype == "Sales Order":
 			so_for_boxes = cstr(data.get("name") or so_for_boxes).strip()
 		data["cajas"] = _armado_boxes_for_print(so_for_boxes)
+
+	data["tax_id"] = _printable_tax_id(data.get("tax_id"))
+	if not cstr(data.get("posting_date") or "").strip():
+		data["posting_date"] = data.get("transaction_date") or data.get("delivery_date") or ""
+	data["doc_no"] = cstr(data.get("pedido_ref") or data.get("name") or "").strip()
 
 
 def _trip_row_for_delivery_note(dn_name):
@@ -2136,10 +2166,11 @@ def _ar_documento_no_valido_a4_elements(
 		{"fieldPath": "amount", "label": "Importe", "width": 22},
 	]
 	# Dense header (mm): title → N° → Fecha → party rows @ ~5 mm.
+	# No Cond. IVA / Responsable Inscripto — this form is not a factura.
 	y_title, y_nro, y_fecha = 4, 10, 15
-	y_party, y_dir, y_iva, y_ri = 22, 27, 32, 37
+	y_party, y_dir, y_meta = 22, 27, 32
 	# Clear gap under party block so last row never collides with table header.
-	y_items = 50
+	y_items = 42
 	# Footer pinned near A4 bottom with tight Subtotal / TOTAL / firma stack.
 	y_sub, y_tot, y_firma, y_firma_line = 268, 275, 283, 290
 	h_items = y_sub - y_items - 3  # ~215
@@ -2271,36 +2302,11 @@ def _ar_documento_no_valido_a4_elements(
 			"textColor": "#0f172a",
 		},
 		{
-			"id": f"{p}-iva-label",
-			"kind": "text",
-			"x": 12,
-			"y": y_iva,
-			"width": 28,
-			"height": 4.5,
-			"staticText": "IVA:",
-			"fontSize": fs,
-			"align": "left",
-			"textColor": "#1e3a5f",
-		},
-		{
-			"id": f"{p}-iva",
-			"kind": "field",
-			"x": 40,
-			"y": y_iva,
-			"width": 52,
-			"height": 4.5,
-			"fieldPath": "tax_category",
-			"label": "IVA",
-			"fontSize": fs,
-			"align": "left",
-			"textColor": "#0f172a",
-		},
-		{
 			"id": f"{p}-cuit-label",
 			"kind": "text",
-			"x": 98,
-			"y": y_iva,
-			"width": 18,
+			"x": 12,
+			"y": y_meta,
+			"width": 28,
 			"height": 4.5,
 			"staticText": "CUIT:",
 			"fontSize": fs,
@@ -2310,8 +2316,8 @@ def _ar_documento_no_valido_a4_elements(
 		{
 			"id": f"{p}-cuit",
 			"kind": "field",
-			"x": 116,
-			"y": y_iva,
+			"x": 40,
+			"y": y_meta,
 			"width": 52,
 			"height": 4.5,
 			"fieldPath": "tax_id",
@@ -2321,35 +2327,10 @@ def _ar_documento_no_valido_a4_elements(
 			"textColor": "#0f172a",
 		},
 		{
-			"id": f"{p}-ri-label",
-			"kind": "text",
-			"x": 12,
-			"y": y_ri,
-			"width": 42,
-			"height": 4.5,
-			"staticText": "Responsable Inscripto :",
-			"fontSize": fs,
-			"align": "left",
-			"textColor": "#1e3a5f",
-		},
-		{
-			"id": f"{p}-ri",
-			"kind": "field",
-			"x": 54,
-			"y": y_ri,
-			"width": 40,
-			"height": 4.5,
-			"fieldPath": "tax_category",
-			"label": "Responsable Inscripto",
-			"fontSize": fs,
-			"align": "left",
-			"textColor": "#0f172a",
-		},
-		{
 			"id": f"{p}-cond-label",
 			"kind": "text",
 			"x": 98,
-			"y": y_ri,
+			"y": y_meta,
 			"width": 40,
 			"height": 4.5,
 			"staticText": "Condición de Venta :",
@@ -2361,7 +2342,7 @@ def _ar_documento_no_valido_a4_elements(
 			"id": f"{p}-cond",
 			"kind": "field",
 			"x": 138,
-			"y": y_ri,
+			"y": y_meta,
 			"width": 57,
 			"height": 4.5,
 			"fieldPath": "payment_terms_template",
@@ -2695,13 +2676,15 @@ def _compact_party_doc_header_elements(
 	font: int = 10,
 	y0: int = 10,
 	show_party_totals: bool = False,
+	show_cond_iva: bool = False,
 	importe_field: str = "grand_total",
 	peso_field: str = "total_weight",
 ) -> list:
 	"""Compressed two-column header (Armado style): party box + doc badge + meta grid.
 
-	When ``show_party_totals``, Total Importe / Total Peso sit under Cond. IVA inside
-	the client box (frees the page footer for the tear-off strip).
+	Remitos / non-fiscal invoices omit Cond. IVA (that line is Factura A only).
+	When ``show_party_totals``, Total Importe / Total Peso sit in the client box
+	(frees the page footer for the tear-off strip).
 
 	``wide_meta`` = (label, fieldPath) or a list of those — full-width rows under
 	the badge (Pedido / Remito names that do not fit the 2-col meta cells).
@@ -2782,33 +2765,38 @@ def _compact_party_doc_header_elements(
 				"align": "left",
 				"textColor": "#0f172a",
 			},
-			{
-				"id": f"{p}-cond-label",
-				"kind": "text",
-				"x": cli_x + 2,
-				"y": y0 + 13,
-				"width": 22,
-				"height": 4.5,
-				"staticText": cond_label,
-				"fontSize": fs_sm,
-				"align": "left",
-				"textColor": "#0f172a",
-			},
-			{
-				"id": f"{p}-cond",
-				"kind": "field",
-				"x": cli_x + 24,
-				"y": y0 + 13,
-				"width": col_w - 28,
-				"height": 4.5,
-				"fieldPath": cond_field,
-				"label": cond_label,
-				"fontSize": fs_sm,
-				"align": "left",
-				"textColor": "#0f172a",
-			},
 		]
 	)
+	if show_cond_iva:
+		els.extend(
+			[
+				{
+					"id": f"{p}-cond-label",
+					"kind": "text",
+					"x": cli_x + 2,
+					"y": y0 + 13,
+					"width": 22,
+					"height": 4.5,
+					"staticText": cond_label,
+					"fontSize": fs_sm,
+					"align": "left",
+					"textColor": "#0f172a",
+				},
+				{
+					"id": f"{p}-cond",
+					"kind": "field",
+					"x": cli_x + 24,
+					"y": y0 + 13,
+					"width": col_w - 28,
+					"height": 4.5,
+					"fieldPath": cond_field,
+					"label": cond_label,
+					"fontSize": fs_sm,
+					"align": "left",
+					"textColor": "#0f172a",
+				},
+			]
+		)
 	if show_party_totals:
 		els.extend(
 			[
@@ -3136,6 +3124,7 @@ def _compact_commercial_a4_elements(
 	layout: str = "classic",
 	doc_badge_field: str = "name",
 	wide_meta: tuple | None = None,
+	show_cond_iva: bool = False,
 ):
 	"""Armado-style A4: compact header + multi-column line items + footer.
 
@@ -3179,6 +3168,7 @@ def _compact_commercial_a4_elements(
 		wide_meta=wide_meta,
 		font=font,
 		show_party_totals=use_tear,
+		show_cond_iva=show_cond_iva,
 	)
 	if disclaimer:
 		elements.append(
@@ -3436,8 +3426,8 @@ def _pr_remito_a4_elements(id_prefix: str = "starter-prrem", *, disclaimer: str 
 		meta_rows=[
 			("Fecha:", "posting_date", "PO:", "pedido_ref"),
 			("Almacen:", "set_warehouse", "CUIT:", "tax_id"),
-			("Cond. IVA:", "tax_category", "Vend:", "vendedor"),
-			("Zona:", "zona", "Horario:", "horario"),
+			("Vend:", "vendedor", "Zona:", "zona"),
+			("Horario:", "horario", "", ""),
 		],
 		columns=[
 			{"fieldPath": "code_display", "label": "Codigo", "width": 28},
@@ -3449,7 +3439,7 @@ def _pr_remito_a4_elements(id_prefix: str = "starter-prrem", *, disclaimer: str 
 		],
 		footer_kind="receipt",
 		disclaimer=disclaimer,
-		items_id_suffix="v2",
+		items_id_suffix="v3",
 	)
 
 
@@ -3457,17 +3447,17 @@ def _en_sales_invoice_commercial_a4_elements(id_prefix: str = "starter-sien"):
 	"""English A4 Sales Invoice matching the commercial paper form.
 
 	Layout (top → bottom), dense vertical pitch (~4 mm rows) + larger type:
-	- Title / invoice # / date (top-right)
-	- Customer box: Customer, Address, Tax status, Tax ID
+	- Title / Pedido / date (top-right)
+	- Customer box: Customer, Address (no Cond. IVA / Tax status — not a factura)
 	- Line table: Code, Description, Units, Quantity, UOM, Price, Disc., Total
 	- Observations + totals near page bottom (no signature block)
 	"""
 	p = id_prefix
 	# Tall items band pushes Observaciones / Totals toward the bottom of A4.
 	y_title, y_nro, y_fecha = 5, 10, 14
-	y_cli_box, h_cli_box = 19, 14
-	y_cli, y_addr, y_tax = 20, 24.5, 29
-	y_items = 36
+	y_cli_box, h_cli_box = 19, 10
+	y_cli, y_addr = 20, 24.5
+	y_items = 32
 	h_obs_box = 22
 	h_tot_box = 16
 	# Leave ~8mm under footer boxes on 297mm canvas.
@@ -3494,11 +3484,11 @@ def _en_sales_invoice_commercial_a4_elements(id_prefix: str = "starter-sien"):
 		{
 			"id": f"{p}-nro-label",
 			"kind": "text",
-			"x": 128,
+			"x": 114,
 			"y": y_nro,
-			"width": 18,
+			"width": 32,
 			"height": 4,
-			"staticText": "No.",
+			"staticText": "Pedido:",
 			"fontSize": 11,
 			"bold": True,
 			"align": "right",
@@ -3511,8 +3501,8 @@ def _en_sales_invoice_commercial_a4_elements(id_prefix: str = "starter-sien"):
 			"y": y_nro,
 			"width": 49,
 			"height": 4,
-			"fieldPath": "name",
-			"label": "Invoice No.",
+			"fieldPath": "doc_no",
+			"label": "Pedido",
 			"fontSize": 11,
 			"bold": True,
 			"align": "right",
@@ -3521,9 +3511,9 @@ def _en_sales_invoice_commercial_a4_elements(id_prefix: str = "starter-sien"):
 		{
 			"id": f"{p}-fecha-label",
 			"kind": "text",
-			"x": 128,
+			"x": 114,
 			"y": y_fecha,
-			"width": 18,
+			"width": 32,
 			"height": 4,
 			"staticText": "Date:",
 			"fontSize": 11,
@@ -3604,56 +3594,6 @@ def _en_sales_invoice_commercial_a4_elements(id_prefix: str = "starter-sien"):
 			"fieldPath": "customer_address",
 			"label": "Address",
 			"fontSize": 10,
-			"align": "left",
-			"textColor": "#0f172a",
-		},
-		{
-			"id": f"{p}-taxst-label",
-			"kind": "text",
-			"x": 14,
-			"y": y_tax,
-			"width": 30,
-			"height": 4,
-			"staticText": "Tax status:",
-			"fontSize": 11,
-			"align": "left",
-			"textColor": "#0f172a",
-		},
-		{
-			"id": f"{p}-taxst",
-			"kind": "field",
-			"x": 44,
-			"y": y_tax,
-			"width": 68,
-			"height": 4,
-			"fieldPath": "tax_category",
-			"label": "Tax status",
-			"fontSize": 11,
-			"align": "left",
-			"textColor": "#0f172a",
-		},
-		{
-			"id": f"{p}-taxid-label",
-			"kind": "text",
-			"x": 118,
-			"y": y_tax,
-			"width": 18,
-			"height": 4,
-			"staticText": "Tax ID:",
-			"fontSize": 11,
-			"align": "left",
-			"textColor": "#0f172a",
-		},
-		{
-			"id": f"{p}-taxid",
-			"kind": "field",
-			"x": 136,
-			"y": y_tax,
-			"width": 58,
-			"height": 4,
-			"fieldPath": "tax_id",
-			"label": "Tax ID",
-			"fontSize": 11,
 			"align": "left",
 			"textColor": "#0f172a",
 		},
@@ -3875,7 +3815,9 @@ def _en_sales_invoice_commercial_a4_elements(id_prefix: str = "starter-sien"):
 def _en_sales_invoice_with_weights_a4_elements(id_prefix: str = "starter-sienw"):
 	"""English non-fiscal Sales Invoice with Unid / Peso / UM (Uni|Kil).
 
-	Photo form columns: Description, Units, Weight, UM, Price, Disc., Total.
+	Photo form columns: Description, Units, Weight, UM, Price, Total.
+	No Disc. column (empty numerals) and no Cond. IVA / Tax status
+	(this is not a factura).
 	Peso shows measured kg or '-' when the line is not sold by weight.
 	UM is always 3 letters (Uni / Kil) — never NOS.
 
@@ -3899,17 +3841,16 @@ def _en_sales_invoice_with_weights_a4_elements(id_prefix: str = "starter-sienw")
 	for el in elements:
 		if not isinstance(el, dict) or el.get("kind") != "line-items":
 			continue
-		# v6: Detalle ~half the row via relative column weights.
-		el["id"] = f"{id_prefix}-items-v6"
+		# v7: drop empty Disc. column; Detalle ~half the row via relative weights.
+		el["id"] = f"{id_prefix}-items-v7"
 		# Relative weights (renderer → %): Detalle gets ~half the row.
 		el["columns"] = [
-			{"fieldPath": "item_name", "label": "Description", "width": 78},
+			{"fieldPath": "item_name", "label": "Description", "width": 90},
 			{"fieldPath": "units_qty", "label": "Units", "width": 12},
 			{"fieldPath": "peso_display", "label": "Weight", "width": 14},
 			{"fieldPath": "um_display", "label": "UM", "width": 10},
 			{"fieldPath": "rate", "label": "Price", "width": 16},
-			{"fieldPath": "discount_percentage", "label": "Disc.", "width": 12},
-			{"fieldPath": "amount", "label": "Total", "width": 16},
+			{"fieldPath": "amount", "label": "Total", "width": 18},
 		]
 		break
 	return elements
@@ -3922,20 +3863,13 @@ def _si_compact_a4_elements(
 	layout: str = "classic",
 ):
 	"""Sales Invoice / non-fiscal compact — Armado header + money columns."""
+	# Non-fiscal SI: never print Cond. IVA (Factura A/B/C keeps it).
 	meta = [
 		("Fecha:", "posting_date", "Pedido:", "pedido_ref"),
 		("Vend:", "vendedor", "Zona:", "zona"),
-		("CUIT:", "tax_id", "Cond. IVA:", "tax_category"),
+		("CUIT:", "tax_id", "Fletero:", "fletero"),
 		("Pago:", "mode_of_payment", "Horario:", "horario"),
 	]
-	if layout == "tearoff":
-		# Tear strip needs fletero visible in the header meta too.
-		meta = [
-			("Fecha:", "posting_date", "Pedido:", "pedido_ref"),
-			("Vend:", "vendedor", "Zona:", "zona"),
-			("CUIT:", "tax_id", "Fletero:", "fletero"),
-			("Pago:", "mode_of_payment", "Horario:", "horario"),
-		]
 	return _compact_commercial_a4_elements(
 		id_prefix=id_prefix,
 		party_label="CLIENTE:",
@@ -4771,6 +4705,78 @@ def _ar_factura_abc_a4_elements(
 	return els
 
 
+def _ar_armado_weigh_codes_a4_elements(id_prefix: str = "starter-awcode"):
+	"""A4 sheet of pack-then-weigh codes (QR + SKU) so pickers scan after packing."""
+	p = id_prefix
+	return [
+		{
+			"id": f"{p}-title",
+			"kind": "text",
+			"x": 10,
+			"y": 8,
+			"width": 190,
+			"height": 7,
+			"staticText": "Códigos de peso",
+			"fontSize": 14,
+			"bold": True,
+			"align": "left",
+			"textColor": "#0f172a",
+		},
+		{
+			"id": f"{p}-ped-l",
+			"kind": "text",
+			"x": 10,
+			"y": 16,
+			"width": 22,
+			"height": 5,
+			"staticText": "Pedido:",
+			"fontSize": 11,
+			"bold": True,
+		},
+		{
+			"id": f"{p}-ped",
+			"kind": "field",
+			"x": 32,
+			"y": 16,
+			"width": 80,
+			"height": 5,
+			"fieldPath": "name",
+			"label": "Pedido",
+			"fontSize": 11,
+			"bold": True,
+		},
+		{
+			"id": f"{p}-cli",
+			"kind": "field",
+			"x": 114,
+			"y": 16,
+			"width": 86,
+			"height": 5,
+			"fieldPath": "customer_name",
+			"label": "Cliente",
+			"fontSize": 11,
+		},
+		{
+			"id": f"{p}-items-v1",
+			"kind": "line-items",
+			"x": 10,
+			"y": 24,
+			"width": 190,
+			"height": 260,
+			"childTableFieldname": "items",
+			"headerBg": "#64748b",
+			"headerColor": "#ffffff",
+			"fontSize": 10,
+			"columns": [
+				{"fieldPath": "line_weigh_code", "label": "QR", "width": 28, "cellKind": "qrcode"},
+				{"fieldPath": "item_code", "label": "Código", "width": 28},
+				{"fieldPath": "item_name", "label": "Detalle", "width": 90},
+				{"fieldPath": "qty_display", "label": "Cant.", "width": 22},
+			],
+		},
+	]
+
+
 # Classic paper-form column sets (páginas 1–3 from client photos).
 _CLASSIC_SISTEMA_COLUMNS = [
 	{"fieldPath": "item_code", "label": "Código", "width": 22},
@@ -4809,7 +4815,7 @@ _STARTER_TEMPLATES = [
 		"gift": True,
 		"resync": True,
 		# v2: denser header/footer + larger type
-		"resync_if_missing_id": "starter-clssis-notitle-v4",
+		"resync_if_missing_id": "starter-clssis-noiva-v5",
 		"skip_locale_expand": True,
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_documento_no_valido_a4_elements(
@@ -4822,7 +4828,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-clssis-notitle-v4",
+				"id": "starter-clssis-noiva-v5",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -4842,7 +4848,7 @@ _STARTER_TEMPLATES = [
 		"gift": True,
 		"resync": True,
 		# v2: denser header/footer + larger type
-		"resync_if_missing_id": "starter-clsfac-notitle-v4",
+		"resync_if_missing_id": "starter-clsfac-noiva-v5",
 		"skip_locale_expand": True,
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_documento_no_valido_a4_elements(
@@ -4855,7 +4861,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-clsfac-notitle-v4",
+				"id": "starter-clsfac-noiva-v5",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -4875,7 +4881,7 @@ _STARTER_TEMPLATES = [
 		"gift": True,
 		"resync": True,
 		# v2: denser header/footer + larger type
-		"resync_if_missing_id": "starter-clsrem-items-v3",
+		"resync_if_missing_id": "starter-clsrem-noiva-v5",
 		"skip_locale_expand": True,
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_documento_no_valido_a4_elements(
@@ -4885,7 +4891,20 @@ _STARTER_TEMPLATES = [
 			columns=_CLASSIC_REMITO_COLUMNS,
 			show_money_totals=False,
 			items_id="starter-clsrem-items-v3",
-		),
+		)
+		+ [
+			{
+				"id": "starter-clsrem-noiva-v5",
+				"kind": "shape",
+				"x": 0,
+				"y": 0,
+				"width": 0.1,
+				"height": 0.1,
+				"shapeType": "rect",
+				"color": "transparent",
+				"filled": False,
+			}
+		],
 	},
 	{
 		"template_name": "Classic · Entregas / Armado (A4)",
@@ -4952,7 +4971,7 @@ _STARTER_TEMPLATES = [
 		"gift": True,
 		"resync": True,
 		# v6: 50/50 CLIENTE|Pedido header (Cargado datetime).
-		"resync_if_missing_id": "starter-siad-nodisclaimer-v7",
+		"resync_if_missing_id": "starter-siad-noiva-v8",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _si_compact_a4_elements(
 			id_prefix="starter-siad",
@@ -4960,7 +4979,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-siad-nodisclaimer-v7",
+				"id": "starter-siad-noiva-v8",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -4980,7 +4999,7 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		"resync_if_missing_id": "starter-siadtear-nodisclaimer-v8",
+		"resync_if_missing_id": "starter-siadtear-noiva-v9",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _si_compact_a4_elements(
 			id_prefix="starter-siadtear",
@@ -4988,7 +5007,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-siadtear-nodisclaimer-v8",
+				"id": "starter-siadtear-noiva-v9",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5008,12 +5027,25 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		# v5: wider Description column weight.
-		"resync_if_missing_id": "starter-sien-items-v5",
+		# v6: no Tax status / Tax ID (not a factura); Pedido instead of empty No.
+		"resync_if_missing_id": "starter-sien-noiva-v6",
 		# English first — do not auto-clone ES/CH until explicitly approved.
 		"skip_locale_expand": True,
 		"margin_mm": [8, 8, 8, 8],
-		"elements": _en_sales_invoice_commercial_a4_elements(id_prefix="starter-sien"),
+		"elements": _en_sales_invoice_commercial_a4_elements(id_prefix="starter-sien")
+		+ [
+			{
+				"id": "starter-sien-noiva-v6",
+				"kind": "shape",
+				"x": 0,
+				"y": 0,
+				"width": 0.1,
+				"height": 0.1,
+				"shapeType": "rect",
+				"color": "transparent",
+				"filled": False,
+			}
+		],
 	},
 	# ── Sales Invoice · non-fiscal with Unid/Peso/UM (EN + ES + CH) ────
 	{
@@ -5023,8 +5055,8 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		# v6: Detalle ~half-row via relative column weights.
-		"resync_if_missing_id": "starter-sienw-notitle-v7",
+		# v8: no Cond. IVA / Tax status; no Disc. column; Pedido instead of empty No.
+		"resync_if_missing_id": "starter-sienw-noiva-v8",
 		# Official locale names (seeded via gift_core / ensure_starter).
 		"locale_names": {
 			"es": "Factura No valid. Con pesos",
@@ -5034,7 +5066,7 @@ _STARTER_TEMPLATES = [
 		"elements": _en_sales_invoice_with_weights_a4_elements(id_prefix="starter-sienw")
 		+ [
 			{
-				"id": "starter-sienw-notitle-v7",
+				"id": "starter-sienw-noiva-v8",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5245,7 +5277,7 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		"resync_if_missing_id": "starter-prad-items-v2",
+		"resync_if_missing_id": "starter-prad-items-v3",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _pr_remito_a4_elements(
 			id_prefix="starter-prad",
@@ -5259,7 +5291,7 @@ _STARTER_TEMPLATES = [
 		"is_default": True,
 		"gift": True,
 		"resync": True,
-		"resync_if_missing_id": "starter-prrem-items-v2",
+		"resync_if_missing_id": "starter-prrem-items-v3",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _pr_remito_a4_elements(id_prefix="starter-prrem"),
 	},
@@ -5270,7 +5302,7 @@ _STARTER_TEMPLATES = [
 		"paper_kind": "A4",
 		"is_default": False,
 		"resync": True,
-		"resync_if_missing_id": "starter-pra4a-items-v2",
+		"resync_if_missing_id": "starter-pra4a-items-v3",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _pr_remito_a4_elements(id_prefix="starter-pra4a"),
 	},
@@ -5501,7 +5533,7 @@ _STARTER_TEMPLATES = [
 		"gift": True,
 		"resync": True,
 		# v7: Armado/Facturado as empty hand-mark checkboxes (not SI/NO).
-		"resync_if_missing_id": "starter-peso-classic-v7",
+		"resync_if_missing_id": "starter-peso-noiva-v8",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_entregas_checklist_a4_elements(
 			id_prefix="starter-peso",
@@ -5512,7 +5544,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-peso-classic-v7",
+				"id": "starter-peso-noiva-v8",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5531,7 +5563,7 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		"resync_if_missing_id": "starter-alm-classic-v7",
+		"resync_if_missing_id": "starter-alm-noiva-v8",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_entregas_checklist_a4_elements(
 			id_prefix="starter-alm",
@@ -5542,7 +5574,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-alm-classic-v7",
+				"id": "starter-alm-noiva-v8",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5561,7 +5593,7 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		"resync_if_missing_id": "starter-almmap-classic-v7",
+		"resync_if_missing_id": "starter-almmap-noiva-v8",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_entregas_checklist_a4_elements(
 			id_prefix="starter-almmap",
@@ -5572,7 +5604,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-almmap-classic-v7",
+				"id": "starter-almmap-noiva-v8",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5593,7 +5625,7 @@ _STARTER_TEMPLATES = [
 		"gift": True,
 		"resync": True,
 		# v9: empty Armado/Facturado checkboxes + tear strips near page bottom.
-		"resync_if_missing_id": "starter-pesotear-tear-cutbar-v9",
+		"resync_if_missing_id": "starter-pesotear-noiva-v10",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _ar_entregas_checklist_a4_elements(
 			id_prefix="starter-pesotear",
@@ -5604,7 +5636,7 @@ _STARTER_TEMPLATES = [
 		)
 		+ [
 			{
-				"id": "starter-pesotear-tear-cutbar-v9",
+				"id": "starter-pesotear-noiva-v10",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5692,6 +5724,30 @@ _STARTER_TEMPLATES = [
 			},
 		],
 	},
+	{
+		"template_name": "Armado códigos peso (A4)",
+		"source_doctype": "Delivery Checklist",
+		"paper_kind": "A4",
+		"is_default": False,
+		"gift": True,
+		"resync": True,
+		"resync_if_missing_id": "starter-awcode-v1",
+		"margin_mm": [8, 8, 8, 8],
+		"elements": _ar_armado_weigh_codes_a4_elements(id_prefix="starter-awcode")
+		+ [
+			{
+				"id": "starter-awcode-v1",
+				"kind": "shape",
+				"x": 0,
+				"y": 0,
+				"width": 0.1,
+				"height": 0.1,
+				"shapeType": "rect",
+				"color": "transparent",
+				"filled": False,
+			}
+		],
+	},
 	# ── Delivery Note · A4 remito (compact Armado header) ───────────────
 	{
 		"template_name": "Remito (A4)",
@@ -5700,13 +5756,13 @@ _STARTER_TEMPLATES = [
 		"is_default": True,
 		"gift": True,
 		"resync": True,
-		# v11: drop Desde col; Uni/Cantidad without English WEIGHT token.
-		"resync_if_missing_id": "starter-dnrem-nodesde-v11",
+		# v12: no Cond. IVA on remito (not a factura).
+		"resync_if_missing_id": "starter-dnrem-noiva-v12",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _dn_remito_a4_elements(id_prefix="starter-dnrem", layout="classic")
 		+ [
 			{
-				"id": "starter-dnrem-nodesde-v11",
+				"id": "starter-dnrem-noiva-v12",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5726,12 +5782,12 @@ _STARTER_TEMPLATES = [
 		"is_default": False,
 		"gift": True,
 		"resync": True,
-		"resync_if_missing_id": "starter-dnremtear-nodesde-v11",
+		"resync_if_missing_id": "starter-dnremtear-noiva-v12",
 		"margin_mm": [8, 8, 8, 8],
 		"elements": _dn_remito_a4_elements(id_prefix="starter-dnremtear", layout="tearoff")
 		+ [
 			{
-				"id": "starter-dnremtear-nodesde-v11",
+				"id": "starter-dnremtear-noiva-v12",
 				"kind": "shape",
 				"x": 0,
 				"y": 0,
@@ -5865,6 +5921,9 @@ def _localize_print_text(text: str, locale: str) -> str:
 		"Desde": ("Desde", "库位"),
 		"Ubicación": ("Ubicación", "位置"),
 		"Codigo de Barras": ("Codigo de Barras", "条码"),
+		"Códigos de peso": ("Códigos de peso", "称重码"),
+		"Código de peso": ("Código de peso", "称重码"),
+		"QR": ("QR", "二维码"),
 		"Cliente": ("Cliente", "客户"),
 		"Cliente :": ("Cliente :", "客户："),
 		"Almacen": ("Almacen", "仓库"),
