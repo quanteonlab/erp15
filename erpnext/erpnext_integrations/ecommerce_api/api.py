@@ -6369,6 +6369,7 @@ def create_guest_preorder(
 	pickup_eta=None,
 	pickup_window_start=None,
 	pickup_location=None,
+	requires_factura_a=None,
 ):
 	"""
 	Create a draft Sales Order to represent a guest preorder (no payment).
@@ -6385,6 +6386,9 @@ def create_guest_preorder(
 	``client_pin``: catalog client PIN (6 digits). When valid, the SO is created as
 	Orden for that Customer and parked in Revisar (yellow tag) for the assigned
 	salesman or any admin — not a walk-in Consulta.
+
+	``requires_factura_a``: staff «Requiere Factura A» at create (1/0).
+	Blank / omitted leaves the order unmarked.
 
 	``fulfillment_mode`` / ``pickup_eta`` / ``pickup_window_start``: staff
 	«viene a retirar» at create. Mode ``customer_pickup`` stamps fulfillment
@@ -6820,6 +6824,7 @@ def create_guest_preorder(
 			pickup_eta=pickup_eta or delivery_date,
 			allow_empty_location=True,
 		)
+	_stamp_requires_factura_a_on_create(so, requires_factura_a)
 
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
@@ -8873,6 +8878,36 @@ def _attach_factura_a_fields(rows):
 			or cstr(pod.get("payment_summary") or pod.get("payment_method") or "").strip()
 			or None
 		)
+
+
+def _coerce_requires_factura_a_flag(raw):
+	"""1, 0, or None when the client omitted / sent a blank token."""
+	if raw is None:
+		return None
+	text = cstr(raw).strip().lower()
+	if text in ("", "null", "none", "undefined"):
+		return None
+	if text in ("0", "false", "no", "n", "off"):
+		return 0
+	if text in ("1", "true", "yes", "y", "on"):
+		return 1
+	return 1 if raw else 0
+
+
+def _stamp_requires_factura_a_on_create(so, raw) -> None:
+	"""Staff checkbox at create. Blank / omitted leaves the order unmarked."""
+	req = _coerce_requires_factura_a_flag(raw)
+	if req is None or not frappe.db.has_column("Sales Order", "custom_requires_factura_a"):
+		return
+	updates = {
+		"custom_requires_factura_a": req,
+		"custom_factura_a_status": "pending" if req else "na",
+	}
+	if not frappe.db.has_column("Sales Order", "custom_factura_a_status"):
+		updates.pop("custom_factura_a_status", None)
+	if not updates:
+		return
+	frappe.db.set_value("Sales Order", so.name, updates, update_modified=False)
 
 
 @frappe.whitelist(allow_guest=True)

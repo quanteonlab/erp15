@@ -771,7 +771,44 @@ def suite_5_5_promotions():
     )
     _run("5.5.5 Coupon lifecycle (create / public list / validate / cancel / delete)", check_coupon_lifecycle, "S3")
     _run("5.5.6 Used coupon cannot be deleted; exhausted coupon is refused", check_coupon_used_cannot_be_deleted, "S3")
+    def check_create_requires_factura_a():
+        """Staff «Requiere Factura A» at create stamps pending; blank token stays unmarked."""
+        if not frappe.db.has_column("Sales Order", "custom_requires_factura_a"):
+            return
+        item = _get_test_item()
+        names = []
+        try:
+            marked = api.create_guest_preorder(
+                items=[{"item_code": item["item_code"], "qty": 1, "rate": 10}],
+                guest_name="Smoke Factura A",
+                requires_factura_a=1,
+            )
+            names.append(marked.get("preorder_name"))
+            so_name = marked.get("preorder_name")
+            assert cint(frappe.db.get_value("Sales Order", so_name, "custom_requires_factura_a")) == 1
+            assert (
+                frappe.db.get_value("Sales Order", so_name, "custom_factura_a_status") == "pending"
+            )
+            blank = api.create_guest_preorder(
+                items=[{"item_code": item["item_code"], "qty": 1, "rate": 10}],
+                guest_name="Smoke Factura A blank",
+                requires_factura_a="null",
+            )
+            names.append(blank.get("preorder_name"))
+            assert not cint(
+                frappe.db.get_value(
+                    "Sales Order", blank.get("preorder_name"), "custom_requires_factura_a"
+                )
+                or 0
+            )
+        finally:
+            for name in names:
+                if name and frappe.db.exists("Sales Order", name):
+                    frappe.delete_doc("Sales Order", name, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
     _run("5.5.7 create_guest_preorder applies a coupon server-side", check_guest_preorder_with_coupon, "S1")
+    _run("5.5.7b create_guest_preorder stamps Requiere Factura A", check_create_requires_factura_a, "S1")
     _run("5.5.8 Delivery promos: base fee, free-over / % off, cancel", check_delivery_promos_lifecycle, "S3")
     _run("5.5.9 create_guest_preorder books the delivery fee as a service line", check_guest_preorder_with_delivery, "S1")
     _run("5.5.10 min_qty/max_qty window for Price + Product rules", check_min_max_qty_window, "S1")
