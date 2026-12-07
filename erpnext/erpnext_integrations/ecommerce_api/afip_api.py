@@ -980,6 +980,19 @@ def list_afip_invoices(from_date=None, to_date=None):
 		except Exception:
 			pass
 
+	company = None
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.company_context import resolve_company
+
+		company = resolve_company()
+	except Exception:
+		company = None
+	params = {"start": start, "end": end}
+	company_sql = ""
+	if company:
+		params["company"] = company
+		company_sql = "AND company = %(company)s"
+
 	has_time = frappe.db.has_column("Sales Invoice", "posting_time")
 	time_sql = "posting_time" if has_time else "NULL AS posting_time"
 	inv_rows = frappe.db.sql(
@@ -989,6 +1002,7 @@ def list_afip_invoices(from_date=None, to_date=None):
 		FROM `tabSales Invoice`
 		WHERE docstatus = 1
 		  AND posting_date BETWEEN %(start)s AND %(end)s
+		  {company_sql}
 		  AND (
 		    IFNULL(remarks, '') LIKE '%%invoice_mode:%%'
 		    OR IFNULL(remarks, '') LIKE '%%is_borrador:%%'
@@ -997,7 +1011,7 @@ def list_afip_invoices(from_date=None, to_date=None):
 		ORDER BY posting_date DESC, name DESC
 		LIMIT 400
 		""",
-		{"start": start, "end": end},
+		params,
 		as_dict=True,
 	)
 	names = [r.name for r in inv_rows]
@@ -1045,18 +1059,149 @@ def list_afip_invoices(from_date=None, to_date=None):
 		out.append(
 			{
 				"name": r.name,
+				"side": "sale",
 				"date": posted,
 				"time": cstr(r.posting_time or "").strip() or None,
 				"kind": kind,
 				"customer": r.customer,
 				"customer_name": r.customer_name or r.customer,
 				"sales_order": pedido_by_si.get(r.name) or snap.get("pedido"),
+				"purchase_order": None,
+				"bill_no": None,
 				"grand_total": flt(r.grand_total),
 				"currency": r.currency,
 				"cae": cae,
 				"afip": afip,
 			}
 		)
+
+	# Compras de esta empresa: órdenes (API de compras), facturas de proveedor y pagos.
+	has_inv_ref = frappe.db.has_column("Purchase Order", "custom_supplier_invoice_ref")
+	ref_sql = "custom_supplier_invoice_ref" if has_inv_ref else "NULL AS custom_supplier_invoice_ref"
+	po_rows = frappe.db.sql(
+		f"""
+		SELECT name, transaction_date, supplier, supplier_name, grand_total,
+		       currency, status, docstatus, {ref_sql}
+		FROM `tabPurchase Order`
+		WHERE docstatus < 2
+		  AND transaction_date BETWEEN %(start)s AND %(end)s
+		  {company_sql}
+		ORDER BY transaction_date DESC, name DESC
+		LIMIT 400
+		""",
+		params,
+		as_dict=True,
+	)
+	for r in po_rows:
+		posted = str(r.transaction_date) if r.transaction_date else None
+		out.append(
+			{
+				"name": r.name,
+				"side": "purchase",
+				"date": posted,
+				"time": None,
+				"kind": "compra",
+				"customer": r.supplier,
+				"customer_name": r.supplier_name or r.supplier,
+				"sales_order": None,
+				"purchase_order": r.name,
+				"bill_no": cstr(getattr(r, "custom_supplier_invoice_ref", None) or "").strip() or None,
+				"grand_total": flt(r.grand_total),
+				"currency": r.currency,
+				"cae": None,
+				"afip": "local",
+			}
+		)
+
+	# Compras de esta empresa: facturas de proveedor y pagos al proveedor.
+	has_bill = frappe.db.has_column("Purchase Invoice", "bill_no")
+	bill_sql = "bill_no" if has_bill else "NULL AS bill_no"
+	pi_rows = frappe.db.sql(
+		f"""
+		SELECT name, posting_date, supplier, supplier_name, grand_total,
+		       currency, is_return, {bill_sql}
+		FROM `tabPurchase Invoice`
+		WHERE docstatus = 1
+		  AND posting_date BETWEEN %(start)s AND %(end)s
+		  {company_sql}
+		ORDER BY posting_date DESC, name DESC
+		LIMIT 400
+		""",
+		params,
+		as_dict=True,
+	)
+	pi_names = [r.name for r in pi_rows]
+	po_by_pi = {}
+	if pi_names:
+		for item in frappe.get_all(
+			"Purchase Invoice Item",
+			filters={"parent": ["in", pi_names]},
+			fields=["parent", "purchase_order"],
+			limit_page_length=2000,
+			ignore_permissions=True,
+		):
+			po = cstr(item.get("purchase_order") or "").strip()
+			if po and item.parent not in po_by_pi:
+				po_by_pi[item.parent] = po
+	for r in pi_rows:
+		is_return = cint(r.is_return)
+		posted = str(r.posting_date) if r.posting_date else None
+		out.append(
+			{
+				"name": r.name,
+				"side": "purchase",
+				"date": posted,
+				"time": None,
+				"kind": "compra_credit" if is_return else "compra",
+				"customer": r.supplier,
+				"customer_name": r.supplier_name or r.supplier,
+				"sales_order": None,
+				"purchase_order": po_by_pi.get(r.name),
+				"bill_no": cstr(getattr(r, "bill_no", None) or "").strip() or None,
+				"grand_total": flt(r.grand_total),
+				"currency": r.currency,
+				"cae": None,
+				"afip": "credit" if is_return else "local",
+			}
+		)
+
+	pay_rows = frappe.db.sql(
+		f"""
+		SELECT name, posting_date, party, party_name, paid_amount, mode_of_payment
+		FROM `tabPayment Entry`
+		WHERE docstatus = 1
+		  AND payment_type = 'Pay'
+		  AND IFNULL(party_type, '') = 'Supplier'
+		  AND posting_date BETWEEN %(start)s AND %(end)s
+		  {company_sql}
+		ORDER BY posting_date DESC, name DESC
+		LIMIT 400
+		""",
+		params,
+		as_dict=True,
+	)
+	for r in pay_rows:
+		posted = str(r.posting_date) if r.posting_date else None
+		out.append(
+			{
+				"name": r.name,
+				"side": "purchase",
+				"date": posted,
+				"time": None,
+				"kind": "pago",
+				"customer": r.party,
+				"customer_name": r.party_name or r.party,
+				"sales_order": None,
+				"purchase_order": None,
+				"bill_no": cstr(r.mode_of_payment or "").strip() or None,
+				"grand_total": flt(r.paid_amount),
+				"currency": None,
+				"cae": None,
+				"afip": "pago",
+			}
+		)
+
+	out.sort(key=lambda row: (row.get("date") or "", row.get("name") or ""), reverse=True)
 	return {
 		"from_date": start,
 		"to_date": end,
