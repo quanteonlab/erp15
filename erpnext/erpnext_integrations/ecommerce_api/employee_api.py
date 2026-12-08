@@ -1117,9 +1117,15 @@ def _permission_ids_for_employee(employee: str) -> list[str]:
 				out.append(pid)
 	# Floor groups that must unlock /armado by PIN even when the group's stored
 	# permission list is empty or outdated (admin / repositor / delivery|driver).
+	# Never return a bare ``["*"]`` here — role sync ignores ``*`` and would leave
+	# the User with only Employee. Expand to the known catalog instead.
 	titles = _employee_group_titles(employee)
 	if "*" not in seen and "admin" in titles:
-		return ["*"]
+		for pid in sorted(KNOWN_PERMISSION_IDS):
+			if pid not in seen:
+				out.append(pid)
+				seen.add(pid)
+		return out
 	if "*" not in seen and "ops.armado" not in seen and titles & _ARMADO_ACCESS_GROUP_TITLES:
 		out.append("ops.armado")
 	return out
