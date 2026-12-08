@@ -2782,26 +2782,16 @@ def _pending_orders_for_lead(lead: str, customer: str | None = None, owner_user:
 		from erpnext.erpnext_integrations.ecommerce_api.api import (
 			GUEST_PREORDER_REMARKS_TAG,
 			_guest_preorder_tag_fieldname,
-<<<<<<< Updated upstream
 			_is_bucket_customer,
 		)
 
 		# Walk-in buckets (Consumidor Final, …) share thousands of SOs — never
 		# scan them by customer; only Preventa Lead Consulta links apply.
+		# Some sites have no Sales Order.remarks column — tags live on terms.
 		tag_fn = _guest_preorder_tag_fieldname()
 		if tag_fn and not _is_bucket_customer(customer):
 			tag = GUEST_PREORDER_REMARKS_TAG
-			for row in frappe.get_all(
-=======
-		)
-
-		tag = GUEST_PREORDER_REMARKS_TAG
-		tag_fn = _guest_preorder_tag_fieldname()
-		# Some sites have no Sales Order.remarks column — tags live on terms.
-		rows = []
-		if tag_fn:
 			rows = frappe.get_all(
->>>>>>> Stashed changes
 				"Sales Order",
 				filters={
 					"customer": customer,
@@ -2812,8 +2802,8 @@ def _pending_orders_for_lead(lead: str, customer: str | None = None, owner_user:
 				order_by="modified desc",
 				limit_page_length=80,
 				ignore_permissions=True,
-<<<<<<< Updated upstream
-			) or []:
+			) or []
+			for row in rows:
 				name = cstr(row.name or "").strip()
 				if not name or name in so_meta:
 					continue
@@ -2821,17 +2811,6 @@ def _pending_orders_for_lead(lead: str, customer: str | None = None, owner_user:
 					"source": "customer",
 					"linked_on": row.modified or row.creation,
 				}
-=======
-			) or []
-		for row in rows:
-			name = cstr(row.name or "").strip()
-			if not name or name in so_meta:
-				continue
-			so_meta[name] = {
-				"source": "customer",
-				"linked_on": row.modified or row.creation,
-			}
->>>>>>> Stashed changes
 
 	if not so_meta:
 		return []
