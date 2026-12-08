@@ -691,11 +691,17 @@ _STARTER_SALES = [
 	"sales.commit_assigned",
 ]
 # Field driver / conductor app — assigned trips + PoD, not full route planning.
+# ops.armado: drivers (and "delivery" group aliases) may unlock /armado by PIN.
 _STARTER_DRIVER = [
 	"ops.delivery",
+	"ops.armado",
 	"sales.see_assigned",
 	"sales.commit_assigned",
 ]
+
+# Group titles whose members always get Armado PIN access (even if the group's
+# permission list was emptied / not backfilled).
+_ARMADO_ACCESS_GROUP_TITLES = frozenset({"repositor", "delivery", "driver", "admin"})
 # Floor ops that Sales must not keep if they were inherited from older broad gates.
 _SALES_STRIP_OPS = frozenset({"ops.delivery", "ops.check", "ops.armado"})
 
@@ -1066,6 +1072,34 @@ def _roles_from_permission_ids(permission_ids: list[str]) -> list[str]:
 	return sorted(roles)
 
 
+def _employee_group_titles(employee: str) -> set[str]:
+	"""Lowercased Employee Group titles + doc names for membership checks."""
+	emp = cstr(employee or "").strip()
+	if not emp:
+		return set()
+	groups = frappe.get_all(
+		"Employee Group Table",
+		filters={"employee": emp},
+		pluck="parent",
+		ignore_permissions=True,
+	)
+	titles: set[str] = set()
+	for g in groups:
+		g_name = cstr(g or "").strip()
+		if not g_name:
+			continue
+		titles.add(g_name.lower())
+		try:
+			title = cstr(
+				frappe.db.get_value("Employee Group", g_name, "employee_group_name") or ""
+			).strip()
+		except Exception:
+			title = ""
+		if title:
+			titles.add(title.lower())
+	return titles
+
+
 def _permission_ids_for_employee(employee: str) -> list[str]:
 	groups = frappe.get_all(
 		"Employee Group Table",
@@ -1081,6 +1115,13 @@ def _permission_ids_for_employee(employee: str) -> list[str]:
 			if pid not in seen:
 				seen.add(pid)
 				out.append(pid)
+	# Floor groups that must unlock /armado by PIN even when the group's stored
+	# permission list is empty or outdated (admin / repositor / delivery|driver).
+	titles = _employee_group_titles(employee)
+	if "*" not in seen and "admin" in titles:
+		return ["*"]
+	if "*" not in seen and "ops.armado" not in seen and titles & _ARMADO_ACCESS_GROUP_TITLES:
+		out.append("ops.armado")
 	return out
 
 
@@ -2483,6 +2524,13 @@ def _backfill_floor_fulfillment_perms(store: dict) -> bool:
 			continue
 		if title_l == "repositor":
 			need = ["ops.check", "ops.armado"]
+			missing = [p for p in need if p not in current]
+			if missing:
+				store[name] = _normalize_permission_ids(current + missing)
+				dirty = True
+			continue
+		if title_l in ("driver", "delivery"):
+			need = ["ops.delivery", "ops.armado"]
 			missing = [p for p in need if p not in current]
 			if missing:
 				store[name] = _normalize_permission_ids(current + missing)

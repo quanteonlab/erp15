@@ -2871,6 +2871,41 @@
       "expect": "ok"
     },
     {
+      "id": "resolve_client_access_password_null",
+      "source": "regression",
+      "bug": "resolve_client_access_password with null email/password returns ok:false, not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.resolve_client_access_password",
+      "args": {
+        "email": null,
+        "password": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "resolve_client_access_password_empty",
+      "source": "regression",
+      "bug": "resolve_client_access_password with empty strings returns ok:false",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.resolve_client_access_password",
+      "args": {
+        "email": "",
+        "password": ""
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "set_client_access_password_null_auth",
+      "source": "regression",
+      "bug": "set_client_access_password without phone/PIN must controlled ValidationError/AuthenticationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.set_client_access_password",
+      "args": {
+        "phone": null,
+        "pin": null,
+        "email": null,
+        "password": null
+      },
+      "expect": "no_500"
+    },
+    {
       "id": "update_guest_preorder_details_guest_fields_null",
       "source": "regression",
       "bug": "update_guest_preorder_details with null guest_* fields must not TypeError",
@@ -5479,6 +5514,31 @@
       "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.create_armado_scratch_order",
       "args": {
         "mode": "practice",
+        "items": [],
+        "pin": "000000"
+      },
+      "expect": "error"
+    },
+    {
+      "id": "ops_add_armado_suggestion_nulls",
+      "source": "regression",
+      "bug": "add_armado_suggestion_items with null preorder/items/pin fails controlled — never TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.add_armado_suggestion_items",
+      "args": {
+        "preorder_name": null,
+        "items": null,
+        "pin": null,
+        "reference": null
+      },
+      "expect": "error"
+    },
+    {
+      "id": "ops_add_armado_suggestion_empty_items",
+      "source": "regression",
+      "bug": "add_armado_suggestion_items with empty items is ValidationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.add_armado_suggestion_items",
+      "args": {
+        "preorder_name": "SO-DOES-NOT-EXIST",
         "items": [],
         "pin": "000000"
       },

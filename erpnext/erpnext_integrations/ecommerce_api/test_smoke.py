@@ -3400,6 +3400,66 @@ def suite_5_11_pos_session():
         assert res.get("ok") is False
         assert res.get("reason") in ("not_found", "invalid")
 
+    def check_client_email_password_login():
+        """PIN-auth set_password → resolve_client_access_password returns same pin."""
+        from erpnext.erpnext_integrations.ecommerce_api import client_access_api as caa
+
+        frappe.set_user("Administrator")
+        caa.ensure_client_access_custom_fields()
+        phone = "+54911" + "".join(ch for ch in frappe.generate_hash(length=8) if ch.isdigit())[:8]
+        if len(phone) < 12:
+            phone = "+5491188112233"
+        email = f"smoke.client.{frappe.generate_hash(length=6).lower()}@example.com"
+        password = "secret12"
+        cust_name = None
+        try:
+            issued = caa.issue_client_access_pin(
+                guest_phone=phone,
+                guest_name="Smoke Email Login",
+                guest_email=email,
+                send=0,
+                force_new=1,
+            )
+            assert issued.get("ok"), issued
+            pin = cstr(issued.get("pin") or "").strip()
+            assert pin, issued
+            # Stamp onto a real Customer so set_password + resolve have a party.
+            cust = frappe.get_doc(
+                {
+                    "doctype": "Customer",
+                    "customer_name": f"Smoke Email {frappe.generate_hash(length=4)}",
+                    "customer_type": "Individual",
+                    "territory": frappe.db.get_value("Territory", {"is_group": 0}, "name")
+                    or "All Territories",
+                    "email_id": email,
+                    "mobile_no": phone,
+                }
+            )
+            cust.insert(ignore_permissions=True)
+            cust_name = cust.name
+            caa._stamp_party("Customer", cust_name, pin, phone)
+            frappe.db.commit()
+
+            set_out = caa.set_client_access_password(
+                phone=phone,
+                pin=pin,
+                email=email,
+                password=password,
+            )
+            assert set_out.get("ok") and set_out.get("has_password"), set_out
+
+            bad = caa.resolve_client_access_password(email=email, password="wrong-pass")
+            assert bad.get("ok") is False, bad
+
+            good = caa.resolve_client_access_password(email=email, password=password)
+            assert good.get("ok") is True, good
+            assert cstr(good.get("pin") or "").strip() == pin, good
+            assert good.get("customer") == cust_name, good
+        finally:
+            if cust_name and frappe.db.exists("Customer", cust_name):
+                frappe.delete_doc("Customer", cust_name, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
     def check_client_account_edit_gated_by_company_setting():
         """Default: /cliente/cuenta is view-only; company setting unlocks update_client_account."""
         assert run_client_account_edit_gate().get("ok") is True
@@ -3503,6 +3563,7 @@ def suite_5_11_pos_session():
     _run("5.11.5 resolve_ops_pin shape", check_resolve_ops_pin_shape, "S3")
     _run("5.11.6 ensure_employee_ops_pins + resolve", check_ensure_ops_pin_roundtrip, "S2")
     _run("5.11.6a client PIN first digit + resolve", check_client_pin_first_digit_and_resolve, "S2")
+    _run("5.11.6a2 client email+password login", check_client_email_password_login, "S1")
     _run(
         "5.11.6a1 client account edit gated by company setting",
         check_client_account_edit_gated_by_company_setting,
@@ -5974,6 +6035,8 @@ def suite_5_12_modules_read():
             assert _in_driver_group(after), (drv_group, after)
             perms = ea._permission_ids_for_employee(emp_name)
             assert "ops.delivery" in (perms or []), perms
+            # driver / delivery / repositor / admin groups unlock Armado PIN.
+            assert "ops.armado" in (perms or []) or "*" in (perms or []), perms
         finally:
             if user_id and frappe.db.exists("User", user_id):
                 frappe.db.set_value("Employee", emp_name, "user_id", None)

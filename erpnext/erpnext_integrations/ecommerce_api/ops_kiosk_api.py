@@ -1616,6 +1616,17 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 	detail["armado_amended_after_pack"] = 1 if cint(progress.get("amended_after_pack")) else 0
 	detail["armado_remito_desynced"] = 1 if cint(progress.get("remito_desynced")) else 0
 	detail["armado_write_locked"] = 1 if _armado_trip_in_route(so.name) else 0
+	detail["armado_has_suggestions"] = 1 if cint(progress.get("has_suggestions")) else 0
+	pline = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+	for it in detail.get("items") or []:
+		if not isinstance(it, dict):
+			continue
+		key = cstr(it.get("line_key") or "").strip()
+		entry = pline.get(key) if key else None
+		if isinstance(entry, dict) and cint(entry.get("suggested")):
+			it["suggested"] = 1
+		else:
+			it["suggested"] = 0
 	disp = _display_status(so)
 	detail["display_status"] = disp
 	h = _handoff_public(progress)
@@ -3933,6 +3944,187 @@ def create_armado_scratch_order(
 		"practice": 1 if mode_s == "practice" else 0,
 		"reference": ref or None,
 		"preorder_name": preorder_name,
+		"order": order,
+		"operator": {
+			"kind": identity.get("kind"),
+			"employee": identity.get("employee"),
+			"employee_name": identity.get("employee_name"),
+		},
+	}
+
+
+@frappe.whitelist(allow_guest=True)
+def add_armado_suggestion_items(preorder_name=None, items=None, pin=None, reference=None):
+	"""Append products onto the open Armado pedido as operator suggestions (i060).
+
+	Lines are written to the Sales Order immediately so packing/weigh can start,
+	stamped ``suggested`` in armado progress, and the SO is parked in Revisar for
+	admin review (``update_guest_preorder_items`` requeues creation review).
+	"""
+	identity = _require_ops_operator(pin)
+	preorder_name = cstr(preorder_name or "").strip()
+	if (
+		not preorder_name
+		or preorder_name.lower() in ("null", "undefined", "none")
+		or not frappe.db.exists("Sales Order", preorder_name)
+	):
+		frappe.throw(_("Order not found"))
+
+	if isinstance(items, str):
+		try:
+			items = json.loads(items) if items.strip() else []
+		except Exception:
+			items = []
+	if not isinstance(items, list):
+		items = []
+
+	adds = []
+	for row in items[:200]:
+		if not isinstance(row, dict):
+			continue
+		code = cstr(row.get("item_code") or "").strip()
+		if not code or code.lower() in ("null", "undefined", "none"):
+			continue
+		qty = flt(row.get("qty") or 1)
+		if qty <= 0:
+			qty = 1
+		adds.append(
+			{
+				"item_code": code,
+				"qty": qty,
+				"rate": flt(row.get("rate") or 0),
+			}
+		)
+	if not adds:
+		frappe.throw(_("Add at least one product"))
+
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_collapse_preorder_lines_by_item_code,
+		_is_guest_preorder_sales_order,
+		update_guest_preorder_items,
+	)
+
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", preorder_name)
+	frappe.flags.ignore_permissions = False
+	if not _is_guest_preorder_sales_order(so):
+		frappe.throw(_("Only guest preorders can receive armado suggestions"))
+	_require_armado_not_in_route(preorder_name, identity)
+	_require_armado_writable(so)
+
+	# Merge: bump qty when the SKU already exists, else append.
+	by_code: dict[str, dict] = {}
+	merged = []
+	for row in so.items or []:
+		code = cstr(getattr(row, "item_code", None) or "").strip()
+		if not code:
+			continue
+		entry = {
+			"item_code": code,
+			"qty": flt(getattr(row, "qty", None) or 0),
+			"rate": flt(getattr(row, "rate", None) or 0),
+			"total_weight": getattr(row, "total_weight", None),
+			"weight_per_unit": getattr(row, "weight_per_unit", None),
+		}
+		by_code[code] = entry
+		merged.append(entry)
+
+	added_codes = []
+	bumped_codes = []
+	for add in adds:
+		code = add["item_code"]
+		if code in by_code:
+			by_code[code]["qty"] = flt(by_code[code]["qty"]) + flt(add["qty"])
+			if flt(add.get("rate") or 0) > 0 and not flt(by_code[code].get("rate") or 0):
+				by_code[code]["rate"] = flt(add["rate"])
+			bumped_codes.append(code)
+		else:
+			entry = {
+				"item_code": code,
+				"qty": flt(add["qty"]),
+				"rate": flt(add.get("rate") or 0),
+			}
+			by_code[code] = entry
+			merged.append(entry)
+			added_codes.append(code)
+
+	merged = _collapse_preorder_lines_by_item_code(merged)
+	update_guest_preorder_items(preorder_name, merged)
+
+	# Stamp suggested on progress for new/bumped SKUs; park review is via items update.
+	frappe.flags.ignore_permissions = True
+	so = frappe.get_doc("Sales Order", preorder_name)
+	frappe.flags.ignore_permissions = False
+	rows = _so_armado_rows(so)
+	progress = _load_armado_progress(preorder_name)
+	lines = progress.setdefault("lines", {})
+	if not isinstance(lines, dict):
+		lines = {}
+		progress["lines"] = lines
+	touched_keys = []
+	touch_set = set(added_codes) | set(bumped_codes)
+	for row in rows:
+		if row["item_code"] not in touch_set:
+			continue
+		key = row["key"]
+		entry = lines.get(key) if isinstance(lines.get(key), dict) else _blank_progress_line(row["item_code"])
+		entry["item_code"] = row["item_code"]
+		entry["suggested"] = 1
+		entry["suggested_by"] = _operator_label(identity)
+		entry["suggested_at"] = cstr(frappe.utils.now())
+		lines[key] = entry
+		touched_keys.append(key)
+
+	ref = _sanitize_armado_ref(reference)
+	progress["has_suggestions"] = 1
+	events = progress.setdefault("events", [])
+	if not isinstance(events, list):
+		events = []
+		progress["events"] = events
+	detail_bits = []
+	if added_codes:
+		detail_bits.append("+" + ",".join(added_codes[:12]))
+	if bumped_codes:
+		detail_bits.append("~" + ",".join(bumped_codes[:12]))
+	if ref:
+		detail_bits.append(f"ref:{ref}")
+	events.append(
+		_progress_event(
+			identity,
+			via="armado_suggest",
+			action="suggest_add",
+			item_codes=list(touch_set)[:40],
+			detail=" ".join(detail_bits),
+			line_keys=touched_keys,
+		)
+	)
+	progress["last_saved_at"] = cstr(frappe.utils.now())
+	progress["last_saved_by"] = _operator_label(identity)
+	_save_armado_progress(preorder_name, progress)
+
+	# Clearer Revisar reason than generic seller_amend_items.
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
+			mark_seller_amend_for_review,
+		)
+
+		mark_seller_amend_for_review(
+			preorder_name,
+			actor=identity.get("employee") or identity.get("employee_name") or "armado",
+			reason="armado_suggestion",
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "add_armado_suggestion_items review")
+
+	_log_armado_operator(preorder_name, identity, via="armado_suggest")
+	out = get_armado_order(preorder_name)
+	order = out.get("order") if isinstance(out, dict) else None
+	return {
+		"ok": True,
+		"preorder_name": preorder_name,
+		"added": added_codes,
+		"bumped": bumped_codes,
+		"reference": ref or None,
 		"order": order,
 		"operator": {
 			"kind": identity.get("kind"),

@@ -1,16 +1,20 @@
 """Client access for catalog guests — not ERP Users.
 
-Two security flows:
+Security flows:
 
 1. **Browser temp session** (default walk-in): id+secret live in the browser
    (Chrome session / local). Server stores only a secret *hash* in Table Extra
    Data and tags Sales Orders with ``guest_browser:<id>``. No Customer / PIN.
 2. **Phone + PIN** (cross-device claim): Twilio WhatsApp/SMS PIN on Lead or a
    real Customer — never on the shared Consumidor Final bucket.
+3. **Email + password** (optional): hashed on Customer/Lead beside the PIN.
+   Password login returns the same portal identity (incl. PIN) so phone+PIN
+   APIs keep working after sign-in.
 """
 
 from __future__ import annotations
 
+import binascii
 import hashlib
 import re
 import secrets
@@ -18,6 +22,9 @@ import secrets
 import frappe
 from frappe import _
 from frappe.utils import cstr, cint, flt
+
+CLIENT_PASSWORD_MIN_LEN = 6
+_CLIENT_PASSWORD_ROUNDS = 120_000
 
 from erpnext.erpnext_integrations.ecommerce_api.sms_api import (
 	_ensure_settings as _ensure_sms_settings,
@@ -44,7 +51,7 @@ _DIAL_BY_ISO = {
 
 
 def ensure_client_access_custom_fields():
-	"""Pin + E.164 credential phone on Customer and Lead."""
+	"""Pin + E.164 + optional email/password credentials on Customer and Lead."""
 	global _CLIENT_ACCESS_FIELDS_READY
 	if _CLIENT_ACCESS_FIELDS_READY:
 		return
@@ -64,6 +71,21 @@ def ensure_client_access_custom_fields():
 			"label": "Client Phone (E.164)",
 			"insert_after": "custom_client_access_pin",
 			"read_only": 1,
+		},
+		{
+			"fieldname": "custom_client_login_email",
+			"fieldtype": "Data",
+			"label": "Client Login Email",
+			"insert_after": "custom_client_phone_e164",
+			"read_only": 1,
+		},
+		{
+			"fieldname": "custom_client_password_hash",
+			"fieldtype": "Data",
+			"label": "Client Password Hash",
+			"insert_after": "custom_client_login_email",
+			"read_only": 1,
+			"hidden": 1,
 		},
 	]
 	supplier_defs = [
@@ -326,6 +348,10 @@ def _scrub_bucket_customer_credentials():
 		updates = {"custom_client_access_pin": None}
 		if frappe.db.has_column("Customer", "custom_client_phone_e164"):
 			updates["custom_client_phone_e164"] = None
+		if frappe.db.has_column("Customer", "custom_client_login_email"):
+			updates["custom_client_login_email"] = None
+		if frappe.db.has_column("Customer", "custom_client_password_hash"):
+			updates["custom_client_password_hash"] = None
 		frappe.db.set_value("Customer", name, updates, update_modified=False)
 
 
@@ -631,6 +657,346 @@ def resolve_client_access_pin(pin=None):
 	}
 
 
+def _normalize_login_email(value) -> str:
+	return cstr(value or "").strip().lower()
+
+
+def _hash_client_password(password: str, salt: bytes | None = None) -> str:
+	"""Store as pbkdf2_sha256$rounds$salt_hex$dk_hex (never plaintext)."""
+	raw = cstr(password or "")
+	salt = salt or secrets.token_bytes(16)
+	dk = hashlib.pbkdf2_hmac(
+		"sha256",
+		raw.encode("utf-8"),
+		salt,
+		_CLIENT_PASSWORD_ROUNDS,
+	)
+	return (
+		f"pbkdf2_sha256${_CLIENT_PASSWORD_ROUNDS}$"
+		f"{binascii.hexlify(salt).decode()}${binascii.hexlify(dk).decode()}"
+	)
+
+
+def _verify_client_password(password: str, stored: str) -> bool:
+	blob = cstr(stored or "").strip()
+	if not blob or not cstr(password or ""):
+		return False
+	parts = blob.split("$")
+	if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+		return False
+	try:
+		rounds = int(parts[1])
+		salt = binascii.unhexlify(parts[2])
+		expected = binascii.unhexlify(parts[3])
+	except Exception:
+		return False
+	dk = hashlib.pbkdf2_hmac("sha256", cstr(password).encode("utf-8"), salt, rounds)
+	return secrets.compare_digest(dk, expected)
+
+
+def _identity_from_customer_row(row, pin: str) -> dict:
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.crm_customer_fields import (
+			normalize_catalog_lang,
+		)
+	except Exception:
+		normalize_catalog_lang = lambda v: "es"  # noqa: E731
+	phone_e164 = _normalize_e164(
+		cstr(getattr(row, "custom_client_phone_e164", None) or row.mobile_no or "")
+	) or None
+	return {
+		"ok": True,
+		"kind": "client",
+		"reason": None,
+		"customer": row.name,
+		"customer_name": cstr(row.customer_name or row.name).strip() or row.name,
+		"lead": None,
+		"phone_e164": phone_e164,
+		"pin": cstr(pin or "").strip(),
+		"portal_path": "/cliente",
+		"default_price_list": cstr(getattr(row, "default_price_list", None) or "").strip()
+		or None,
+		"catalog_hide_prices": 1 if cint(getattr(row, "custom_catalog_hide_prices", 0)) else 0,
+		"catalog_lang": normalize_catalog_lang(getattr(row, "custom_catalog_lang", None)),
+		"has_password": bool(cstr(getattr(row, "custom_client_password_hash", None) or "").strip()),
+		"login_email": _normalize_login_email(
+			getattr(row, "custom_client_login_email", None) or getattr(row, "email_id", None)
+		)
+		or None,
+	}
+
+
+def _identity_from_lead_row(row, pin: str) -> dict:
+	phone_e164 = _normalize_e164(
+		cstr(
+			getattr(row, "custom_client_phone_e164", None)
+			or getattr(row, "whatsapp_no", None)
+			or row.mobile_no
+			or getattr(row, "phone", None)
+			or ""
+		)
+	) or None
+	return {
+		"ok": True,
+		"kind": "client",
+		"reason": None,
+		"customer": None,
+		"customer_name": cstr(row.lead_name or row.name).strip() or row.name,
+		"lead": row.name,
+		"phone_e164": phone_e164,
+		"pin": cstr(pin or "").strip(),
+		"portal_path": "/cliente",
+		"default_price_list": None,
+		"catalog_hide_prices": 0,
+		"catalog_lang": "es",
+		"has_password": bool(cstr(getattr(row, "custom_client_password_hash", None) or "").strip()),
+		"login_email": _normalize_login_email(
+			getattr(row, "custom_client_login_email", None) or getattr(row, "email_id", None)
+		)
+		or None,
+	}
+
+
+def _find_party_by_login_email(email: str):
+	"""Return (doctype, name) for a login email — Customer preferred over Lead."""
+	ensure_client_access_custom_fields()
+	email = _normalize_login_email(email)
+	if not email or "@" not in email:
+		return None, None
+
+	if frappe.db.has_column("Customer", "custom_client_login_email"):
+		name = frappe.db.get_value(
+			"Customer",
+			{"custom_client_login_email": email, "disabled": 0},
+			"name",
+		)
+		if name and not _customer_is_bucket(name):
+			return "Customer", name
+		# Fallback: match Customer.email_id when a password hash exists.
+		for row in frappe.get_all(
+			"Customer",
+			filters={"disabled": 0, "email_id": email},
+			fields=["name", "customer_name", "custom_client_password_hash"],
+			limit_page_length=5,
+			ignore_permissions=True,
+		):
+			if _customer_is_bucket(row.name, row.customer_name):
+				continue
+			if cstr(row.custom_client_password_hash or "").strip():
+				return "Customer", row.name
+
+	if frappe.db.has_column("Lead", "custom_client_login_email"):
+		name = frappe.db.get_value("Lead", {"custom_client_login_email": email}, "name")
+		if name:
+			return "Lead", name
+		for row in frappe.get_all(
+			"Lead",
+			filters={"email_id": email},
+			fields=["name", "custom_client_password_hash"],
+			limit_page_length=5,
+			ignore_permissions=True,
+		):
+			if cstr(row.custom_client_password_hash or "").strip():
+				return "Lead", row.name
+	return None, None
+
+
+def _login_email_taken(email: str, customer=None, lead=None) -> bool:
+	email = _normalize_login_email(email)
+	if not email:
+		return False
+	doctype, name = _find_party_by_login_email(email)
+	if not name:
+		return False
+	if doctype == "Customer" and customer and name == customer:
+		return False
+	if doctype == "Lead" and lead and name == lead:
+		return False
+	return True
+
+
+@frappe.whitelist(allow_guest=True)
+def resolve_client_access_password(email=None, password=None):
+	"""Resolve portal identity by email + password (same shape as PIN resolve).
+
+	Returns the existing PIN so IndexedDB sessions keep working with phone+PIN APIs.
+	"""
+	ensure_client_access_custom_fields()
+	email = _normalize_login_email(email)
+	password = cstr(password or "")
+	if not email or "@" not in email or not password:
+		return {"ok": False, "reason": "invalid", "kind": None}
+
+	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
+		_pin_lockout_check,
+		_pin_record_failure,
+	)
+
+	_pin_lockout_check()
+
+	doctype, name = _find_party_by_login_email(email)
+	if not doctype or not name:
+		_pin_record_failure()
+		return {"ok": False, "reason": "not_found", "kind": None}
+
+	if doctype == "Customer":
+		fields = [
+			"name",
+			"customer_name",
+			"mobile_no",
+			"email_id",
+			"default_price_list",
+			"custom_client_access_pin",
+			"custom_client_phone_e164",
+			"custom_client_login_email",
+			"custom_client_password_hash",
+		]
+		for extra in ("custom_catalog_hide_prices", "custom_catalog_lang"):
+			if frappe.db.has_column("Customer", extra):
+				fields.append(extra)
+		row = frappe.db.get_value("Customer", name, fields, as_dict=True)
+		if not row or _customer_is_bucket(row.name, row.customer_name):
+			_pin_record_failure()
+			return {"ok": False, "reason": "not_found", "kind": None}
+		stored = cstr(row.custom_client_password_hash or "").strip()
+		if not stored or not _verify_client_password(password, stored):
+			_pin_record_failure()
+			return {"ok": False, "reason": "not_found", "kind": None}
+		pin = cstr(row.custom_client_access_pin or "").strip()
+		if not pin:
+			# Password set without PIN somehow — mint silently so portal APIs work.
+			pin = _new_pin()
+			_stamp_party("Customer", row.name, pin, row.custom_client_phone_e164 or row.mobile_no)
+			frappe.db.commit()
+		return _identity_from_customer_row(row, pin)
+
+	fields = [
+		"name",
+		"lead_name",
+		"mobile_no",
+		"whatsapp_no",
+		"phone",
+		"email_id",
+		"custom_client_access_pin",
+		"custom_client_phone_e164",
+		"custom_client_login_email",
+		"custom_client_password_hash",
+	]
+	row = frappe.db.get_value("Lead", name, fields, as_dict=True)
+	if not row:
+		_pin_record_failure()
+		return {"ok": False, "reason": "not_found", "kind": None}
+	stored = cstr(row.custom_client_password_hash or "").strip()
+	if not stored or not _verify_client_password(password, stored):
+		_pin_record_failure()
+		return {"ok": False, "reason": "not_found", "kind": None}
+	pin = cstr(row.custom_client_access_pin or "").strip()
+	if not pin:
+		pin = _new_pin()
+		_stamp_party(
+			"Lead",
+			row.name,
+			pin,
+			row.custom_client_phone_e164 or row.whatsapp_no or row.mobile_no or row.phone,
+		)
+		frappe.db.commit()
+	return _identity_from_lead_row(row, pin)
+
+
+@frappe.whitelist(allow_guest=True)
+def set_client_access_password(
+	phone=None,
+	pin=None,
+	email=None,
+	password=None,
+	clear=0,
+):
+	"""After PIN auth: set/clear email+password for portal login.
+
+	``clear=1`` removes the password hash (login email kept if provided).
+	"""
+	auth = _authenticate_client(phone, pin)
+	customer = auth.get("customer")
+	lead = auth.get("lead")
+	ensure_client_access_custom_fields()
+
+	doctype = "Customer" if customer else "Lead"
+	name = customer or lead
+	if not name:
+		frappe.throw(_("No client account found"), frappe.ValidationError)
+
+	login_email = _normalize_login_email(email)
+	if login_email and "@" not in login_email:
+		frappe.throw(_("Enter a valid email"), frappe.ValidationError)
+
+	if cint(clear):
+		updates = {"custom_client_password_hash": None}
+		if login_email:
+			if _login_email_taken(login_email, customer=customer, lead=lead):
+				frappe.throw(_("That email is already used by another account"), frappe.ValidationError)
+			updates["custom_client_login_email"] = login_email
+		frappe.db.set_value(doctype, name, updates, update_modified=True)
+		if login_email and doctype == "Customer" and frappe.db.has_column("Customer", "email_id"):
+			# Keep contact email in sync when clearing password but setting login email.
+			if not frappe.db.get_value("Customer", name, "email_id"):
+				frappe.db.set_value("Customer", name, "email_id", login_email, update_modified=False)
+		frappe.db.commit()
+		return {
+			"ok": True,
+			"cleared": True,
+			"has_password": False,
+			"login_email": login_email
+			or _normalize_login_email(
+				frappe.db.get_value(doctype, name, "custom_client_login_email")
+			)
+			or None,
+		}
+
+	password = cstr(password or "")
+	if len(password) < CLIENT_PASSWORD_MIN_LEN:
+		frappe.throw(
+			_("Password must be at least {0} characters").format(CLIENT_PASSWORD_MIN_LEN),
+			frappe.ValidationError,
+		)
+	if not login_email:
+		# Prefer existing login email, else Customer/Lead email_id.
+		login_email = _normalize_login_email(
+			frappe.db.get_value(doctype, name, "custom_client_login_email")
+		)
+		if not login_email:
+			login_email = _normalize_login_email(frappe.db.get_value(doctype, name, "email_id"))
+	if not login_email or "@" not in login_email:
+		frappe.throw(_("Email is required to set a password"), frappe.ValidationError)
+	if _login_email_taken(login_email, customer=customer, lead=lead):
+		frappe.throw(_("That email is already used by another account"), frappe.ValidationError)
+
+	pw_hash = _hash_client_password(password)
+	frappe.db.set_value(
+		doctype,
+		name,
+		{
+			"custom_client_login_email": login_email,
+			"custom_client_password_hash": pw_hash,
+		},
+		update_modified=True,
+	)
+	if doctype == "Customer" and frappe.db.has_column("Customer", "email_id"):
+		existing = _normalize_login_email(frappe.db.get_value("Customer", name, "email_id"))
+		if not existing:
+			frappe.db.set_value("Customer", name, "email_id", login_email, update_modified=False)
+	elif doctype == "Lead" and frappe.db.has_column("Lead", "email_id"):
+		existing = _normalize_login_email(frappe.db.get_value("Lead", name, "email_id"))
+		if not existing:
+			frappe.db.set_value("Lead", name, "email_id", login_email, update_modified=False)
+	frappe.db.commit()
+	return {
+		"ok": True,
+		"cleared": False,
+		"has_password": True,
+		"login_email": login_email,
+	}
+
+
 def _authenticate_client(phone=None, pin=None):
 	"""Match a guest portal session. Raises a controlled error on bad input."""
 	ensure_client_access_custom_fields()
@@ -813,6 +1179,8 @@ def _account_payload(auth: dict) -> dict:
 		"mobile_no": "",
 		"client_phone_e164": auth.get("e164") or "",
 		"pin": auth.get("pin") or "",
+		"login_email": "",
+		"has_password": False,
 		"tax_id": "",
 		"tax_category": "",
 		"address_line1": "",
@@ -842,6 +1210,8 @@ def _account_payload(auth: dict) -> dict:
 		for extra in (
 			"custom_client_phone_e164",
 			"custom_client_access_pin",
+			"custom_client_login_email",
+			"custom_client_password_hash",
 			"custom_preferred_hours",
 			"custom_catalog_lang",
 		):
@@ -881,6 +1251,9 @@ def _account_payload(auth: dict) -> dict:
 			lang = normalize_catalog_lang(row.get("custom_catalog_lang"))
 		except Exception:
 			lang = "es"
+		login_email = _normalize_login_email(
+			row.get("custom_client_login_email") or row.get("email_id")
+		)
 		out.update(
 			{
 				"customer_name": cstr(row.get("customer_name") or ""),
@@ -890,6 +1263,8 @@ def _account_payload(auth: dict) -> dict:
 					row.get("custom_client_phone_e164") or row.get("mobile_no") or auth.get("e164") or ""
 				),
 				"pin": cstr(row.get("custom_client_access_pin") or auth.get("pin") or ""),
+				"login_email": login_email,
+				"has_password": bool(cstr(row.get("custom_client_password_hash") or "").strip()),
 				"tax_id": cstr(row.get("tax_id") or ""),
 				"tax_category": cstr(row.get("tax_category") or ""),
 				"address_line1": addr["address_line1"],
@@ -907,10 +1282,18 @@ def _account_payload(auth: dict) -> dict:
 		)
 	elif lead and frappe.db.exists("Lead", lead):
 		fields = ["name", "lead_name", "email_id", "mobile_no"]
-		for extra in ("custom_client_phone_e164", "custom_client_access_pin"):
+		for extra in (
+			"custom_client_phone_e164",
+			"custom_client_access_pin",
+			"custom_client_login_email",
+			"custom_client_password_hash",
+		):
 			if frappe.db.has_column("Lead", extra):
 				fields.append(extra)
 		row = frappe.db.get_value("Lead", lead, fields, as_dict=True) or {}
+		login_email = _normalize_login_email(
+			row.get("custom_client_login_email") or row.get("email_id")
+		)
 		out.update(
 			{
 				"customer_name": cstr(row.get("lead_name") or ""),
@@ -920,6 +1303,8 @@ def _account_payload(auth: dict) -> dict:
 					row.get("custom_client_phone_e164") or row.get("mobile_no") or auth.get("e164") or ""
 				),
 				"pin": cstr(row.get("custom_client_access_pin") or auth.get("pin") or ""),
+				"login_email": login_email,
+				"has_password": bool(cstr(row.get("custom_client_password_hash") or "").strip()),
 			}
 		)
 	return out
