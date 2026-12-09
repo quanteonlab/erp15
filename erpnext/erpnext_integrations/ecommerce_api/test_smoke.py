@@ -2248,6 +2248,8 @@ def suite_5_9_master_data():
             order = (sheet or {}).get("order") or sheet or {}
             assert order.get("fulfillment_mode") == "customer_pickup", order
             assert order.get("pickup_window") == "14:30-15:00", order
+            # Retiro keeps the pickup UI — no ranked patente tags.
+            assert order.get("vehicle_plate_suggestions") == [], order.get("vehicle_plate_suggestions")
             due = str(order.get("delivery_date") or detail.get("delivery_date") or "")[:10]
             listed = oka.list_armado_orders(
                 delivery_date=due or "all", limit=120, include_completed=1
@@ -3505,6 +3507,59 @@ def suite_5_11_pos_session():
         assert issued.get("ok") is True, issued
         assert not frappe.db.get_value("Customer", cf, "custom_client_access_pin")
 
+    def check_client_portal_lists_desk_so_without_guest_tag():
+        """Real Customer PIN lists desk SOs even when guest_preorder tag was cleared."""
+        from erpnext.erpnext_integrations.ecommerce_api import api
+        from erpnext.erpnext_integrations.ecommerce_api import client_access_api as caa
+
+        frappe.set_user("Administrator")
+        caa.ensure_client_access_custom_fields()
+        phone = "+54911" + "".join(ch for ch in frappe.generate_hash(length=8) if ch.isdigit())[:8]
+        if len(phone) < 12:
+            phone = "+5491188223344"
+        cust = None
+        so_name = None
+        try:
+            cust = api.create_customer(
+                customer_name=f"Smoke Portal SO {frappe.generate_hash(length=6)}",
+                phone=phone,
+            )
+            cust_name = cust.get("name") if isinstance(cust, dict) else cust
+            assert cust_name
+            issued = caa.issue_client_access_pin(
+                guest_phone=phone,
+                customer=cust_name,
+                send=0,
+                force_new=1,
+            )
+            assert issued.get("ok"), issued
+            pin = cstr(issued.get("pin") or "").strip()
+            assert pin, issued
+            out = api.create_guest_preorder(
+                items=[],
+                guest_notes="smoke portal desk so",
+                guest_phone=phone,
+                guest_name="Smoke Portal Guest",
+            )
+            so_name = out.get("preorder_name")
+            assert so_name
+            assert frappe.db.get_value("Sales Order", so_name, "customer") == cust_name
+            tag_fn = api._guest_preorder_tag_fieldname()
+            if tag_fn and frappe.db.has_column("Sales Order", tag_fn):
+                frappe.db.set_value("Sales Order", so_name, tag_fn, "", update_modified=False)
+                frappe.db.commit()
+            listed = caa.list_consultas_by_client_access(phone=phone, pin=pin)
+            names = [c.get("name") for c in (listed.get("consultas") or [])]
+            assert so_name in names, {"listed": names, "expected": so_name, "raw": listed}
+        finally:
+            if so_name and frappe.db.exists("Sales Order", so_name):
+                frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            if cust:
+                cname = cust.get("name") if isinstance(cust, dict) else cust
+                if cname and frappe.db.exists("Customer", cname):
+                    frappe.delete_doc("Customer", cname, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
     def check_ops_operator_empty_pin_uses_session():
         """Logged-in desk user may open Armado without re-entering PIN."""
         from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
@@ -3574,6 +3629,11 @@ def suite_5_11_pos_session():
         check_consumidor_final_portal_does_not_leak_orders,
         "S2",
     )
+    _run(
+        "5.11.6a3 portal lists desk SO without guest tag",
+        check_client_portal_lists_desk_so_without_guest_tag,
+        "S1",
+    )
     _run("5.11.6b ops operator empty pin uses session", check_ops_operator_empty_pin_uses_session, "S2")
     def check_partial_armado_progress():
         """Partial pack + faltante + boxes stay on the order and survive confirm."""
@@ -3638,6 +3698,9 @@ def suite_5_11_pos_session():
             sheet = oka.get_armado_order(so_name)
             rows = (sheet.get("order") or {}).get("items") or []
             assert rows and rows[0].get("line_key"), sheet
+            sugs = (sheet.get("order") or {}).get("vehicle_plate_suggestions")
+            assert isinstance(sugs, list) and len(sugs) <= 5, sugs
+            assert all(s.get("plate") and s.get("reason") for s in sugs), sugs
             assert isinstance(rows[0].get("barcodes"), list), rows[0]
 
             try:
@@ -5105,6 +5168,54 @@ def suite_5_12_modules_read():
             pref = cstr(linked_doc.get("pedido_ref") or "")
             if pref.startswith("SAL-ORD-"):
                 assert not pref.endswith("-"), pref
+
+        # Pedidos measured kg on the SO must override a stale Armado faltante mark on print.
+        class _SoItem:
+            def __init__(self, **kw):
+                self.__dict__.update(kw)
+
+        orig_progress = pta._armado_progress_lines
+        try:
+            pta._armado_progress_lines = lambda _n: {
+                "row1": {"missing": True, "total_weight": None, "item_code": "SMOKE-WT"}
+            }
+            faltante_rows = [
+                {
+                    "so_detail": "row1",
+                    "name": "row1",
+                    "item_code": "SMOKE-WT",
+                    "uom": "WEIGHT",
+                    "stock_uom": "WEIGHT",
+                    "armado_missing": 1,
+                    "qty": 1,
+                }
+            ]
+            pta._apply_armado_measured_print_fills(
+                faltante_rows,
+                "SMOKE-SO-FAKE",
+                [_SoItem(name="row1", total_weight=0, uom="WEIGHT", stock_uom="WEIGHT", qty=1)],
+            )
+            assert faltante_rows[0].get("peso_display") == "FALTANTE", faltante_rows[0]
+            weighed_after_pedidos = [
+                {
+                    "so_detail": "row1",
+                    "name": "row1",
+                    "item_code": "SMOKE-WT",
+                    "uom": "WEIGHT",
+                    "stock_uom": "WEIGHT",
+                    "armado_missing": 1,
+                    "qty": 1,
+                }
+            ]
+            pta._apply_armado_measured_print_fills(
+                weighed_after_pedidos,
+                "SMOKE-SO-FAKE",
+                [_SoItem(name="row1", total_weight=7.98, uom="WEIGHT", stock_uom="WEIGHT", qty=1)],
+            )
+            assert weighed_after_pedidos[0].get("peso_display") != "FALTANTE", weighed_after_pedidos[0]
+            assert abs(flt(weighed_after_pedidos[0].get("weight")) - 7.98) < 1e-6, weighed_after_pedidos[0]
+        finally:
+            pta._armado_progress_lines = orig_progress
 
     def check_company_settings():
         from erpnext.erpnext_integrations.ecommerce_api import company_settings as cs
@@ -6692,6 +6803,15 @@ def suite_5_12_modules_read():
         assert out["failed"] == 0, out["failures"]
 
     _run("5.12.6d fleet publish releases stale draft stops", check_tms_fleet_publish, "S2")
+
+    def check_habit_zones():
+        # Activity zones + Armado patente tags learn from Delivered stops only (no Maps).
+        from erpnext.erpnext_integrations.ecommerce_api import test_habit_zones as thz
+
+        out = thz.run()
+        assert out["failed"] == 0, out["failures"]
+
+    _run("5.12.6e habit zones + ranked patente tags (Delivered only)", check_habit_zones, "S2")
     _run("5.12.6b return capture registry (Revisar devoluciones)", check_return_capture_registry, "S2")
     _run("5.12.7 get_shop_ui_settings", check_shop_ui, "S3")
     _run("5.12.8 search_tags", check_tags, "S3")

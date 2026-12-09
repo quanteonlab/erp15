@@ -3621,6 +3621,10 @@ def search_customers(
 	]
 	if frappe.db.has_column("Customer", "custom_client_access_pin"):
 		base_fields += ["custom_client_access_pin", "custom_client_phone_e164"]
+	if frappe.db.has_column("Customer", "custom_client_login_email"):
+		base_fields.append("custom_client_login_email")
+	if frappe.db.has_column("Customer", "custom_client_password_hash"):
+		base_fields.append("custom_client_password_hash")
 	if frappe.db.has_column("Customer", "custom_preferred_hours"):
 		base_fields.append("custom_preferred_hours")
 	if frappe.db.has_column("Customer", "custom_preferred_hour_slots"):
@@ -3759,6 +3763,14 @@ def search_customers(
 				"preferred_hour_slots": getattr(r, "custom_preferred_hour_slots", None) or "",
 				"client_access_pin": getattr(r, "custom_client_access_pin", None),
 				"client_phone_e164": getattr(r, "custom_client_phone_e164", None),
+				"login_email": (
+					cstr(getattr(r, "custom_client_login_email", None) or "").strip().lower()
+					or cstr(getattr(r, "email_id", None) or "").strip().lower()
+					or None
+				),
+				"has_password": bool(
+					cstr(getattr(r, "custom_client_password_hash", None) or "").strip()
+				),
 				"default_price_list": cstr(getattr(r, "default_price_list", None) or "").strip()
 				or None,
 				"catalog_hide_prices": 1
@@ -10124,9 +10136,12 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
 			_reopen_changed_preparado,
+			clear_armado_missing_for_measured_weights,
 		)
 
 		_reopen_changed_preparado(so.name)
+		# Measured kg entered in Pedidos clears Armado faltante so print stops showing FALTANTE.
+		clear_armado_missing_for_measured_weights(so.name, measured_tw)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"armado reopen after items edit {so.name}")
 	frappe.db.commit()

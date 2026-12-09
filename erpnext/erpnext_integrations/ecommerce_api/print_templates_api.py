@@ -537,7 +537,14 @@ def _apply_armado_measured_print_fills(rows, so_name, so_items=None) -> None:
 		key = cstr(row.get("so_detail") or row.get("name") or "")
 		state = progress.get(key) or {}
 		so_it = so_by_name.get(key)
+		so_tw = (
+			_positive_float(getattr(so_it, "total_weight", None)) if so_it is not None else None
+		)
 		is_missing = bool(state.get("missing")) or frappe.utils.cint(row.get("armado_missing"))
+		# Weight saved from Pedidos overrides a stale Armado faltante mark.
+		if is_missing and so_tw is not None:
+			is_missing = False
+			row["armado_missing"] = 0
 		if is_missing:
 			row["actual_weight"] = "FALTANTE"
 			row["confirm_uni"] = "FALTANTE"
@@ -564,10 +571,10 @@ def _apply_armado_measured_print_fills(rows, so_name, so_items=None) -> None:
 			if uom_label:
 				row["uom"] = uom_label
 
-		# Measured kg: prefer armado progress, then SO line total_weight.
-		tw = state.get("total_weight")
-		if tw is None and so_it is not None:
-			tw = getattr(so_it, "total_weight", None)
+		# Measured kg: prefer SO line (Pedidos), then armado progress.
+		tw = so_tw
+		if tw is None:
+			tw = state.get("total_weight")
 		if tw is None:
 			tw = row.get("total_weight")
 		tw_pos = _positive_float(tw) if needs_measure else None
@@ -1281,8 +1288,14 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 		if is_missing:
 			dropped_net += flt(it.amount)
 		prog = armado_lines.get(str(it.name)) or {}
-		# Prefer measured kg already on the SO / armado progress for enrich.
-		line_tw = prog.get("total_weight")
+		# Pedidos measured kg on the SO wins over a stale Armado faltante flag.
+		so_tw = _positive_float(getattr(it, "total_weight", None))
+		if is_missing and so_tw is not None:
+			is_missing = False
+		# Prefer SO measured kg when present; else armado progress.
+		line_tw = so_tw
+		if line_tw is None:
+			line_tw = prog.get("total_weight")
 		if line_tw is None:
 			line_tw = getattr(it, "total_weight", None)
 		row = _enrich_print_line_item(

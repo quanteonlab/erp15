@@ -7322,6 +7322,11 @@ TMS_SETTINGS_DEFAULTS = {
 	"delivery_lead_days": 1,
 	"drive_buffer_minutes_per_leg": 5,
 	"nearby_driver_max_km": 8,
+	# Zone rebalance strategy: day_sectors (geo arcs) | driver_habits (Delivered stops only).
+	"zone_rebalance_strategy": "day_sectors",
+	# Habit memory window + recency half-life (days) — Delivered stops only, DB-only.
+	"habit_window_days": 120,
+	"habit_half_life_days": 30,
 	# Driver receipt share shortcuts (WhatsApp / WeChat) next to Imprimir / Compartir.
 	"share_receipt_whatsapp": True,
 	"share_receipt_wechat": True,
@@ -7518,6 +7523,9 @@ def save_tms_settings(
 	nearby_driver_max_km=None,
 	share_receipt_whatsapp=None,
 	share_receipt_wechat=None,
+	zone_rebalance_strategy=None,
+	habit_window_days=None,
+	habit_half_life_days=None,
 ):
 	return _persist_tms_settings(
 		{
@@ -7552,6 +7560,9 @@ def save_tms_settings(
 			"nearby_driver_max_km": nearby_driver_max_km,
 			"share_receipt_whatsapp": share_receipt_whatsapp,
 			"share_receipt_wechat": share_receipt_wechat,
+			"zone_rebalance_strategy": zone_rebalance_strategy,
+			"habit_window_days": habit_window_days,
+			"habit_half_life_days": habit_half_life_days,
 		},
 		commit=True,
 	)
@@ -7584,6 +7595,8 @@ def _persist_tms_settings(raw, commit=True):
 		"delivery_lead_days",
 		"drive_buffer_minutes_per_leg",
 		"nearby_driver_max_km",
+		"habit_window_days",
+		"habit_half_life_days",
 	}
 	float_keys = {
 		"late_payment_penalty_pct",
@@ -7614,7 +7627,11 @@ def _persist_tms_settings(raw, commit=True):
 				n = TMS_SETTINGS_DEFAULTS.get(key, 0)
 			if key == "tracking_code_length":
 				n = n or TMS_SETTINGS_DEFAULTS["tracking_code_length"]
+			if key in ("habit_window_days", "habit_half_life_days") and n <= 0:
+				n = TMS_SETTINGS_DEFAULTS[key]
 			current[key] = max(0, n)
+		elif key == "zone_rebalance_strategy":
+			current[key] = _normalize_rebalance_strategy(value)
 		elif key == "packing_strategy":
 			s = cstr(value).strip().lower()
 			if s in ("", "null", "undefined", "none"):
@@ -9888,6 +9905,588 @@ def _day_sector_labels(latlng, n_days):
 	return labels
 
 
+# ---------------------------------------------------------------------------
+# Activity-based zones — habit memory from Delivered stops only (DB-only, no Maps)
+# ---------------------------------------------------------------------------
+
+REBALANCE_STRATEGIES = ("day_sectors", "driver_habits")
+
+
+def _normalize_rebalance_strategy(raw, default="day_sectors"):
+	"""Dirty strategy arg → 'day_sectors' | 'driver_habits'."""
+	s = cstr(raw or "").strip().lower()
+	if s in ("habits", "habit", "habitos", "hábitos"):
+		s = "driver_habits"
+	if s in ("geo", "sectors"):
+		s = "day_sectors"
+	return s if s in REBALANCE_STRATEGIES else default
+
+
+def _habit_window_params(window_days=None, half_life_days=None, settings=None):
+	"""(window_days, half_life_days) from args → TMS settings → defaults; clamped."""
+	settings = settings if settings is not None else _load_tms_settings()
+
+	def _pos(raw, fallback, lo, hi):
+		n = 0
+		if raw is not None and not (
+			isinstance(raw, str) and raw.strip().lower() in ("", "null", "undefined", "none")
+		):
+			try:
+				n = cint(raw)
+			except (TypeError, ValueError):
+				n = 0
+		if n <= 0:
+			n = fallback
+		return max(lo, min(hi, n))
+
+	w_default = cint(settings.get("habit_window_days") or 0) or 120
+	h_default = cint(settings.get("habit_half_life_days") or 0) or 30
+	return _pos(window_days, w_default, 7, 730), _pos(half_life_days, h_default, 1, 365)
+
+
+def _delivered_affinity_rows(customers=None, addresses=None, window_days=None, half_life_days=None):
+	"""Delivery Stops with ``custom_outcome = Delivered`` inside the habit window.
+
+	Only completed deliveries train the memory — planned / unvisited / Not Home /
+	Refused / Partial are ignored. Pure DB read; never geocodes.
+
+	Returns ``[{customer, address, driver, vehicle, weekday, date, weight}]`` where
+	``weight = 0.5 ** (age_days / half_life_days)``.
+	"""
+	if not frappe.db.has_column("Delivery Stop", "custom_outcome"):
+		return []
+	window, half_life = _habit_window_params(window_days, half_life_days)
+	cust_list = [cstr(c).strip() for c in (customers or []) if cstr(c or "").strip()]
+	addr_list = [cstr(a).strip() for a in (addresses or []) if cstr(a or "").strip()]
+	params = {"since": frappe.utils.add_days(nowdate(), -window)}
+	scope = ""
+	if cust_list or addr_list:
+		parts = []
+		if cust_list:
+			parts.append("ds.customer IN %(customers)s")
+			params["customers"] = tuple(cust_list)
+		if addr_list:
+			parts.append("ds.address IN %(addresses)s")
+			params["addresses"] = tuple(addr_list)
+		scope = "AND (" + " OR ".join(parts) + ")"
+	rows = frappe.db.sql(
+		f"""
+		SELECT ds.customer, ds.address, dt.driver, dt.vehicle,
+			COALESCE(dt.departure_time, ds.modified) AS delivered_at
+		FROM `tabDelivery Stop` ds
+		INNER JOIN `tabDelivery Trip` dt ON dt.name = ds.parent
+		WHERE ds.custom_outcome = 'Delivered'
+		  AND IFNULL(dt.docstatus, 0) < 2
+		  AND DATE(COALESCE(dt.departure_time, ds.modified)) >= %(since)s
+		  {scope}
+		""",
+		params,
+		as_dict=True,
+	)
+	today = getdate(nowdate())
+	out = []
+	for r in rows or []:
+		at = r.get("delivered_at")
+		if not at:
+			continue
+		d = getdate(at)
+		age = max(0, (today - d).days)
+		out.append(
+			{
+				"customer": cstr(r.get("customer") or "").strip() or None,
+				"address": cstr(r.get("address") or "").strip() or None,
+				"driver": cstr(r.get("driver") or "").strip() or None,
+				"vehicle": cstr(r.get("vehicle") or "").strip() or None,
+				"weekday": _WEEKDAY_ORDER[d.weekday()],
+				"date": str(d),
+				"weight": 0.5 ** (age / float(half_life)),
+			}
+		)
+	return out
+
+
+def _habit_affinity_index(rows):
+	"""Aggregate affinity rows → {key: {drivers, days, vehicles, total, stops}}.
+
+	Keys: address name, plus ``cust::<customer>`` so clients whose stop had no
+	address still match by customer.
+	"""
+	index = {}
+
+	def _bump(key, r):
+		e = index.setdefault(key, {"drivers": {}, "days": {}, "vehicles": {}, "total": 0.0, "stops": 0})
+		w = flt(r.get("weight"))
+		e["total"] += w
+		e["stops"] += 1
+		if r.get("driver"):
+			e["drivers"][r["driver"]] = e["drivers"].get(r["driver"], 0.0) + w
+		if r.get("weekday"):
+			e["days"][r["weekday"]] = e["days"].get(r["weekday"], 0.0) + w
+		if r.get("vehicle"):
+			e["vehicles"][r["vehicle"]] = e["vehicles"].get(r["vehicle"], 0.0) + w
+
+	for r in rows or []:
+		if r.get("address"):
+			_bump(r["address"], r)
+		if r.get("customer"):
+			_bump("cust::" + r["customer"], r)
+	return index
+
+
+def _driver_own_vehicle(driver):
+	"""Vehicle linked to the driver's Employee (no site-wide fallback)."""
+	drv = cstr(driver or "").strip()
+	if not drv:
+		return None
+	emp = frappe.db.get_value("Driver", drv, "employee")
+	if not emp:
+		return None
+	rows = frappe.get_all(
+		"Vehicle",
+		filters={"employee": emp},
+		pluck="name",
+		limit=1,
+		ignore_permissions=True,
+	)
+	return rows[0] if rows else None
+
+
+def _normalize_plate_key(plate):
+	return re.sub(r"[^A-Z0-9]", "", cstr(plate or "").upper())
+
+
+def _vehicle_plate_text(vehicle):
+	veh = cstr(vehicle or "").strip()
+	if not veh:
+		return ""
+	return cstr(frappe.db.get_value("Vehicle", veh, "license_plate") or veh).strip()
+
+
+def _client_history_plates(customer=None, address=None, window_days=None, half_life_days=None):
+	"""Ranked plates from Delivered stops of this customer / address (DB-only).
+
+	Plate = the delivering driver's own Vehicle, else the trip's Vehicle.
+	Address matches weigh double so the right branch of a multi-address customer wins.
+	Returns ``[{plate, vehicle, weight, share}]`` best first.
+	"""
+	customer = cstr(customer or "").strip()
+	address = cstr(address or "").strip()
+	if not customer and not address:
+		return []
+	rows = _delivered_affinity_rows(
+		customers=[customer] if customer else None,
+		addresses=[address] if address else None,
+		window_days=window_days,
+		half_life_days=half_life_days,
+	)
+	if not rows:
+		return []
+	driver_veh = {}
+	by_plate = {}
+	total = 0.0
+	for r in rows:
+		w = flt(r.get("weight"))
+		if address and r.get("address") == address:
+			w *= 2.0
+		drv = r.get("driver")
+		if drv and drv not in driver_veh:
+			driver_veh[drv] = _driver_own_vehicle(drv)
+		veh = (driver_veh.get(drv) if drv else None) or r.get("vehicle")
+		if not veh:
+			continue
+		plate = _vehicle_plate_text(veh)
+		key = _normalize_plate_key(plate)
+		if not key:
+			continue
+		e = by_plate.setdefault(key, {"plate": plate, "vehicle": veh, "weight": 0.0})
+		e["weight"] += w
+		total += w
+	ranked = sorted(by_plate.values(), key=lambda e: (-e["weight"], e["plate"]))
+	for e in ranked:
+		e["share"] = (e["weight"] / total) if total else 0.0
+	return ranked
+
+
+def _empty_rebalance_preview(strategy, work_days, cap_raw, warnings, ungeocoded_count=0):
+	return {
+		"strategy": strategy,
+		"mode": "rebalance",
+		"territories_k": 0,
+		"k": 0,
+		"working_days": work_days,
+		"ideal_per_zone": 0,
+		"max_clients_per_zone": cap_raw,
+		"clients_total": 0,
+		"moved_total": 0,
+		"territories": [],
+		"groups": [],
+		"stale_zones": [],
+		"ungeocoded_count": ungeocoded_count,
+		"warnings": warnings,
+		"only_missing_zone": False,
+	}
+
+
+def _build_habit_rebalance_preview(
+	k=None,
+	max_clients_per_zone=None,
+	working_days=None,
+	only_missing_zone=0,
+	driver_names=None,
+	vehicle_names=None,
+	habit_window_days=None,
+	habit_half_life_days=None,
+):
+	"""``driver_habits`` rebalance: territory = driver, day = habitual weekday.
+
+	Memory = Delivered stops only (recency-weighted). Ungeocoded clients are
+	included (no pin needed). Cold clients (no history): keep current T*-DAY when
+	still valid → nearest bucket centroid when they have a pin and pinned habit
+	clients exist (haversine soft-smooth) → least-loaded bucket. Never calls Maps.
+	"""
+	settings = _load_tms_settings()
+	work_days = _normalize_working_days(
+		working_days if working_days is not None else settings.get("auto_group_working_days")
+	)
+	work_days = sorted(work_days, key=lambda d: _WEEKDAY_ORDER.index(d) if d in _WEEKDAY_ORDER else 99)
+	if not work_days:
+		work_days = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+	window, half_life = _habit_window_params(habit_window_days, habit_half_life_days, settings)
+	drivers = [cstr(d).strip() for d in _parse_json_list(driver_names, []) if cstr(d or "").strip()]
+	vehicles_in = _parse_json_list(vehicle_names, [])
+	cap_raw = _parse_zone_cap(max_clients_per_zone)
+	only_missing = _truthy_flag(only_missing_zone, False)
+	warnings = []
+	strategy = "driver_habits"
+
+	if not drivers:
+		drivers = [
+			d.name
+			for d in frappe.get_all(
+				"Driver",
+				filters={"status": "Active"},
+				fields=["name"],
+				order_by="name asc",
+				ignore_permissions=True,
+			)
+		]
+	if not drivers:
+		warnings.append("no_drivers")
+
+	payload = list_delivery_clients(limit=5000, only_geocoded=0)
+	seen = set()
+	clients = []
+	for c in payload.get("clients") or []:
+		addr = cstr(c.get("address_name") or c.get("id") or "").strip()
+		if not addr or addr in seen:
+			continue
+		seen.add(addr)
+		clients.append(c)
+	ungeocoded_count = sum(1 for c in clients if not (flt(c.get("lat")) and flt(c.get("lng"))))
+
+	if not clients:
+		return {
+			**_empty_rebalance_preview(strategy, work_days, cap_raw, warnings + ["no_clients"], 0),
+			"habit_window_days": window,
+			"habit_half_life_days": half_life,
+		}
+
+	rows = _delivered_affinity_rows(window_days=window, half_life_days=half_life)
+	index = _habit_affinity_index(rows)
+	if not rows:
+		warnings.append("no_habit_data")
+
+	n = len(clients)
+	n_days = len(work_days)
+	t_eff = cint(k) if k not in (None, "", "null", "undefined") else (len(drivers) or 1)
+	t_eff = max(1, min(t_eff, n))
+	t_drivers = [drivers[i] if i < len(drivers) else None for i in range(t_eff)]
+	driver_ti = {d: i for i, d in enumerate(t_drivers) if d}
+	zones_total = t_eff * n_days
+	ideal = int(math.ceil(n / float(zones_total)))
+	if cap_raw and cap_raw < ideal:
+		warnings.append("cap_infeasible")
+
+	# Territory codes: keep the T* each driver already owns, else next free T{n}.
+	existing_zones = _load_tms_zones().get("zones") or []
+	existing_by_code = {
+		cstr(z.get("code") or "").strip().upper(): z for z in existing_zones if isinstance(z, dict)
+	}
+	t_by_driver = {}
+	t_vehicles_by_code = {}
+	for z in existing_zones:
+		if not isinstance(z, dict):
+			continue
+		zt, _zd = _split_territory_zone_code(z.get("code"))
+		if not zt:
+			continue
+		drv = cstr(z.get("driver") or "").strip()
+		if drv and drv not in t_by_driver:
+			t_by_driver[drv] = zt
+		if z.get("vehicles") and zt not in t_vehicles_by_code:
+			t_vehicles_by_code[zt] = list(z.get("vehicles"))
+	used = set()
+	t_codes = [None] * t_eff
+	for ti, drv in enumerate(t_drivers):
+		code = t_by_driver.get(drv) if drv else None
+		if code and code not in used:
+			t_codes[ti] = code
+			used.add(code)
+	next_no = 1
+	for ti in range(t_eff):
+		if t_codes[ti]:
+			continue
+		while f"T{next_no}" in used:
+			next_no += 1
+		t_codes[ti] = f"T{next_no}"
+		used.add(t_codes[ti])
+	ti_by_code = {c: i for i, c in enumerate(t_codes)}
+
+	# buckets[(ti, di)] = list of client indices
+	buckets = {(ti, di): [] for ti in range(t_eff) for di in range(n_days)}
+	sources = [None] * n
+	labels = [None] * n
+	cold = []
+
+	for i, c in enumerate(clients):
+		addr = cstr(c.get("address_name") or "").strip()
+		aff = index.get(addr) or index.get("cust::" + cstr(c.get("customer") or "").strip())
+		if not aff:
+			cold.append(i)
+			continue
+		ti = None
+		for drv, _w in sorted(aff["drivers"].items(), key=lambda kv: (-kv[1], kv[0])):
+			if drv in driver_ti:
+				ti = driver_ti[drv]
+				break
+		if ti is None:
+			cold.append(i)
+			continue
+		di = None
+		for day, _w in sorted(aff["days"].items(), key=lambda kv: (-kv[1], kv[0])):
+			if day in work_days:
+				di = work_days.index(day)
+				break
+		if di is None:
+			# Driver is habitual but the weekday is off-calendar → least-loaded day for that driver.
+			di = min(range(n_days), key=lambda d: (len(buckets[(ti, d)]), d))
+		labels[i] = (ti, di)
+		sources[i] = "habit"
+		buckets[(ti, di)].append(i)
+
+	def _bucket_centroid(key):
+		pts = [
+			(flt(clients[j].get("lat")), flt(clients[j].get("lng")))
+			for j in buckets[key]
+			if flt(clients[j].get("lat")) and flt(clients[j].get("lng"))
+		]
+		if not pts:
+			return None
+		return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+	habit_centroids = {key: _bucket_centroid(key) for key in buckets}
+	habit_centroids = {key: v for key, v in habit_centroids.items() if v}
+
+	def _has_room(key):
+		return not cap_raw or len(buckets[key]) < cap_raw
+
+	def _least_loaded():
+		return min(buckets.keys(), key=lambda key: (len(buckets[key]), key[1], key[0]))
+
+	for i in cold:
+		c = clients[i]
+		key = None
+		prev_t, prev_day = _split_territory_zone_code(c.get("zone"))
+		if prev_t in ti_by_code and prev_day in work_days:
+			cand = (ti_by_code[prev_t], work_days.index(prev_day))
+			if _has_room(cand):
+				key = cand
+				sources[i] = "sticky"
+		if key is None and habit_centroids:
+			lat, lng = flt(c.get("lat")), flt(c.get("lng"))
+			if lat and lng:
+				ranked = sorted(
+					habit_centroids.items(),
+					key=lambda kv: _haversine_km(lat, lng, kv[1][0], kv[1][1]),
+				)
+				for cand, _cent in ranked:
+					if _has_room(cand):
+						key = cand
+						sources[i] = "nearby"
+						break
+		if key is None:
+			key = _least_loaded()
+			sources[i] = "least_loaded"
+		labels[i] = key
+		buckets[key].append(i)
+
+	groups = []
+	territories_map = {
+		t_codes[ti]: {
+			"code": t_codes[ti],
+			"name": t_codes[ti],
+			"color": _territory_color(cint(t_codes[ti][1:]) - 1),
+			"driver": t_drivers[ti],
+			"vehicles": t_vehicles_by_code.get(t_codes[ti])
+			or ([vehicles_in[ti]] if ti < len(vehicles_in) and vehicles_in[ti] else []),
+			"client_count": 0,
+			"lat_sum": 0.0,
+			"lng_sum": 0.0,
+			"pinned": 0,
+			"zones": [],
+		}
+		for ti in range(t_eff)
+	}
+	t_order = sorted(range(t_eff), key=lambda ti: cint(t_codes[ti][1:]))
+	moved_total = 0
+	overflow_any = False
+	habit_total = 0
+	for di, day in enumerate(work_days):
+		for ti in t_order:
+			members = buckets[(ti, di)]
+			if only_missing:
+				members = [i for i in members if not cstr(clients[i].get("zone") or "").strip()]
+			if not members:
+				continue
+			t_code = t_codes[ti]
+			code = f"{t_code}-{day.upper()}"
+			rows_out = []
+			sample = []
+			moved = 0
+			habit_n = 0
+			pins = []
+			for i in members:
+				c = clients[i]
+				prev_zone = cstr(c.get("zone") or "").strip().upper() or None
+				if prev_zone != code:
+					moved += 1
+				if sources[i] == "habit":
+					habit_n += 1
+				lat, lng = flt(c.get("lat")), flt(c.get("lng"))
+				if lat and lng:
+					pins.append((lat, lng))
+				cname = c.get("customer_name") or c.get("customer") or ""
+				if cname and cname not in sample and len(sample) < 5:
+					sample.append(cname)
+				rows_out.append(
+					{
+						"address_name": c.get("address_name"),
+						"customer": c.get("customer"),
+						"customer_name": c.get("customer_name"),
+						"lat": lat or None,
+						"lng": lng or None,
+						"previous_zone": prev_zone,
+						"source": sources[i],
+					}
+				)
+			moved_total += moved
+			habit_total += habit_n
+			count = len(buckets[(ti, di)])
+			overflow = max(0, count - cap_raw) if cap_raw else 0
+			overflow_any = overflow_any or bool(overflow)
+			centroid = (
+				{"lat": sum(p[0] for p in pins) / len(pins), "lng": sum(p[1] for p in pins) / len(pins)}
+				if pins
+				else None
+			)
+			t_entry = territories_map[t_code]
+			t_entry["client_count"] += len(members)
+			for p in pins:
+				t_entry["lat_sum"] += p[0]
+				t_entry["lng_sum"] += p[1]
+				t_entry["pinned"] += 1
+			t_entry["zones"].append(code)
+			existing = existing_by_code.get(code)
+			group = {
+				"code": code,
+				"name": f"{t_code} · {_WEEKDAY_SHORT.get(day, day)}",
+				"color": _territory_color(cint(t_code[1:]) - 1, di, n_days),
+				"type": "delivery",
+				"territory": t_code,
+				"day": day,
+				"driver": t_entry["driver"],
+				"vehicles": list((existing or {}).get("vehicles") or t_entry["vehicles"]),
+				"visit_days": [day],
+				"client_count": count,
+				"ideal_per_zone": ideal,
+				"max_clients_per_zone": cap_raw or ideal,
+				"overflow": overflow,
+				"under": max(0, ideal - count),
+				"moved": moved,
+				"habit_count": habit_n,
+				"cold_count": len(members) - habit_n,
+				"centroid": centroid,
+				"sample_clients": sample,
+				"clients": rows_out,
+				"notes": "rebalance-clients",
+			}
+			if only_missing:
+				group["added"] = len(members)
+				# Existing zone: only tag addresses; new one: create it.
+				group["keep_zone"] = bool(existing)
+			groups.append(group)
+
+	territories = []
+	for ti in t_order:
+		e = territories_map[t_codes[ti]]
+		territories.append(
+			{
+				"code": e["code"],
+				"name": e["name"],
+				"color": e["color"],
+				"driver": e["driver"],
+				"vehicles": e["vehicles"],
+				"client_count": e["client_count"],
+				"centroid": (
+					{"lat": e["lat_sum"] / e["pinned"], "lng": e["lng_sum"] / e["pinned"]}
+					if e["pinned"]
+					else None
+				),
+				"zones": e["zones"],
+			}
+		)
+
+	if overflow_any:
+		warnings.append("soft_max_overflow")
+	if only_missing and not groups:
+		warnings.append("no_missing")
+	new_codes = {g["code"] for g in groups}
+	stale = (
+		[]
+		if only_missing
+		else [
+			{"code": cstr(z.get("code") or "").strip().upper(), "name": z.get("name")}
+			for z in existing_zones
+			if isinstance(z, dict)
+			and (z.get("type") or "delivery") == "delivery"
+			and cstr(z.get("code") or "").strip().upper() not in new_codes
+		]
+	)
+	clients_out = sum(len(g["clients"]) for g in groups)
+	return {
+		"strategy": strategy,
+		"mode": "assign_missing" if only_missing else "rebalance",
+		"territories_k": len(territories),
+		"k": len(groups),
+		"working_days": work_days,
+		"ideal_per_zone": ideal,
+		"max_clients_per_zone": cap_raw or ideal,
+		"clients_total": clients_out,
+		"moved_total": moved_total,
+		"territories": territories,
+		"groups": groups,
+		"stale_zones": stale,
+		"ungeocoded_count": ungeocoded_count,
+		"warnings": warnings,
+		"only_missing_zone": only_missing,
+		"habit_clients": habit_total,
+		"cold_clients": clients_out - habit_total,
+		"delivered_stops": len(rows),
+		"habit_window_days": window,
+		"habit_half_life_days": half_life,
+	}
+
+
 def _build_rebalance_zones_preview(
 	k=None,
 	max_clients_per_zone=None,
@@ -10189,14 +10788,36 @@ def preview_rebalance_zones(
 	only_missing_zone=0,
 	driver_names=None,
 	vehicle_names=None,
+	strategy=None,
+	habit_window_days=None,
+	habit_half_life_days=None,
 ):
 	"""Preview day-sector × driver zones from the active client book.
 
-	Working days are contiguous geographic arcs (south → Mon, then clockwise),
-	then each arc is split into ``k`` territories (defaults to active drivers).
-	``only_missing_zone=1`` instead assigns unzoned clients into existing zones.
+	``strategy``: ``day_sectors`` (default) — working days are contiguous
+	geographic arcs (south → Mon, then clockwise), each split into ``k``
+	territories (defaults to active drivers); ``only_missing_zone=1`` assigns
+	unzoned clients into existing zones.
+	``driver_habits`` — territory = the driver who usually Delivered each client,
+	day = their habitual weekday (Delivered stops only; no Maps, pins optional).
+	Omitted strategy falls back to TMS setting ``zone_rebalance_strategy``.
 	Does not write DB.
 	"""
+	if strategy is None or (
+		isinstance(strategy, str) and strategy.strip().lower() in ("", "null", "undefined", "none")
+	):
+		strategy = _load_tms_settings().get("zone_rebalance_strategy")
+	if _normalize_rebalance_strategy(strategy) == "driver_habits":
+		return _build_habit_rebalance_preview(
+			k=k,
+			max_clients_per_zone=max_clients_per_zone,
+			working_days=working_days,
+			only_missing_zone=only_missing_zone,
+			driver_names=driver_names,
+			vehicle_names=vehicle_names,
+			habit_window_days=habit_window_days,
+			habit_half_life_days=habit_half_life_days,
+		)
 	return _build_rebalance_zones_preview(
 		k=k,
 		max_clients_per_zone=max_clients_per_zone,
@@ -10242,6 +10863,12 @@ def commit_rebalance_zones(preview=None, refresh_pending_dues=0, remove_stale_zo
 	if is_rebalance and preview.get("working_days"):
 		_persist_tms_settings(
 			{"auto_group_working_days": preview.get("working_days")},
+			commit=False,
+		)
+	if cstr(preview.get("strategy") or "").strip().lower() in REBALANCE_STRATEGIES:
+		# Remember Geo vs Hábitos so the next Rebalance opens on the same mode.
+		_persist_tms_settings(
+			{"zone_rebalance_strategy": preview.get("strategy")},
 			commit=False,
 		)
 

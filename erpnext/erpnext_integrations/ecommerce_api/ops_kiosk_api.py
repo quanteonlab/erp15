@@ -342,6 +342,54 @@ def _save_armado_progress(so_name: str, progress: dict) -> None:
 	frappe.db.commit()
 
 
+def clear_armado_missing_for_measured_weights(so_name: str, measured_by_code: dict | None) -> bool:
+	"""Pedidos saved measured kg → clear Armado faltante for those lines (print uses progress).
+
+	Returns True when progress was updated.
+	"""
+	so_name = cstr(so_name or "").strip()
+	measured = {
+		cstr(k): flt(v)
+		for k, v in (measured_by_code or {}).items()
+		if cstr(k).strip() and flt(v) > 0
+	}
+	if not so_name or not measured:
+		return False
+	progress = _load_armado_progress(so_name)
+	lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+	if not lines:
+		return False
+	# Map item_code → SO child names that currently carry progress.
+	code_to_keys: dict[str, list[str]] = {}
+	for key, entry in lines.items():
+		if not isinstance(entry, dict):
+			continue
+		code = cstr(entry.get("item_code") or "").strip()
+		if not code:
+			continue
+		code_to_keys.setdefault(code, []).append(str(key))
+	changed = False
+	for code, kg in measured.items():
+		for key in code_to_keys.get(code) or []:
+			entry = lines.get(key)
+			if not isinstance(entry, dict):
+				continue
+			if entry.get("missing") or entry.get("total_weight") != kg:
+				entry["missing"] = False
+				entry["missing_reason"] = ""
+				entry["missing_by"] = ""
+				entry["missing_by_employee"] = ""
+				entry["missing_at"] = ""
+				entry["total_weight"] = kg
+				changed = True
+	if not changed:
+		return False
+	progress["lines"] = lines
+	progress["last_saved_at"] = cstr(frappe.utils.now())
+	_save_armado_progress(so_name, progress)
+	return True
+
+
 def _merge_armado_progress_line_keys(progress: dict, remap: dict) -> bool:
 	"""Fold progress for removed duplicate SO child rows into the survivor key."""
 	if not isinstance(progress, dict) or not remap:
@@ -2532,15 +2580,96 @@ def get_armado_order(preorder_name=None):
 	detail["ean13"] = armado_ean13_for_order(so.name)
 	detail["armado_notes"] = _load_armado_notes(so.name)
 	_stamp_armado_sheet(detail, so)
+	try:
+		detail["vehicle_plate_suggestions"] = _armado_vehicle_plate_suggestions(detail, so)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "armado_vehicle_plate_suggestions")
+		detail["vehicle_plate_suggestions"] = []
 	_fill_armado_vehicle_suggestion(detail, so)
 	return {"ok": True, "order": detail}
+
+
+_PLATE_SUGGESTION_LIMIT = 5
+
+
+def _armado_vehicle_plate_suggestions(detail: dict, so) -> list:
+	"""Ranked patente tags for Armado / Empaque (offline, DB-only — never Maps).
+
+	1. ``client_history`` — plates of drivers who **Delivered** this customer /
+	   address most (recency-weighted habit window). Highest score.
+	2. ``order_tag`` — plate already tagged on the SO (``guest_vehicle``).
+	3. ``zone_driver`` — current zone-owner's default Vehicle.
+	Deduped by normalized plate, top 5. Empty for customer_pickup.
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_guest_preorder_tag_text,
+		_is_customer_pickup,
+		_parse_remarks_tags,
+		_resolve_vehicle_ref,
+	)
+	from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+		_client_history_plates,
+		_driver_own_vehicle,
+		_normalize_plate_key,
+		_vehicle_plate_text,
+		_zone_driver_map,
+	)
+
+	if _is_customer_pickup(so) or _is_customer_pickup(detail):
+		return []
+
+	ranked = {}
+	order = []
+
+	def _add(plate, vehicle, score, reason):
+		plate = cstr(plate or "").strip()
+		key = _normalize_plate_key(plate)
+		if not key:
+			return
+		cur = ranked.get(key)
+		if cur is None:
+			ranked[key] = {
+				"plate": plate,
+				"vehicle": cstr(vehicle or "").strip() or None,
+				"score": round(flt(score), 4),
+				"reason": reason,
+			}
+			order.append(key)
+		elif flt(score) > flt(cur["score"]):
+			cur.update({"score": round(flt(score), 4), "reason": reason})
+			if vehicle and not cur.get("vehicle"):
+				cur["vehicle"] = cstr(vehicle).strip()
+
+	address = cstr(
+		getattr(so, "shipping_address_name", None) or getattr(so, "customer_address", None) or ""
+	).strip()
+	for e in _client_history_plates(customer=so.customer, address=address):
+		# 2..3 — always above the other reasons.
+		_add(e["plate"], e.get("vehicle"), 2.0 + flt(e.get("share")), "client_history")
+
+	tags = _parse_remarks_tags(_guest_preorder_tag_text(so))
+	gv = cstr(tags.get("guest_vehicle") or "").strip()
+	if gv:
+		veh_name, plate = _resolve_vehicle_ref(gv)
+		_add(plate or gv, veh_name, 1.5, "order_tag")
+
+	zone = cstr(detail.get("zone") or "").strip()
+	if zone:
+		zmap = _zone_driver_map()
+		drv = zmap.get(zone.upper()) or zmap.get(zone)
+		veh = _driver_own_vehicle(drv) if drv else None
+		if veh:
+			_add(_vehicle_plate_text(veh), veh, 1.0, "zone_driver")
+
+	out = sorted((ranked[k] for k in order), key=lambda e: -flt(e["score"]))
+	return out[:_PLATE_SUGGESTION_LIMIT]
 
 
 def _fill_armado_vehicle_suggestion(detail: dict, so) -> None:
 	"""Pre-fill patente so Rutas Órdenes / zone-driver plates show on Armado.
 
-	Order: existing guest_vehicle / trip plate → SO tag → zone owning driver's
-	Vehicle. Display-only (no write); Guardar still persists via save_armado_vehicle.
+	Order: existing guest_vehicle / trip plate → SO tag → top Delivered-history
+	plate (``vehicle_plate_suggestions``) → zone owning driver's Vehicle. Display-only (no write); Guardar still persists via save_armado_vehicle.
 	Skipped for customer_pickup — Armado/Empaque show retiro day/window instead.
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api.api import (
@@ -2568,6 +2697,14 @@ def _fill_armado_vehicle_suggestion(detail: dict, so) -> None:
 			detail["vehicle"] = veh_name
 		detail["vehicle_plate"] = cstr(plate or gv).strip() or None
 		return
+
+	# Habit (Delivered-only) ranking: top client_history plate beats the zone owner.
+	for sug in detail.get("vehicle_plate_suggestions") or []:
+		if sug.get("reason") == "client_history" and sug.get("plate"):
+			detail["vehicle_plate"] = sug["plate"]
+			detail["vehicle"] = sug.get("vehicle") or None
+			detail["guest_vehicle"] = sug.get("vehicle") or sug["plate"]
+			return
 
 	zone = cstr(detail.get("zone") or "").strip()
 	if not zone:

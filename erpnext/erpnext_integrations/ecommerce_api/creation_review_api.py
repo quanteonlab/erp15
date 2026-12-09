@@ -303,10 +303,13 @@ CUSTOMER_SUGGESTION_KV_SCOPE = "customer.suggestion"
 # Per-actor one-shot “your request was approved” rows for the notification bell.
 MY_OUTCOME_KV_SCOPE = "review.my_outcome"
 REASON_SELLER_SUGGESTION = "seller_suggestion"
+REASON_CLIENT_SUGGESTION = "client_suggestion"
 
 _CUSTOMER_SUGGESTION_FIELDS = (
 	"phone",
 	"mobile_no",
+	"email",
+	"email_id",
 	"tax_id",
 	"tax_category",
 	"address_line1",
@@ -421,6 +424,8 @@ _DETAIL_FIELD_LABELS = {
 	"driver": "chofer",
 	"phone": "teléfono",
 	"mobile_no": "teléfono",
+	"email": "email",
+	"email_id": "email",
 	"tax_id": "CUIT",
 	"tax_category": "cond. fiscal",
 	"preferred_hours": "horario",
@@ -740,7 +745,14 @@ def _normalize_customer_suggestion_change(change) -> dict:
 		out[key] = s
 	# Alias phone → mobile_no for update_customer
 	if "phone" in out and "mobile_no" not in out:
-		out["mobile_no"] = out["phone"]
+		out["mobile_no"] = out.pop("phone")
+	elif "phone" in out:
+		out.pop("phone", None)
+	# Alias email → email_id
+	if "email" in out and "email_id" not in out:
+		out["email_id"] = out.pop("email")
+	elif "email" in out:
+		out.pop("email", None)
 	# customer_name in a suggestion is the display label, not the doc id
 	if "customer_name" in out and "customer_display_name" not in out:
 		out["customer_display_name"] = out.pop("customer_name")
@@ -757,6 +769,8 @@ def _customer_suggestion_summary(change: dict) -> str:
 		"customer_name",
 		"phone",
 		"mobile_no",
+		"email",
+		"email_id",
 		"tax_id",
 		"tax_category",
 		"address_line1",
@@ -785,12 +799,18 @@ def _human_customer_suggestion_summary(customer_name: str, change: dict) -> str:
 			).strip()
 			live["phone"] = cstr(frappe.db.get_value("Customer", name, "mobile_no") or "").strip()
 			live["mobile_no"] = live["phone"]
+			live["email"] = cstr(frappe.db.get_value("Customer", name, "email_id") or "").strip()
+			live["email_id"] = live["email"]
 			live["tax_id"] = cstr(frappe.db.get_value("Customer", name, "tax_id") or "").strip()
 			live["tax_category"] = cstr(
 				frappe.db.get_value("Customer", name, "tax_category") or ""
 			).strip()
 			live["territory"] = cstr(frappe.db.get_value("Customer", name, "territory") or "").strip()
 			live["address_line1"] = cstr(_primary_address_line(name) or "").strip()
+			if frappe.db.has_column("Customer", "custom_preferred_hours"):
+				live["preferred_hours"] = cstr(
+					frappe.db.get_value("Customer", name, "custom_preferred_hours") or ""
+				).strip()
 			# Zone / preferred hours live on Address / custom fields — best-effort.
 			try:
 				from erpnext.erpnext_integrations.ecommerce_api.api import _customer_address_zone_map
@@ -849,11 +869,14 @@ def clear_pending_customer_suggestion(customer_name: str) -> bool:
 	return True
 
 
-def suggest_customer_change(customer_name=None, change=None):
-	"""Queue a seller Customer patch without mutating the live Customer.
+def suggest_customer_change(customer_name=None, change=None, actor=None, reason=None):
+	"""Queue a Customer patch without mutating the live Customer.
 
 	Stores the patch in Table Extra Data and parks the Customer in Revisar
-	(``custom_creation_review=Pending``). Admin confirm applies the patch.
+	(``custom_creation_review=Pending``). Admin / assigned sales confirm applies it.
+
+	``actor`` / ``reason`` let the client portal stamp ``client:…`` /
+	``client_suggestion`` instead of the seller defaults.
 	"""
 	name = cstr(customer_name or "").strip()
 	if not name:
@@ -865,7 +888,8 @@ def suggest_customer_change(customer_name=None, change=None):
 	if not norm:
 		frappe.throw(_("Suggestion change is empty"), frappe.ValidationError)
 
-	actor = _acting_or_session_user()
+	actor_s = cstr(actor or "").strip() or _acting_or_session_user()
+	reason_s = cstr(reason or "").strip() or REASON_SELLER_SUGGESTION
 	prev = get_pending_customer_suggestion(name) or {}
 	prev_change = prev.get("change") if isinstance(prev.get("change"), dict) else {}
 	merged = dict(prev_change)
@@ -876,8 +900,8 @@ def suggest_customer_change(customer_name=None, change=None):
 	summary = _human_customer_suggestion_summary(name, merged) or _customer_suggestion_summary(merged)
 	payload = {
 		"change": merged,
-		"actor": actor,
-		"reason": REASON_SELLER_SUGGESTION,
+		"actor": actor_s,
+		"reason": reason_s,
 		"summary": summary,
 		"status": "pending",
 		"modified": str(frappe.utils.now_datetime()),

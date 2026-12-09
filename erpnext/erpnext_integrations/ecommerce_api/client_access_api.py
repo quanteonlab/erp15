@@ -237,6 +237,23 @@ def _new_pin() -> str:
 	frappe.throw(_("Could not allocate a unique client PIN"))
 
 
+def _new_client_password(length: int = 12) -> str:
+	"""Random portal password (same idea as staff `_rand_password`, shorter default)."""
+	import string as _string
+
+	specials = "!@#$%^*?"
+	alphabet = _string.ascii_letters + _string.digits + specials
+	chars = [
+		secrets.choice(_string.ascii_uppercase),
+		secrets.choice(_string.ascii_lowercase),
+		secrets.choice(_string.digits),
+		secrets.choice(specials),
+	]
+	chars += [secrets.choice(alphabet) for _ in range(max(0, length - 4))]
+	secrets.SystemRandom().shuffle(chars)
+	return "".join(chars)
+
+
 def _portal_base_url() -> str:
 	"""Prefer shop URL from site config; fall back to request host."""
 	for key in ("shop_url", "ecommerce_url", "hostname"):
@@ -998,13 +1015,18 @@ def set_client_access_password(
 
 
 def _authenticate_client(phone=None, pin=None):
-	"""Match a guest portal session. Raises a controlled error on bad input."""
+	"""Match a guest portal session. Raises a controlled error on bad input.
+
+	Phone may be omitted when the browser already holds a valid client PIN —
+	the party is resolved from the PIN alone (same uniqueness as
+	``resolve_client_access_pin``).
+	"""
 	ensure_client_access_custom_fields()
 	_scrub_bucket_customer_credentials()
 	e164 = _normalize_e164(cstr(phone or ""))
 	pin = cstr(pin or "").strip()
-	if not e164 or not pin or len(pin) < 4:
-		frappe.throw(_("Phone and PIN are required"), frappe.ValidationError)
+	if not pin or len(pin) < 4:
+		frappe.throw(_("PIN is required"), frappe.ValidationError)
 
 	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
 		_pin_lockout_check,
@@ -1013,11 +1035,65 @@ def _authenticate_client(phone=None, pin=None):
 
 	_pin_lockout_check()
 
+	matched_customer = None
+	matched_lead = None
+
+	# PIN-only: unique non-bucket Customer / Lead stamped with this PIN.
+	if not e164:
+		if frappe.db.has_column("Customer", "custom_client_access_pin"):
+			row = frappe.db.get_value(
+				"Customer",
+				{"custom_client_access_pin": pin, "disabled": 0},
+				["name", "customer_name", "mobile_no", "custom_client_phone_e164"],
+				as_dict=True,
+			)
+			if row and not _customer_is_bucket(row.name, row.customer_name):
+				matched_customer = row.name
+				e164 = (
+					_normalize_e164(
+						cstr(getattr(row, "custom_client_phone_e164", None) or row.mobile_no or "")
+					)
+					or ""
+				)
+			elif row and _customer_is_bucket(row.name, row.customer_name):
+				_scrub_bucket_customer_credentials()
+		if not matched_customer and frappe.db.has_column("Lead", "custom_client_access_pin"):
+			lead_row = frappe.db.get_value(
+				"Lead",
+				{"custom_client_access_pin": pin},
+				["name", "mobile_no", "whatsapp_no", "phone", "custom_client_phone_e164"],
+				as_dict=True,
+			)
+			if lead_row:
+				matched_lead = lead_row.name
+				e164 = (
+					_normalize_e164(
+						cstr(
+							getattr(lead_row, "custom_client_phone_e164", None)
+							or lead_row.mobile_no
+							or lead_row.whatsapp_no
+							or lead_row.phone
+							or ""
+						)
+					)
+					or ""
+				)
+		if not matched_customer and not matched_lead:
+			_pin_record_failure()
+			frappe.throw(_("Invalid phone or PIN"), frappe.AuthenticationError)
+		digits = _digits(e164)
+		tail = digits[-8:] if len(digits) >= 8 else digits
+		return {
+			"e164": e164,
+			"pin": pin,
+			"tail": tail,
+			"customer": matched_customer,
+			"lead": matched_lead,
+		}
+
 	digits = _digits(e164)
 	tail = digits[-8:] if len(digits) >= 8 else digits
 
-	matched_customer = None
-	matched_lead = None
 	if frappe.db.has_column("Customer", "custom_client_access_pin"):
 		for row in frappe.get_all(
 			"Customer",
@@ -1192,10 +1268,12 @@ def _account_payload(auth: dict) -> dict:
 		"lat": None,
 		"lng": None,
 		"preferred_hours": "",
+		"preferred_hour_slots": "",
 		"zone": "",
 		"catalog_lang": "es",
 		# Company setting (default off) — portal form is read-only unless true.
 		"account_editable": account_editable,
+		"pending_suggestion": None,
 	}
 	if customer and frappe.db.exists("Customer", customer):
 		fields = [
@@ -1213,6 +1291,7 @@ def _account_payload(auth: dict) -> dict:
 			"custom_client_login_email",
 			"custom_client_password_hash",
 			"custom_preferred_hours",
+			"custom_preferred_hour_slots",
 			"custom_catalog_lang",
 		):
 			if frappe.db.has_column("Customer", extra):
@@ -1257,7 +1336,8 @@ def _account_payload(auth: dict) -> dict:
 		out.update(
 			{
 				"customer_name": cstr(row.get("customer_name") or ""),
-				"email": cstr(row.get("email_id") or ""),
+				# Portal "Email" = Email portal (login email), not a blank email_id.
+				"email": login_email or cstr(row.get("email_id") or ""),
 				"mobile_no": cstr(row.get("mobile_no") or ""),
 				"client_phone_e164": cstr(
 					row.get("custom_client_phone_e164") or row.get("mobile_no") or auth.get("e164") or ""
@@ -1276,10 +1356,19 @@ def _account_payload(auth: dict) -> dict:
 				"lat": addr["lat"],
 				"lng": addr["lng"],
 				"preferred_hours": cstr(row.get("custom_preferred_hours") or ""),
+				"preferred_hour_slots": cstr(row.get("custom_preferred_hour_slots") or ""),
 				"zone": zone,
 				"catalog_lang": lang,
 			}
 		)
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
+				get_pending_customer_suggestion,
+			)
+
+			out["pending_suggestion"] = get_pending_customer_suggestion(customer)
+		except Exception:
+			out["pending_suggestion"] = None
 	elif lead and frappe.db.exists("Lead", lead):
 		fields = ["name", "lead_name", "email_id", "mobile_no"]
 		for extra in (
@@ -1297,7 +1386,7 @@ def _account_payload(auth: dict) -> dict:
 		out.update(
 			{
 				"customer_name": cstr(row.get("lead_name") or ""),
-				"email": cstr(row.get("email_id") or ""),
+				"email": login_email or cstr(row.get("email_id") or ""),
 				"mobile_no": cstr(row.get("mobile_no") or ""),
 				"client_phone_e164": cstr(
 					row.get("custom_client_phone_e164") or row.get("mobile_no") or auth.get("e164") or ""
@@ -1314,6 +1403,90 @@ def _account_payload(auth: dict) -> dict:
 def get_client_account(phone=None, pin=None):
 	"""Guest portal: contact card for the phone+PIN account."""
 	return _account_payload(_authenticate_client(phone, pin))
+
+
+@frappe.whitelist(allow_guest=True)
+def suggest_client_account_change(
+	phone=None,
+	pin=None,
+	customer_name=None,
+	email=None,
+	mobile_no=None,
+	client_phone_e164=None,
+	tax_id=None,
+	tax_category=None,
+	address_line1=None,
+	preferred_hours=None,
+	preferred_hour_slots=None,
+	zone=None,
+	change=None,
+):
+	"""Guest portal: queue personal-data edits for sales/admin Revisar.
+
+	Does not mutate the live Customer. PIN cannot be suggested from here.
+	"""
+	auth = _authenticate_client(phone, pin)
+	customer = cstr(auth.get("customer") or "").strip()
+	if not customer:
+		frappe.throw(
+			_("A customer account is required to suggest changes"),
+			frappe.ValidationError,
+		)
+
+	import json as _json
+
+	raw = change
+	if isinstance(raw, str):
+		s = raw.strip()
+		if not s or s.lower() in ("null", "undefined", "none"):
+			raw = {}
+		else:
+			try:
+				raw = _json.loads(s)
+			except Exception:
+				frappe.throw(_("Invalid suggestion change JSON"), frappe.ValidationError)
+	if not isinstance(raw, dict):
+		raw = {}
+
+	patch = dict(raw)
+	# Flat kwargs win over nested ``change`` (Flutter / form posts).
+	if customer_name is not None:
+		patch["customer_name"] = customer_name
+	if email is not None:
+		patch["email"] = email
+	phone_raw = client_phone_e164 if client_phone_e164 is not None else mobile_no
+	if phone_raw is not None:
+		e164 = _normalize_e164(cstr(phone_raw)) if cstr(phone_raw).strip() else cstr(phone_raw).strip()
+		patch["mobile_no"] = e164 or cstr(phone_raw).strip()
+		patch["client_phone_e164"] = e164 or cstr(phone_raw).strip()
+	if tax_id is not None:
+		patch["tax_id"] = tax_id
+	if tax_category is not None:
+		patch["tax_category"] = tax_category
+	if address_line1 is not None:
+		patch["address_line1"] = address_line1
+	if preferred_hours is not None:
+		patch["preferred_hours"] = preferred_hours
+	if preferred_hour_slots is not None:
+		patch["preferred_hour_slots"] = preferred_hour_slots
+	if zone is not None:
+		patch["zone"] = zone
+
+	# Never accept self-service PIN changes via suggestion.
+	patch.pop("client_access_pin", None)
+	patch.pop("pin", None)
+
+	from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
+		REASON_CLIENT_SUGGESTION,
+		suggest_customer_change,
+	)
+
+	return suggest_customer_change(
+		customer_name=customer,
+		change=patch,
+		actor=f"client:{customer}",
+		reason=REASON_CLIENT_SUGGESTION,
+	)
 
 
 @frappe.whitelist(allow_guest=True)
@@ -1499,13 +1672,16 @@ def list_consultas_by_client_access(phone=None, pin=None, page_length=50):
 		get_guest_preorders_list,
 	)
 
-	# Real Customer → scope by customer. Bucket / Lead-only → guest tags + phone filter
+	# Real Customer → all SOs for that customer (desk + portal).
+	# Bucket / Lead-only → guest-preorder tags + phone filter
 	# (Consumidor Final is shared; never return every walk-in SO).
 	tag_fn = _guest_preorder_tag_fieldname()
-	filters = {tag_fn: ["like", f"%{GUEST_PREORDER_REMARKS_TAG}%"]} if tag_fn else {}
 	customer_is_bucket = bool(matched_customer and _customer_is_bucket(matched_customer))
+	filters = {}
 	if matched_customer and not customer_is_bucket:
 		filters["customer"] = matched_customer
+	elif tag_fn:
+		filters[tag_fn] = ["like", f"%{GUEST_PREORDER_REMARKS_TAG}%"]
 
 	limit = max(1, min(cint(page_length) or 50, 100))
 	# Bucket / lead path may need a wider scan then filter by phone tag.
@@ -1700,6 +1876,118 @@ def ensure_client_access_pin(customer=None, lead=None, rotate=0):
 		"rotated": bool(cint(rotate) and minted),
 		"portal_path": "/cliente",
 		"portal_url": f"{_portal_base_url()}/cliente",
+	}
+
+
+@frappe.whitelist()
+def set_client_access_password_staff(
+	customer=None,
+	lead=None,
+	email=None,
+	password=None,
+	clear=0,
+):
+	"""CRM / Relaciones: set or clear portal email+password without client PIN auth.
+
+	Same pattern as employee reset: leave ``password`` empty to mint a random one
+	(returned once in the response). ``clear=1`` removes the hash.
+	"""
+	_require_client_pin_staff()
+	ensure_client_access_custom_fields()
+	customer = cstr(customer or "").strip() or None
+	lead = cstr(lead or "").strip() or None
+	if not customer and not lead:
+		frappe.throw(_("customer or lead is required"), frappe.ValidationError)
+	if customer and _customer_is_bucket(customer):
+		frappe.throw(_("Cannot assign a password to the walk-in customer"), frappe.ValidationError)
+	if customer:
+		if not frappe.db.exists("Customer", customer):
+			frappe.throw(_("Customer not found"), frappe.DoesNotExistError)
+		_assert_staff_can_touch_customer(customer)
+	if lead and not frappe.db.exists("Lead", lead):
+		frappe.throw(_("Lead not found"), frappe.DoesNotExistError)
+
+	doctype = "Customer" if customer else "Lead"
+	name = customer or lead
+
+	login_email = _normalize_login_email(email)
+	if login_email and "@" not in login_email:
+		frappe.throw(_("Enter a valid email"), frappe.ValidationError)
+
+	if cint(clear):
+		updates = {"custom_client_password_hash": None}
+		if login_email:
+			if _login_email_taken(login_email, customer=customer, lead=lead):
+				frappe.throw(
+					_("That email is already used by another account"), frappe.ValidationError
+				)
+			updates["custom_client_login_email"] = login_email
+		frappe.db.set_value(doctype, name, updates, update_modified=True)
+		frappe.db.commit()
+		return {
+			"ok": True,
+			"cleared": True,
+			"has_password": False,
+			"login_email": login_email
+			or _normalize_login_email(
+				frappe.db.get_value(doctype, name, "custom_client_login_email")
+			)
+			or None,
+			"password": None,
+			"customer": customer,
+			"lead": lead,
+		}
+
+	chosen = cstr(password or "").strip()
+	minted = False
+	if not chosen:
+		chosen = _new_client_password()
+		minted = True
+	elif len(chosen) < CLIENT_PASSWORD_MIN_LEN:
+		frappe.throw(
+			_("Password must be at least {0} characters").format(CLIENT_PASSWORD_MIN_LEN),
+			frappe.ValidationError,
+		)
+
+	if not login_email:
+		login_email = _normalize_login_email(
+			frappe.db.get_value(doctype, name, "custom_client_login_email")
+		)
+		if not login_email:
+			login_email = _normalize_login_email(frappe.db.get_value(doctype, name, "email_id"))
+	if not login_email or "@" not in login_email:
+		frappe.throw(_("Email is required to set a password"), frappe.ValidationError)
+	if _login_email_taken(login_email, customer=customer, lead=lead):
+		frappe.throw(_("That email is already used by another account"), frappe.ValidationError)
+
+	pw_hash = _hash_client_password(chosen)
+	frappe.db.set_value(
+		doctype,
+		name,
+		{
+			"custom_client_login_email": login_email,
+			"custom_client_password_hash": pw_hash,
+		},
+		update_modified=True,
+	)
+	if doctype == "Customer" and frappe.db.has_column("Customer", "email_id"):
+		existing = _normalize_login_email(frappe.db.get_value("Customer", name, "email_id"))
+		if not existing:
+			frappe.db.set_value("Customer", name, "email_id", login_email, update_modified=False)
+	elif doctype == "Lead" and frappe.db.has_column("Lead", "email_id"):
+		existing = _normalize_login_email(frappe.db.get_value("Lead", name, "email_id"))
+		if not existing:
+			frappe.db.set_value("Lead", name, "email_id", login_email, update_modified=False)
+	frappe.db.commit()
+	return {
+		"ok": True,
+		"cleared": False,
+		"has_password": True,
+		"login_email": login_email,
+		"password": chosen,
+		"minted": minted,
+		"customer": customer,
+		"lead": lead,
 	}
 
 

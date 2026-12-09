@@ -2718,6 +2718,61 @@
       "expect": "error"
     },
     {
+      "id": "set_client_access_password_staff_null_party",
+      "source": "regression",
+      "bug": "staff set client password with null customer/lead must controlled ValidationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.set_client_access_password_staff",
+      "args": {
+        "customer": null,
+        "lead": null,
+        "email": null,
+        "password": null,
+        "clear": 0
+      },
+      "expect": "error"
+    },
+    {
+      "id": "suggest_client_account_change_null_auth",
+      "source": "regression",
+      "bug": "suggest_client_account_change without phone/PIN must controlled auth error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.suggest_client_account_change",
+      "args": {
+        "phone": null,
+        "pin": null,
+        "email": null,
+        "tax_id": null,
+        "change": null
+      },
+      "expect": "error"
+    },
+    {
+      "id": "suggest_client_account_change_empty_auth",
+      "source": "regression",
+      "bug": "suggest_client_account_change with '' phone/PIN must controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.suggest_client_account_change",
+      "args": {
+        "phone": "",
+        "pin": "",
+        "customer_name": "",
+        "address_line1": ""
+      },
+      "expect": "error"
+    },
+    {
+      "id": "set_client_access_password_staff_empty_party",
+      "source": "regression",
+      "bug": "staff set client password with '' customer must controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.set_client_access_password_staff",
+      "args": {
+        "customer": "",
+        "lead": "",
+        "email": "",
+        "password": "",
+        "clear": null
+      },
+      "expect": "error"
+    },
+    {
       "id": "issue_client_access_pin_null_phone",
       "source": "regression",
       "bug": "issue_client_access_pin with null phone returns controlled ok:false, no TypeError",
@@ -2737,6 +2792,30 @@
       "args": {
         "phone": null,
         "pin": null
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "list_consultas_by_client_access_empty_strings",
+      "source": "regression",
+      "bug": "list_consultas_by_client_access empty phone/pin must not 500 (desk SO list path)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.list_consultas_by_client_access",
+      "args": {
+        "phone": "",
+        "pin": "",
+        "page_length": ""
+      },
+      "expect": "no_500"
+    },
+    {
+      "id": "list_consultas_by_client_access_pin_only_null_phone",
+      "source": "regression",
+      "bug": "list_consultas_by_client_access with null phone + pin must not 500 (PIN-only portal session)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.list_consultas_by_client_access",
+      "args": {
+        "phone": null,
+        "pin": "1234",
+        "page_length": 10
       },
       "expect": "no_500"
     },
@@ -11190,6 +11269,54 @@
       "expect": "fail",
       "source": "regression",
       "bug": "delete_uom WEIGHT must refuse built-in UOMs — never disable WEIGHT"
+    },
+    {
+      "id": "tms_preview_rebalance_habits_nulls",
+      "source": "regression",
+      "bug": "preview_rebalance_zones strategy=driver_habits with null args must return a preview (Delivered-only, no Maps), never TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.preview_rebalance_zones",
+      "args": {
+        "strategy": "driver_habits",
+        "k": null,
+        "max_clients_per_zone": null,
+        "working_days": null,
+        "only_missing_zone": null,
+        "driver_names": null,
+        "habit_window_days": null,
+        "habit_half_life_days": null
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "tms_preview_rebalance_habits_dirty",
+      "source": "regression",
+      "bug": "preview_rebalance_zones driver_habits with dirty window/half-life/k strings coerces to defaults",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.preview_rebalance_zones",
+      "args": {
+        "strategy": "driver_habits",
+        "k": "",
+        "max_clients_per_zone": "null",
+        "working_days": [],
+        "only_missing_zone": "1",
+        "driver_names": [],
+        "habit_window_days": "null",
+        "habit_half_life_days": "-5"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "tms_preview_rebalance_strategy_dirty",
+      "source": "regression",
+      "bug": "preview_rebalance_zones with unknown/'null' strategy falls back to day_sectors, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.preview_rebalance_zones",
+      "args": {
+        "strategy": "bogus",
+        "k": 2,
+        "working_days": [
+          "Mon"
+        ]
+      },
+      "expect": "ok"
     }
   ]
 }
