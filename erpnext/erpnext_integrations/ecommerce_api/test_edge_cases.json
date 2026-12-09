@@ -11340,6 +11340,40 @@
         ]
       },
       "expect": "ok"
+    },
+    {
+      "id": "check_item_code_available_null",
+      "source": "regression",
+      "bug": "check_item_code_available null/empty/dirty returns available=false reason=empty, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.check_item_code_available",
+      "args": {
+        "item_code": null,
+        "exclude": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "check_item_code_available_taken",
+      "source": "regression",
+      "bug": "check_item_code_available for existing Item returns available=false reason=taken",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.check_item_code_available",
+      "args": {
+        "item_code": "___edge_sku_probe___",
+        "exclude": ""
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "rename_product_sku_dirty_no_confirm",
+      "source": "regression",
+      "bug": "rename_product_sku with null/empty/unconfirmed fails controlled, never TypeError/500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.rename_product_sku",
+      "args": {
+        "item_code": null,
+        "new_item_code": "",
+        "confirmed_available": "null"
+      },
+      "expect": "error"
     }
   ]
 }

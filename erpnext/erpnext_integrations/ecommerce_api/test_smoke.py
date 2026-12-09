@@ -3117,6 +3117,28 @@ def suite_5_10_product_manager():
         code = pm.generate_item_code()
         assert code, "generate_item_code returned empty"
 
+    def check_rename_product_sku():
+        created = pm.create_product_row(
+            None,
+            {"source_title": "Smoke rename SKU"},
+            activate=0,
+        )
+        assert isinstance(created, dict) and created.get("item_code"), created
+        old = created["item_code"]
+        probe = pm.check_item_code_available(old)
+        assert probe.get("reason") in (None, "unchanged", "taken") or probe.get("exists")
+        new_code = f"smk-ren-{frappe.generate_hash(length=8)}"
+        avail = pm.check_item_code_available(new_code, exclude=old)
+        assert avail.get("available") is True, avail
+        out = pm.rename_product_sku(old, new_code, confirmed_available=1)
+        assert out.get("renamed") == 1 and out.get("item_code") == new_code, out
+        assert frappe.db.exists("Item", new_code)
+        assert not frappe.db.exists("Item", old)
+        # Same code + confirm → no-op
+        again = pm.rename_product_sku(new_code, new_code, confirmed_available=0)
+        assert again.get("renamed") == 0
+        frappe.delete_doc("Item", new_code, ignore_permissions=True, force=True)
+
     def check_create_with_nos_single_uom():
         # UI sends display label ``NOS (single)``; must map to ERP UOM ``Nos``.
         out = pm.create_product_row(
@@ -3297,6 +3319,7 @@ def suite_5_10_product_manager():
     _run("5.10.5 get_brand_suggestions", check_brand_suggestions, "S3")
     _run("5.10.6 get_category_list", check_category_list, "S3")
     _run("5.10.7 generate_item_code", check_generate_item_code, "S3")
+    _run("5.10.7b rename_product_sku", check_rename_product_sku, "S3")
     _run("5.10.8 create_product_row NOS (single)→Nos", check_create_with_nos_single_uom, "S3")
 
     def check_create_product_row_stock_off_by_default():

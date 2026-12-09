@@ -5,6 +5,7 @@ import csv
 import io
 import importlib
 import json
+import re
 import secrets
 
 import frappe
@@ -17,6 +18,185 @@ from erpnext.erpnext_integrations.ecommerce_api.ops_kv import idempotent_request
 # ---------------------------------------------------------------------------
 # Defaults & helpers
 # ---------------------------------------------------------------------------
+
+# Item.name / item_code column is varchar(140) in stock ERPNext.
+_ITEM_CODE_MAX_LEN = 140
+_ITEM_CODE_FORBIDDEN_RE = re.compile(r"[<>]")
+_ITEM_CODE_DIRTY_EMPTY = frozenset({"", "null", "undefined", "none"})
+
+
+def _coerce_item_code_candidate(raw) -> str:
+    """Normalize Flutter/Next dirty SKU payloads to a stripped string (or empty)."""
+    if raw is None:
+        return ""
+    if isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        return str(raw).strip()
+    if isinstance(raw, float):
+        if raw != raw:  # NaN
+            return ""
+        if raw == int(raw):
+            return str(int(raw))
+        return cstr(raw).strip()
+    s = cstr(raw).strip()
+    if s.lower() in _ITEM_CODE_DIRTY_EMPTY:
+        return ""
+    return s
+
+
+def _item_code_availability(item_code, exclude=None) -> dict:
+    """Whether ``item_code`` can be used as a new Item name / rename target.
+
+    ``reason`` values: empty | too_long | invalid_chars | invalid | taken | unchanged | None.
+    ``unchanged`` means candidate equals ``exclude`` (keep current SKU) — treated as available.
+    """
+    code = _coerce_item_code_candidate(item_code)
+    excl = _coerce_item_code_candidate(exclude)
+    if not code:
+        return {"item_code": "", "available": False, "exists": False, "reason": "empty"}
+    if len(code) > _ITEM_CODE_MAX_LEN:
+        return {
+            "item_code": code,
+            "available": False,
+            "exists": False,
+            "reason": "too_long",
+        }
+    if _ITEM_CODE_FORBIDDEN_RE.search(code):
+        return {
+            "item_code": code,
+            "available": False,
+            "exists": False,
+            "reason": "invalid_chars",
+        }
+    if code.startswith("New Item") or code == "Item":
+        return {
+            "item_code": code,
+            "available": False,
+            "exists": False,
+            "reason": "invalid",
+        }
+    if excl and code == excl:
+        return {
+            "item_code": code,
+            "available": True,
+            "exists": True,
+            "reason": "unchanged",
+        }
+    exists = bool(frappe.db.exists("Item", code))
+    if exists:
+        return {
+            "item_code": code,
+            "available": False,
+            "exists": True,
+            "reason": "taken",
+        }
+    return {
+        "item_code": code,
+        "available": True,
+        "exists": False,
+        "reason": None,
+    }
+
+
+def _throw_item_code_unavailable(info: dict) -> None:
+    code = info.get("item_code") or ""
+    reason = info.get("reason")
+    if reason == "empty":
+        frappe.throw(_("SKU is required"))
+    if reason == "too_long":
+        frappe.throw(
+            _("SKU is too long (max {0} characters)").format(_ITEM_CODE_MAX_LEN)
+        )
+    if reason == "invalid_chars":
+        frappe.throw(_("SKU cannot contain special characters like < or >"))
+    if reason == "invalid":
+        frappe.throw(_("Invalid SKU: {0}").format(code))
+    if reason == "taken":
+        frappe.throw(_("SKU already exists: {0}").format(code))
+    frappe.throw(_("SKU is not available: {0}").format(code or "—"))
+
+
+def _retarget_non_link_item_refs(old: str, new: str) -> None:
+    """Update Data fields that store item_code (rename_doc only fixes Link/Dynamic Link)."""
+    if not old or not new or old == new:
+        return
+    if frappe.db.has_column("Item", "custom_unit_sku"):
+        frappe.db.sql(
+            "UPDATE `tabItem` SET custom_unit_sku=%s WHERE custom_unit_sku=%s",
+            (new, old),
+        )
+    if frappe.db.exists("DocType", "Catalog Import Review") and frappe.db.has_column(
+        "Catalog Import Review", "item_code"
+    ):
+        frappe.db.sql(
+            "UPDATE `tabCatalog Import Review` SET item_code=%s WHERE item_code=%s",
+            (new, old),
+        )
+
+
+def _safe_update_item_link_fields(old: str, new: str) -> None:
+    """Like rename_doc's link updater, but skip orphaned Singles (missing apps/modules)."""
+    from frappe.model.rename_doc import get_link_fields, update_link_field_values
+
+    for field in get_link_fields("Item"):
+        try:
+            update_link_field_values([field], old, new, "Item")
+        except (ImportError, frappe.DoesNotExistError) as exc:
+            # e.g. Custom Field on a Shopify Single when the app is not installed.
+            frappe.logger("ecommerce_api").warning(
+                "rename Item: skipped link %s.%s (%s)",
+                field.get("parent"),
+                field.get("fieldname"),
+                exc,
+            )
+
+
+def _rename_item_forced(old: str, new: str) -> None:
+    """Rename Item past API-key permissions and broken Singles from missing apps.
+
+    ``frappe.rename_doc`` (whitelist wrapper) omits ``ignore_permissions``. Stock
+    ``update_link_field_values`` only swallows ``ImportError`` for Singles — a
+    missing module raises ``DoesNotExistError`` and aborts mid-rename. We drive
+    the same steps with a safer link pass.
+    """
+    from frappe.model.rename_doc import (
+        rename_dynamic_links,
+        rename_parent_and_child,
+        rename_versions,
+        update_attachments,
+        update_user_settings,
+    )
+    from frappe.model.rename_doc import get_link_fields
+
+    meta = frappe.get_meta("Item")
+    old_doc = frappe.get_doc("Item", old)
+    out = old_doc.run_method("before_rename", old, new, False) or {}
+    new = (out.get("new") or new) if isinstance(out, dict) else (out or new)
+    new = _coerce_item_code_candidate(new)
+    if not new:
+        frappe.throw(_("SKU is required"))
+
+    rename_parent_and_child("Item", old, new, meta)
+    _safe_update_item_link_fields(old, new)
+    rename_dynamic_links("Item", old, new)
+    try:
+        update_user_settings(old, new, get_link_fields("Item"))
+    except Exception:
+        pass
+    update_attachments("Item", old, new)
+    rename_versions("Item", old, new)
+
+    # EPS / naming series side effects — best-effort (same as rename_doc).
+    try:
+        from frappe.model.rename_doc import rename_eps_records
+
+        rename_eps_records("Item", old, new)
+    except Exception:
+        pass
+
+    new_doc = frappe.get_doc("Item", new)
+    new_doc.run_method("after_rename", old, new, False)
 
 
 def _default_buying_price_list() -> str:
@@ -1980,6 +2160,42 @@ def generate_item_code(exclude_codes=None):
 
 
 @frappe.whitelist()
+def check_item_code_available(item_code=None, exclude=None):
+    """Preview whether a SKU can be used for create or rename (never throws)."""
+    return _item_code_availability(item_code, exclude=exclude)
+
+
+@frappe.whitelist()
+def rename_product_sku(item_code=None, new_item_code=None, confirmed_available=0):
+    """Rename Item primary key / ``item_code``.
+
+    ERPNext ``allow_rename`` + Link updates are forced with ``ignore_permissions``
+    so API-key callers can rename. Data fields that store SKUs (Unit SKU, import
+    review) are retargeted after rename. Requires ``confirmed_available=1`` when
+    the code actually changes.
+    """
+    old = _coerce_item_code_candidate(item_code)
+    new = _coerce_item_code_candidate(new_item_code)
+    if not old:
+        frappe.throw(_("Current SKU is required"))
+    if not frappe.db.exists("Item", old):
+        frappe.throw(_("Item {0} not found").format(old))
+
+    info = _item_code_availability(new, exclude=old)
+    if info.get("reason") == "unchanged":
+        return {"ok": 1, "item_code": old, "previous": old, "renamed": 0}
+    if not info.get("available"):
+        _throw_item_code_unavailable(info)
+    if not cint(confirmed_available):
+        frappe.throw(_("Confirm that the new SKU is not already taken"))
+
+    _rename_item_forced(old, new)
+    _retarget_non_link_item_refs(old, new)
+    frappe.db.commit()
+    return {"ok": 1, "item_code": new, "previous": old, "renamed": 1}
+
+
+@frappe.whitelist()
 def create_product_row(item_code=None, changes=None, price_list=None, activate=0, warehouse=None):
     """Create a new Item from POS products page and optionally activate it."""
     frappe.has_permission("Item", "write", throw=True)
@@ -1994,12 +2210,16 @@ def create_product_row(item_code=None, changes=None, price_list=None, activate=0
     if not title:
         frappe.throw(_("Product name is required"))
 
-    candidate_code = (item_code or changes.get("client_sku") or "").strip()
+    candidate_code = _coerce_item_code_candidate(
+        item_code if item_code not in (None, "") else changes.get("client_sku")
+    )
     if not candidate_code:
         candidate_code = _generate_unique_item_code()
-
-    if frappe.db.exists("Item", candidate_code):
-        frappe.throw(_("SKU already exists: {0}").format(candidate_code))
+    else:
+        info = _item_code_availability(candidate_code)
+        if not info.get("available"):
+            _throw_item_code_unavailable(info)
+        candidate_code = info["item_code"]
 
     is_active = 1 if cint(activate) else cint(changes.get("is_active") or 0)
     # Suggestion / Save-without-activate paths create Drafts (inactive + flagged).
