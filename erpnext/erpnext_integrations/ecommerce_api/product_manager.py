@@ -1850,7 +1850,10 @@ def _save_product_row_impl(item_code, changes, price_list=None, commit=True, war
         if stock_qty_target is not None:
             if not warehouse:
                 frappe.throw(
-                    _("Select a warehouse in Product Manager before saving quantity changes.")
+                    _(
+                        "Select a warehouse in Product Manager before saving quantity changes. "
+                        "Fix: pick a warehouse in the toolbar, then sync again."
+                    )
                 )
             # Saving qty (recepción / manual) turns on stock control when off.
             if _ensure_item_tracks_stock(item_code):

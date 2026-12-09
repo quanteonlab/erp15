@@ -1008,6 +1008,18 @@
       "expect": "no_500"
     },
     {
+      "id": "preview_catalog_csv_invalid_sample_first",
+      "source": "regression",
+      "bug": "Preview must return invalid_sample + put invalid rows first so the UI can show line numbers",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.preview_catalog_csv_import",
+      "args": {
+        "csv_text": "TAG,Producto,Clase,Marca,Estado,Efectivo,Transferencia,UOM,Imagen\nEDGE-OK1,Ok One,Products,,En Stock,10,11,WEIGHT,\nEDGE-BADP,Bad Price,Products,,En Stock,abc,11,WEIGHT,\nEDGE-OK2,Ok Two,Products,,En Stock,12,13,WEIGHT,\n",
+        "source": "airtable",
+        "preview_limit": 100
+      },
+      "expect": "ok"
+    },
+    {
       "id": "preview_catalog_csv_custom_null_map",
       "source": "regression",
       "bug": "Custom preview with null/empty column_map must auto-guess or return controlled preview, never crash",
@@ -11042,6 +11054,17 @@
       "args": {
         "item_code": "NO-SUCH-ITEM-A",
         "unit_sku": "NO-SUCH-ITEM-B"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "validate_unit_sku_link_missing_explains_fix",
+      "source": "regression",
+      "bug": "Missing Unit SKU must fail with actionable fix text (clear / point existing / create)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy.validate_unit_sku_link",
+      "args": {
+        "item_code": "EDGE-PARENT-UNIT-SKU",
+        "unit_sku": "EDGE-MISSING-UNIT-SKU-XYZ"
       },
       "expect": "fail"
     },

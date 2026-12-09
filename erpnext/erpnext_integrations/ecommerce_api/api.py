@@ -18877,12 +18877,24 @@ def preview_catalog_csv_import(csv_text, source="mingsheng", column_map=None, pr
 		parsed_rows, total_rows = _parse_catalog_csv(csv_text)
 	valid_rows = [r for r in parsed_rows if not r.get("errors")]
 	invalid_rows = [r for r in parsed_rows if r.get("errors")]
+	# Surface invalid rows first in the preview window so the UI can mark them
+	# without hunting; keep remaining valid rows after (still capped by limit).
+	ordered_preview = (invalid_rows + valid_rows)[:limit]
 	out = {
 		"total_rows": total_rows,
 		"parsed_rows": len(parsed_rows),
 		"valid_rows": len(valid_rows),
 		"invalid_rows": len(invalid_rows),
-		"preview": parsed_rows[:limit],
+		"preview": ordered_preview,
+		# Compact list for the banner (line + errors) even when many invalids.
+		"invalid_sample": [
+			{
+				"line_no": r.get("line_no"),
+				"item_code": r.get("item_code") or "",
+				"errors": list(r.get("errors") or []),
+			}
+			for r in invalid_rows[:50]
+		],
 		"preview_limit": limit,
 		"guide": CATALOG_CSV_COLUMN_GUIDE if src == "mingsheng" else None,
 	}

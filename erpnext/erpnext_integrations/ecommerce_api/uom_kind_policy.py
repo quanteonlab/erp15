@@ -430,7 +430,12 @@ def leaf_factor(item_code: str, max_depth: int = 32) -> dict:
 		seen.add(child)
 		cur = child
 
-	frappe.throw(_("Unit SKU chain too deep for {0}").format(start))
+	frappe.throw(
+		_(
+			"Unit SKU chain too deep for {0}. "
+			"Fix: shorten the pack→unit links (fewer nested Unit SKU hops)."
+		).format(start)
+	)
 
 
 def validate_unit_sku_link(item_code: str, unit_sku: str | None, pack_qty=None) -> None:
@@ -442,14 +447,22 @@ def validate_unit_sku_link(item_code: str, unit_sku: str | None, pack_qty=None) 
 	if not code or not unit or unit == code:
 		return
 	if not frappe.db.exists("Item", unit):
-		frappe.throw(_("Unit SKU {0} not found").format(unit))
+		frappe.throw(
+			_(
+				"Unit SKU {0} not found (item {1}). "
+				"Fix: clear SKU unidad, point it at an existing Item, or create Item {0} first — then sync again."
+			).format(unit, code)
+		)
 	# Detect cycle: following unit's chain must not reach code.
 	seen = {code}
 	cur = unit
 	for _depth in range(32):
 		if cur in seen:
 			frappe.throw(
-				_("Unit SKU would create a cycle ({0} → … → {1})").format(code, cur)
+				_(
+					"Unit SKU would create a cycle ({0} → … → {1}). "
+					"Fix: clear SKU unidad on one of the linked items, or point to a leaf unit Item."
+				).format(code, cur)
 			)
 		seen.add(cur)
 		child, _pack = _item_pack_link(cur)
@@ -458,7 +471,12 @@ def validate_unit_sku_link(item_code: str, unit_sku: str | None, pack_qty=None) 
 		cur = child
 	pack = flt(pack_qty) if pack_qty is not None else None
 	if pack is not None and pack < 1:
-		frappe.throw(_("Pack qty must be at least 1 for a container link"))
+		frappe.throw(
+			_(
+				"Pack qty must be at least 1 for a container link. "
+				"Fix: set Pack to 1 or more, or clear Unit SKU."
+			)
+		)
 
 
 def enrich_rows_with_pack_graph(rows: list) -> None:
