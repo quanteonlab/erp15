@@ -515,15 +515,15 @@ def _force_print_line_importe(
 			# Always overwrite — never trust DN/SI amount (often rate×units).
 			out["amount"] = correct
 			out["net_amount"] = correct
-		elif not _positive_float(out.get("amount")):
+		else:
+			# Cleared / unweighed pedido must not keep a stale DN Importe.
 			out["amount"] = "" if blank_unknown_weight_amount else 0
 			out["net_amount"] = out["amount"]
 		return
-	# Unit lines: fill only when blank.
-	if not _positive_float(out.get("amount")) and policy["amount"] > 0:
-		out["amount"] = round(flt(policy["amount"]), 2)
-		if not _positive_float(out.get("net_amount")):
-			out["net_amount"] = out["amount"]
+	# Unit lines: always sync rate×qty (qty 0 after re-armar → Importe 0, not DN 40000).
+	correct_u = round(flt(policy["amount"]), 2)
+	out["amount"] = correct_u
+	out["net_amount"] = correct_u
 
 
 def _resync_commercial_print_totals(data: dict, rows: list) -> None:
@@ -1931,9 +1931,13 @@ def _enrich_commercial_print_doc(source_doctype: str, data: dict, rows: list) ->
 
 
 def _overlay_pedido_armado_on_commercial_rows(data: dict, rows: list) -> None:
-	"""Push live SO/armado peso+qty onto remito lines; rewrite Importe as rate×kg."""
+	"""Push live Pedidos onto remito: add new SO lines, drop removed, sync peso/qty/importe.
+
+	DN is a snapshot — after «Pendiente a re-armar» the pedido can gain products
+	(e.g. Matambre) that are not on MAT-DN-…; print must still show them.
+	"""
 	so_name = cstr(data.get("pedido_ref") or "").strip()
-	if not so_name or not rows:
+	if not so_name:
 		return
 	if not frappe.db.exists("Sales Order", so_name):
 		return
@@ -1942,6 +1946,7 @@ def _overlay_pedido_armado_on_commercial_rows(data: dict, rows: list) -> None:
 		so = frappe.get_doc("Sales Order", so_name)
 	finally:
 		frappe.flags.ignore_permissions = False
+	_sync_remito_rows_to_pedido(so, rows)
 	_apply_armado_measured_print_fills(rows, so.name, so.items)
 	client_knows = _order_print_client_knows_weight()
 	for r in rows:
@@ -1972,6 +1977,57 @@ def _overlay_pedido_armado_on_commercial_rows(data: dict, rows: list) -> None:
 				r["weight"] = ""
 				r["peso_display"] = "-"
 				r["total_weight"] = ""
+
+
+def _sync_remito_rows_to_pedido(so, rows: list) -> None:
+	"""Align remito line list with live Sales Order items (add missing / drop deleted)."""
+	so_items = list(getattr(so, "items", None) or [])
+	so_keys = {cstr(getattr(it, "name", None) or "") for it in so_items}
+	so_keys.discard("")
+
+	# Drop DN lines whose SO row was removed from the pedido.
+	kept = []
+	for r in rows:
+		if not isinstance(r, dict):
+			kept.append(r)
+			continue
+		detail = cstr(r.get("so_detail") or r.get("against_sales_order_item") or "").strip()
+		if detail and so_keys and detail not in so_keys:
+			continue
+		kept.append(r)
+	rows[:] = kept
+
+	present = {
+		cstr(r.get("so_detail") or r.get("against_sales_order_item") or "").strip()
+		for r in rows
+		if isinstance(r, dict)
+	}
+	present.discard("")
+
+	for it in so_items:
+		key = cstr(getattr(it, "name", None) or "").strip()
+		if not key or key in present:
+			continue
+		# New pedido line (e.g. Matambre added after remito was created).
+		raw = {
+			"item_code": getattr(it, "item_code", None),
+			"item_name": getattr(it, "item_name", None),
+			"description": getattr(it, "description", None),
+			"qty": getattr(it, "qty", None),
+			"uom": getattr(it, "uom", None),
+			"stock_uom": getattr(it, "stock_uom", None),
+			"rate": getattr(it, "rate", None),
+			"amount": getattr(it, "amount", None) or 0,
+			"net_amount": getattr(it, "net_amount", None) or 0,
+			"total_weight": getattr(it, "total_weight", None),
+			"weight_per_unit": getattr(it, "weight_per_unit", None),
+			"weight_uom": getattr(it, "weight_uom", None),
+			"against_sales_order": so.name,
+			"so_detail": key,
+			"warehouse": getattr(it, "warehouse", None),
+		}
+		rows.append(_enrich_print_line_item(raw, blank_unknown_weight_amount=False))
+		present.add(key)
 
 
 def _trip_row_for_delivery_note(dn_name):

@@ -152,6 +152,9 @@ def line_weight_policy(row) -> dict:
 	bill_qty = qty
 	if rate > 0 and qty > 0:
 		amount = flt(rate * qty)
+	elif rate > 0:
+		# qty 0 after re-armar — never keep a stale stored DN/SO amount
+		amount = 0.0
 	else:
 		amount = flt(_g(row, "amount") or 0)
 	return {

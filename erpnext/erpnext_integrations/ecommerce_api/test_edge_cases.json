@@ -7066,6 +7066,16 @@
       "bug": "Remito must print Pedidos kg (1) not stale DN total_weight 6.092 after re-armar"
     },
     {
+      "id": "remito_print_merges_new_pedido_line",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.test_smoke.check_print_merges_new_pedido_lines",
+      "args": {},
+      "expect": {
+        "merged": true
+      },
+      "source": "regression",
+      "bug": "Remito print must include products added to Pedidos after DN was created (Matambre)"
+    },
+    {
       "id": "line_weight_policy_null_row_ok",
       "method": "erpnext.erpnext_integrations.ecommerce_api.weight_policy.line_weight_policy",
       "args": {

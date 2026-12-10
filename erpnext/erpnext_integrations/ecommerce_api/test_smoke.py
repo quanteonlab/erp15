@@ -8290,7 +8290,88 @@ def check_print_stale_dn_weight_prefers_so():
         assert not flt(cleared.get("amount") or 0), cleared
     finally:
         pta._so_line_row = orig
-    return {"ok": True, "live_weight": 1.0, "live_amount": 22500.0}
+    merge = check_print_merges_new_pedido_lines()
+    return {"ok": True, "live_weight": 1.0, "live_amount": 22500.0, **merge}
+
+
+def check_print_merges_new_pedido_lines():
+    """DN missing a newly added SO item must still print it (Matambre after re-armar)."""
+    from types import SimpleNamespace
+
+    from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
+    from frappe.utils import cstr
+
+    rows = [
+        {
+            "item_code": "OLD-1",
+            "item_name": "Aceitunas",
+            "qty": 2,
+            "uom": "Nos",
+            "rate": 20000,
+            "amount": 40000,
+            "so_detail": "row-old",
+            "against_sales_order": "SAL-ORD-FAKE",
+        }
+    ]
+    so = SimpleNamespace(
+        name="SAL-ORD-FAKE",
+        items=[
+            SimpleNamespace(
+                name="row-old",
+                item_code="OLD-1",
+                item_name="Aceitunas",
+                description="",
+                qty=0,
+                uom="Nos",
+                stock_uom="Nos",
+                rate=20000,
+                amount=0,
+                net_amount=0,
+                total_weight=0,
+                weight_per_unit=0,
+                weight_uom=None,
+                warehouse=None,
+            ),
+            SimpleNamespace(
+                name="row-new",
+                item_code="NEW-MAT",
+                item_name="Matambre de Carne Signor",
+                description="",
+                qty=0,
+                uom="WEIGHT",
+                stock_uom="WEIGHT",
+                rate=18300,
+                amount=0,
+                net_amount=0,
+                total_weight=0,
+                weight_per_unit=0,
+                weight_uom=None,
+                warehouse=None,
+            ),
+        ],
+    )
+    pta._sync_remito_rows_to_pedido(so, rows)
+    codes = [cstr(r.get("item_code")) for r in rows if isinstance(r, dict)]
+    assert "NEW-MAT" in codes, rows
+    assert any(
+        cstr(r.get("item_name")) == "Matambre de Carne Signor" for r in rows if isinstance(r, dict)
+    ), rows
+    # Unit Importe follows pedido qty 0 (not stale DN 40000).
+    old = next(r for r in rows if r.get("so_detail") == "row-old")
+    pta._force_print_line_importe(
+        old,
+        qty=flt(old.get("qty") or 0),
+        total_w=0,
+        blank_unknown_weight_amount=False,
+        client_knows_weight=False,
+    )
+    # After sync, enrich may have rewritten qty from SO via later overlay; set qty 0 explicitly.
+    old["qty"] = 0
+    pta._force_print_line_importe(
+        old, qty=0, total_w=0, blank_unknown_weight_amount=False, client_knows_weight=False
+    )
+    assert not flt(old.get("amount") or 0), old
+    return {"ok": True, "merged": True, "line_count": len(rows)}
 
 
 def run(do_cleanup="1"):
