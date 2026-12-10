@@ -8291,7 +8291,67 @@ def check_print_stale_dn_weight_prefers_so():
     finally:
         pta._so_line_row = orig
     merge = check_print_merges_new_pedido_lines()
-    return {"ok": True, "live_weight": 1.0, "live_amount": 22500.0, **merge}
+    partial = check_partial_faltante_bills_packed_qty()
+    return {
+        "ok": True,
+        "live_weight": 1.0,
+        "live_amount": 22500.0,
+        **merge,
+        **partial,
+    }
+
+
+def check_partial_faltante_bills_packed_qty():
+    """2/3 packed + faltante → Importe = rate×2, not 0."""
+    from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
+    from frappe.utils import flt
+
+    row = {
+        "item_code": "SMOKE-NOS",
+        "qty": 2,
+        "uom": "Nos",
+        "stock_uom": "Nos",
+        "rate": 6000,
+        "amount": 18000,
+        "armado_missing": 1,
+        "so_detail": "row-salsa",
+        "against_sales_order": "SAL-ORD-FAKE",
+    }
+    orig_prog = pta._armado_progress_lines
+    try:
+        pta._armado_progress_lines = lambda *_a, **_k: {
+            "row-salsa": {"missing": True, "qty": 2, "requested_qty": 3}
+        }
+        pta._apply_armado_missing_print_money(
+            "Delivery Note",
+            {"pedido_ref": "SAL-ORD-FAKE", "net_total": 18000, "grand_total": 18000},
+            [row],
+        )
+        assert abs(flt(row.get("amount")) - 12000) < 0.05, row
+        assert abs(flt(row.get("rate")) - 6000) < 0.05, row
+        # Full faltante (0 packed) still zeros.
+        full = {
+            "item_code": "SMOKE-NOS",
+            "qty": 0,
+            "uom": "Nos",
+            "rate": 6000,
+            "amount": 18000,
+            "armado_missing": 1,
+            "so_detail": "row-full",
+            "against_sales_order": "SAL-ORD-FAKE",
+        }
+        pta._armado_progress_lines = lambda *_a, **_k: {
+            "row-full": {"missing": True, "qty": 0, "requested_qty": 3}
+        }
+        pta._apply_armado_missing_print_money(
+            "Delivery Note",
+            {"pedido_ref": "SAL-ORD-FAKE", "net_total": 18000, "grand_total": 18000},
+            [full],
+        )
+        assert not flt(full.get("amount") or 0), full
+    finally:
+        pta._armado_progress_lines = orig_prog
+    return {"ok": True, "partial_amount": 12000.0}
 
 
 def check_print_merges_new_pedido_lines():

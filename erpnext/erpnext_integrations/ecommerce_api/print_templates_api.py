@@ -609,12 +609,17 @@ def _apply_armado_measured_print_fills(rows, so_name, so_items=None) -> None:
 		if is_missing and so_tw is not None:
 			is_missing = False
 			row["armado_missing"] = 0
-		if is_missing:
+		packed_on_missing = _armado_progress_packed_qty(state) if is_missing else None
+		# Full faltante (0 packed) → FALTANTE stamps. Partial (2/3) keeps qty/peso.
+		if is_missing and (packed_on_missing is None or packed_on_missing <= 0):
 			row["actual_weight"] = "FALTANTE"
 			row["confirm_uni"] = "FALTANTE"
 			row["confirm_qty"] = "FALTANTE"
 			row["peso_display"] = "FALTANTE"
+			row["armado_missing"] = 1
 			continue
+		if is_missing and packed_on_missing is not None and packed_on_missing > 0:
+			row["armado_missing"] = 1
 
 		raw_uom = ""
 		if so_it is not None:
@@ -716,18 +721,63 @@ def _blank_print_line_money(row: dict) -> None:
 	row["precio_u"] = ""
 
 
+def _armado_progress_packed_qty(state: dict) -> float | None:
+	"""Packed units on an armado progress line (None if never set)."""
+	if not isinstance(state, dict):
+		return None
+	if state.get("qty") is None:
+		return None
+	return flt(state.get("qty"))
+
+
 def _apply_armado_missing_print_money(source_doctype, data: dict, rows) -> None:
-	"""Printed line importe and document total are 0 for armado faltante lines."""
+	"""Zero Importe only for *full* faltante (0 packed).
+
+	Partial faltante (e.g. 2/3 — one unit missing) must still print rate×packed.
+	"""
 	if source_doctype not in ("Sales Order", "Delivery Note", "Sales Invoice"):
 		return
 	dropped = 0.0
+	progress_cache: dict = {}
+
+	def _progress_for(so_name: str) -> dict:
+		if so_name not in progress_cache:
+			progress_cache[so_name] = _armado_progress_lines(so_name)
+		return progress_cache[so_name]
+
+	def _handle_missing_row(row: dict, so_name: str, key: str) -> None:
+		nonlocal dropped
+		state = _progress_for(so_name).get(key) or {}
+		packed = _armado_progress_packed_qty(state)
+		if packed is not None and packed > 0:
+			# Partial faltante: keep rate, bill packed units (or rate×kg if weighed).
+			row["armado_missing"] = 1
+			row["qty"] = packed
+			row["qty_display"] = _qty_display_for_print(packed, row.get("stock_uom") or row.get("uom"))
+			tw = _positive_float(row.get("total_weight"))
+			old_amt = flt(row.get("amount"))
+			_force_print_line_importe(
+				row,
+				qty=packed,
+				total_w=tw,
+				blank_unknown_weight_amount=False,
+				client_knows_weight=_order_print_client_knows_weight(),
+			)
+			dropped += max(0.0, old_amt - flt(row.get("amount")))
+			return
+		dropped += flt(row.get("amount"))
+		_blank_print_line_money(row)
+
 	if source_doctype == "Sales Order":
-		keys = _armado_missing_line_keys(data.get("name"))
+		so_name = cstr(data.get("name") or "").strip()
+		keys = _armado_missing_line_keys(so_name)
 		for row in rows or []:
-			if not isinstance(row, dict) or str(row.get("name") or "") not in keys:
+			if not isinstance(row, dict):
 				continue
-			dropped += flt(row.get("amount"))
-			_blank_print_line_money(row)
+			key = str(row.get("name") or "")
+			if key not in keys:
+				continue
+			_handle_missing_row(row, so_name, key)
 	else:
 		cache: dict = {}
 		for row in rows or []:
@@ -741,8 +791,7 @@ def _apply_armado_missing_print_money(source_doctype, data: dict, rows) -> None:
 				cache[so_name] = _armado_missing_line_keys(so_name)
 			if key not in cache[so_name]:
 				continue
-			dropped += flt(row.get("amount"))
-			_blank_print_line_money(row)
+			_handle_missing_row(row, so_name, key)
 	_print_totals_without_missing(data, dropped)
 
 
@@ -1349,13 +1398,21 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 		qty = it.qty
 		qty_display = _qty_display_for_print(qty, uom) if qty is not None else ""
 		is_missing = str(it.name) in missing_keys
-		if is_missing:
-			dropped_net += flt(it.amount)
 		prog = armado_lines.get(str(it.name)) or {}
 		# Pedidos measured kg on the SO wins over a stale Armado faltante flag.
 		so_tw = _positive_float(getattr(it, "total_weight", None))
 		if is_missing and so_tw is not None:
 			is_missing = False
+		packed_miss = _armado_progress_packed_qty(prog) if is_missing else None
+		full_faltante = bool(is_missing and (packed_miss is None or packed_miss <= 0))
+		partial_faltante = bool(is_missing and packed_miss is not None and packed_miss > 0)
+		if full_faltante:
+			dropped_net += flt(it.amount)
+		elif partial_faltante:
+			# Bill packed only — drop the shortfall share of SO amount.
+			qty = packed_miss
+			qty_display = _qty_display_for_print(qty, uom) if qty is not None else ""
+			dropped_net += max(0.0, flt(it.amount) - flt(it.rate) * flt(packed_miss))
 		# Prefer SO measured kg when present; else armado progress.
 		line_tw = so_tw
 		if line_tw is None:
@@ -1373,8 +1430,12 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 				"stock_uom": getattr(it, "stock_uom", None) or "",
 				"qty_display": qty_display,
 				"code_display": code_display,
-				"rate": 0 if is_missing else it.rate,
-				"amount": 0 if is_missing else it.amount,
+				"rate": 0 if full_faltante else it.rate,
+				"amount": (
+					0
+					if full_faltante
+					else (flt(it.rate) * flt(packed_miss) if partial_faltante else it.amount)
+				),
 				"armado_missing": 1 if is_missing else 0,
 				"item_tax_template": getattr(it, "item_tax_template", None) or "",
 				"item_tax_rate": getattr(it, "item_tax_rate", None) or "",
@@ -1949,12 +2010,18 @@ def _overlay_pedido_armado_on_commercial_rows(data: dict, rows: list) -> None:
 	_sync_remito_rows_to_pedido(so, rows)
 	_apply_armado_measured_print_fills(rows, so.name, so.items)
 	client_knows = _order_print_client_knows_weight()
+	progress = _armado_progress_lines(so.name)
 	for r in rows:
 		if not isinstance(r, dict):
 			continue
+		# Full faltante only — partial (packed>0) still gets rate×packed Importe.
 		if frappe.utils.cint(r.get("armado_missing")):
-			_blank_print_line_money(r)
-			continue
+			key = cstr(r.get("so_detail") or r.get("against_sales_order_item") or r.get("name") or "")
+			packed = _armado_progress_packed_qty(progress.get(key) or {})
+			if packed is None or packed <= 0:
+				_blank_print_line_money(r)
+				continue
+			r["qty"] = packed
 		tw = _positive_float(r.get("total_weight"))
 		qty = flt(r.get("qty") or 0)
 		_force_print_line_importe(
