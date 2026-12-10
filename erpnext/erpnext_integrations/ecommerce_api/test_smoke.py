@@ -5139,6 +5139,57 @@ def suite_5_12_modules_read():
         pta._resync_commercial_print_totals(doc, rows)
         assert abs(flt(doc["net_total"]) - (expect_kg + 38000)) < 0.05, doc
         assert abs(flt(doc["grand_total"]) - flt(doc["net_total"])) < 0.05, doc
+        # After re-armar: DN still has 6.092 but Pedidos shows 1 Kg — remito follows SO.
+        _orig_so_row = pta._so_line_row
+        try:
+            pta._so_line_row = lambda *a, **k: {
+                "qty": 4,
+                "uom": "WEIGHT",
+                "stock_uom": "WEIGHT",
+                "total_weight": 1,
+                "weight_per_unit": 0,
+            }
+            live = pta._enrich_print_line_item(
+                {
+                    "item_code": "SMOKE-WT",
+                    "qty": 4,
+                    "uom": "WEIGHT",
+                    "rate": 22500,
+                    "amount": 137070,
+                    "total_weight": 6.092,  # stale DN snapshot
+                    "against_sales_order": "SAL-ORD-FAKE",
+                    "so_detail": "row-fake",
+                },
+                blank_unknown_weight_amount=False,
+            )
+            assert abs(flt(live.get("weight")) - 1) < 1e-6, live
+            assert abs(flt(live.get("amount")) - 22500) < 0.05, live
+            assert abs(flt(live.get("amount")) - 137070) > 1, "must not keep stale DN rate×6.092"
+            # Pedido cleared weight → remito must blank Peso (not keep DN 6.092).
+            pta._so_line_row = lambda *a, **k: {
+                "qty": 4,
+                "uom": "WEIGHT",
+                "stock_uom": "WEIGHT",
+                "total_weight": 0,
+                "weight_per_unit": 0,
+            }
+            cleared = pta._enrich_print_line_item(
+                {
+                    "item_code": "SMOKE-WT",
+                    "qty": 4,
+                    "uom": "WEIGHT",
+                    "rate": 22500,
+                    "amount": 137070,
+                    "total_weight": 6.092,
+                    "against_sales_order": "SAL-ORD-FAKE",
+                    "so_detail": "row-fake",
+                },
+                blank_unknown_weight_amount=False,
+            )
+            assert not flt(cleared.get("weight") or 0), cleared
+            assert not flt(cleared.get("amount") or 0), cleared
+        finally:
+            pta._so_line_row = _orig_so_row
         # Countable: Cantidad is number only (Uni column shows Unidad — no "2 Unidad").
         nos_qd = pta._enrich_print_line_item(
             {"item_code": "SMOKE-NOS", "qty": 2, "uom": "Nos", "rate": 20000, "amount": 40000}
@@ -8182,7 +8233,64 @@ def check_print_importe_guards():
     pta._resync_commercial_print_totals(doc, [stale, rate_alone])
     assert abs(flt(doc["net_total"]) - (expect + 38000)) < 0.05, doc
     assert cstr(stale.get("qty_display") or "") == "4", stale
-    return {"ok": True, "importe": expect, "net_total": doc["net_total"]}
+    prefer = check_print_stale_dn_weight_prefers_so()
+    return {"ok": True, "importe": expect, "net_total": doc["net_total"], **prefer}
+
+
+def check_print_stale_dn_weight_prefers_so():
+    """DN 6.092 + Pedidos 1 Kg → print 1 / 22500. Edge + smoke regression."""
+    from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
+    from frappe.utils import flt
+
+    orig = pta._so_line_row
+    try:
+        pta._so_line_row = lambda *a, **k: {
+            "qty": 4,
+            "uom": "WEIGHT",
+            "stock_uom": "WEIGHT",
+            "total_weight": 1,
+            "weight_per_unit": 0,
+        }
+        live = pta._enrich_print_line_item(
+            {
+                "item_code": "SMOKE-WT",
+                "qty": 4,
+                "uom": "WEIGHT",
+                "rate": 22500,
+                "amount": 137070,
+                "total_weight": 6.092,
+                "against_sales_order": "SAL-ORD-FAKE",
+                "so_detail": "row-fake",
+            },
+            blank_unknown_weight_amount=False,
+        )
+        assert abs(flt(live.get("weight")) - 1) < 1e-6, live
+        assert abs(flt(live.get("amount")) - 22500) < 0.05, live
+        pta._so_line_row = lambda *a, **k: {
+            "qty": 4,
+            "uom": "WEIGHT",
+            "stock_uom": "WEIGHT",
+            "total_weight": 0,
+            "weight_per_unit": 0,
+        }
+        cleared = pta._enrich_print_line_item(
+            {
+                "item_code": "SMOKE-WT",
+                "qty": 4,
+                "uom": "WEIGHT",
+                "rate": 22500,
+                "amount": 137070,
+                "total_weight": 6.092,
+                "against_sales_order": "SAL-ORD-FAKE",
+                "so_detail": "row-fake",
+            },
+            blank_unknown_weight_amount=False,
+        )
+        assert not flt(cleared.get("weight") or 0), cleared
+        assert not flt(cleared.get("amount") or 0), cleared
+    finally:
+        pta._so_line_row = orig
+    return {"ok": True, "live_weight": 1.0, "live_amount": 22500.0}
 
 
 def run(do_cleanup="1"):

@@ -7056,6 +7056,16 @@
       "bug": "Remito Importe with peso 2 must be rate×kg (38000), never printed rate alone (19000)"
     },
     {
+      "id": "enrich_print_prefers_so_kg_over_stale_dn",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.test_smoke.check_print_stale_dn_weight_prefers_so",
+      "args": {},
+      "expect": {
+        "ok": true
+      },
+      "source": "regression",
+      "bug": "Remito must print Pedidos kg (1) not stale DN total_weight 6.092 after re-armar"
+    },
+    {
       "id": "line_weight_policy_null_row_ok",
       "method": "erpnext.erpnext_integrations.ecommerce_api.weight_policy.line_weight_policy",
       "args": {

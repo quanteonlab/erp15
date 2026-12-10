@@ -369,16 +369,23 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 	qty = float(out.get("qty") or 0)
 	weight_based = _is_weight_based_line(out, stock_uom=stock_uom, weight_uom=line_wuom)
 
-	# Prefer measured line kg (SO/DN total_weight, armado actual_weight).
-	existing_tw = _positive_float(out.get("total_weight"))
-	if existing_tw is None:
-		existing_tw = _positive_float(out.get("actual_weight"))
-	if existing_tw is None:
-		existing_tw = _so_line_total_weight(
-			out.get("against_sales_order") or out.get("sales_order"),
-			so_detail=out.get("so_detail") or out.get("against_sales_order_item"),
-			item_code=item_code,
-		)
+	# Measured kg: Pedidos (SO) wins over DN/SI snapshot. After re-armar the remito
+	# often still has the old total_weight (e.g. 6.092) while the pedido shows 1 Kg
+	# or blank — never print that stale DN kg / rate×stale-kg Importe.
+	so_name = cstr(out.get("against_sales_order") or out.get("sales_order") or "").strip()
+	so_detail = out.get("so_detail") or out.get("against_sales_order_item")
+	so_row = _so_line_row(so_name, so_detail=so_detail, item_code=item_code) if so_name else None
+	if so_row is not None:
+		existing_tw = _positive_float(so_row.get("total_weight"))
+		# Cantidad = pedido/armado packs (SO qty), not a frozen DN pack count.
+		so_qty = so_row.get("qty")
+		if so_qty is not None and not _is_mass_uom(so_row.get("uom") or so_row.get("stock_uom") or out.get("uom")):
+			qty = float(so_qty or 0)
+			out["qty"] = qty
+	else:
+		existing_tw = _positive_float(out.get("total_weight"))
+		if existing_tw is None:
+			existing_tw = _positive_float(out.get("actual_weight"))
 
 	tx_uom = out.get("uom") or stock_uom or line_wuom
 	# Catalog promedio is an estimate. Print it with "~" unless the shop setting
@@ -1912,10 +1919,59 @@ def _enrich_commercial_print_doc(source_doctype: str, data: dict, rows: list) ->
 			so_for_boxes = cstr(data.get("name") or so_for_boxes).strip()
 		data["cajas"] = _armado_boxes_for_print(so_for_boxes)
 
+	# Remito/SI: overlay live Pedidos + armado (peso / packs), then re-lock Importe.
+	# DN snapshot alone drifts after "Pendiente a re-armar" edits.
+	if source_doctype in ("Delivery Note", "Sales Invoice"):
+		_overlay_pedido_armado_on_commercial_rows(data, rows)
+
 	data["tax_id"] = _printable_tax_id(data.get("tax_id"))
 	if not cstr(data.get("posting_date") or "").strip():
 		data["posting_date"] = data.get("transaction_date") or data.get("delivery_date") or ""
 	data["doc_no"] = cstr(data.get("pedido_ref") or data.get("name") or "").strip()
+
+
+def _overlay_pedido_armado_on_commercial_rows(data: dict, rows: list) -> None:
+	"""Push live SO/armado peso+qty onto remito lines; rewrite Importe as rate×kg."""
+	so_name = cstr(data.get("pedido_ref") or "").strip()
+	if not so_name or not rows:
+		return
+	if not frappe.db.exists("Sales Order", so_name):
+		return
+	frappe.flags.ignore_permissions = True
+	try:
+		so = frappe.get_doc("Sales Order", so_name)
+	finally:
+		frappe.flags.ignore_permissions = False
+	_apply_armado_measured_print_fills(rows, so.name, so.items)
+	client_knows = _order_print_client_knows_weight()
+	for r in rows:
+		if not isinstance(r, dict):
+			continue
+		if frappe.utils.cint(r.get("armado_missing")):
+			_blank_print_line_money(r)
+			continue
+		tw = _positive_float(r.get("total_weight"))
+		qty = flt(r.get("qty") or 0)
+		_force_print_line_importe(
+			r,
+			qty=qty,
+			total_w=tw,
+			blank_unknown_weight_amount=False,
+			client_knows_weight=client_knows,
+		)
+		# Keep display fields aligned after overlay.
+		raw_uom = r.get("stock_uom") or r.get("uom") or ""
+		if r.get("qty") is not None:
+			r["qty_display"] = _qty_display_for_print(r.get("qty"), raw_uom)
+		if tw is not None:
+			r["weight"] = _round_print_number(tw, 3)
+			r["peso_display"] = _format_peso_display(tw, tx_uom=raw_uom)
+		elif not _positive_float(r.get("total_weight")):
+			# Pedido cleared weight — do not keep DN's old kg on the page.
+			if r.get("is_weight_based") or _is_catalog_weight_uom(raw_uom) or _is_mass_uom(raw_uom):
+				r["weight"] = ""
+				r["peso_display"] = "-"
+				r["total_weight"] = ""
 
 
 def _trip_row_for_delivery_note(dn_name):
