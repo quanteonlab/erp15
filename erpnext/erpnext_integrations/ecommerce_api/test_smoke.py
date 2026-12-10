@@ -8147,6 +8147,44 @@ def run_client_account_edit_gate():
             pass
 
 
+def check_print_importe_guards():
+    """Solo: remito Importe never rate×units. ``bench … execute …check_print_importe_guards``."""
+    from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
+    from frappe.utils import cstr, flt
+
+    stale = pta._enrich_print_line_item(
+        {
+            "item_code": "SMOKE-WT",
+            "qty": 4,
+            "uom": "WEIGHT",
+            "rate": 22500,
+            "amount": 90000,
+            "total_weight": 6.092,
+        },
+        blank_unknown_weight_amount=False,
+    )
+    expect = round(22500 * 6.092, 2)
+    assert abs(flt(stale.get("amount")) - expect) < 0.02, stale
+    assert abs(flt(stale.get("amount")) - 90000) > 1, "must not keep rate×units"
+    rate_alone = pta._enrich_print_line_item(
+        {
+            "item_code": "SMOKE-WT",
+            "qty": 1,
+            "uom": "WEIGHT",
+            "rate": 19000,
+            "amount": 19000,
+            "total_weight": 2,
+        },
+        blank_unknown_weight_amount=False,
+    )
+    assert abs(flt(rate_alone.get("amount")) - 38000) < 1e-6, rate_alone
+    doc = {"net_total": 109000, "grand_total": 109000}
+    pta._resync_commercial_print_totals(doc, [stale, rate_alone])
+    assert abs(flt(doc["net_total"]) - (expect + 38000)) < 0.05, doc
+    assert cstr(stale.get("qty_display") or "") == "4", stale
+    return {"ok": True, "importe": expect, "net_total": doc["net_total"]}
+
+
 def run(do_cleanup="1"):
     """
     Run all smoke suites and optionally clean up test records.

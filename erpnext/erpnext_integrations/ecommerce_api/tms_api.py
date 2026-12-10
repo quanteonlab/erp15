@@ -3563,6 +3563,11 @@ def claim_orders_to_trip(
 			for row in dn.items:
 				if hasattr(row, "allow_zero_valuation_rate"):
 					row.allow_zero_valuation_rate = 1
+			from erpnext.erpnext_integrations.ecommerce_api.api import (
+				_rebill_commercial_weight_amounts,
+			)
+
+			_rebill_commercial_weight_amounts(dn)
 			dn.insert(ignore_permissions=True)
 			dn.flags.ignore_permissions = True
 			# Same as guest-preorder / CSV claim: don't block planning on bin qty.

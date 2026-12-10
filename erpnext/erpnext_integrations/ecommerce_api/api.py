@@ -6158,6 +6158,33 @@ def _calculate_guest_preorder_totals(so):
 		so.set_total_in_words()
 
 
+def _rebill_commercial_weight_amounts(doc):
+	"""Before DN/SI save: WEIGHT Importe = rate×kg (never leave ERPNext rate×units).
+
+	``make_delivery_note`` / ``make_sales_invoice`` copy or recalc with qty×rate.
+	Pedidos already rebill on SO; remitos must too or remito Importe lies until
+	print enrich rewrites it.
+	"""
+	if not doc or not doc.get("items"):
+		return
+	with _allow_weight_fractional_stock_qty(doc):
+		doc.run_method("calculate_taxes_and_totals")
+	# Unmeasured weight lines must not keep qty×rate money on the remito/SI.
+	for row in doc.get("items") or []:
+		if not _row_is_weight_sell(row):
+			continue
+		if flt(getattr(row, "total_weight", None) or 0) > 0:
+			continue
+		row.amount = 0
+		row.net_amount = 0
+		if hasattr(row, "base_amount"):
+			row.base_amount = 0
+		if hasattr(row, "base_net_amount"):
+			row.base_net_amount = 0
+	with _allow_weight_fractional_stock_qty(doc):
+		doc.run_method("calculate_taxes_and_totals")
+
+
 def _measured_total_weights_from_items(items) -> dict:
 	"""item_code → measured kg from a Pedidos/Armado payload (ignore estimates)."""
 	out = {}
@@ -10943,6 +10970,7 @@ def create_delivery_note(sales_order):
 		frappe.throw(_("Sales Order {0} not found").format(sales_order))
 
 	dn = make_delivery_note(sales_order)
+	_rebill_commercial_weight_amounts(dn)
 	dn.insert(ignore_permissions=True)
 
 	return dn.as_dict()
@@ -12426,6 +12454,7 @@ def _ensure_planner_delivery_note(so, *, allow_missing_address=False):
 			for row in dn.items:
 				if hasattr(row, "allow_zero_valuation_rate"):
 					row.allow_zero_valuation_rate = 1
+			_rebill_commercial_weight_amounts(dn)
 			stock_warnings = _delivery_note_stock_shortages(dn)
 			dn.insert(ignore_permissions=True)
 			dn.flags.ignore_permissions = True
@@ -15164,6 +15193,7 @@ def create_invoice(sales_order=None, delivery_note=None):
 	else:
 		frappe.throw(_("Either sales_order or delivery_note is required"))
 
+	_rebill_commercial_weight_amounts(si)
 	si.insert(ignore_permissions=True)
 
 	return si.as_dict()

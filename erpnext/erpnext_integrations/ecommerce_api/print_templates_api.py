@@ -505,6 +505,7 @@ def _force_print_line_importe(
 			return
 		correct = round(flt(policy["amount"]), 2)
 		if correct > 0:
+			# Always overwrite — never trust DN/SI amount (often rate×units).
 			out["amount"] = correct
 			out["net_amount"] = correct
 		elif not _positive_float(out.get("amount")):

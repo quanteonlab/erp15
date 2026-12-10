@@ -7016,6 +7016,46 @@
       "bug": "Print Nos line with Item.weight_uom=Kg must not be treated as WEIGHT / blank importe"
     },
     {
+      "id": "enrich_print_weight_importe_never_rate_times_units",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.print_templates_api._enrich_print_line_item",
+      "args": {
+        "row": {
+          "item_code": "SMOKE-WT",
+          "qty": 4,
+          "uom": "WEIGHT",
+          "rate": 22500,
+          "amount": 90000,
+          "total_weight": 6.092
+        },
+        "blank_unknown_weight_amount": false
+      },
+      "expect": {
+        "amount": 137070.0
+      },
+      "source": "regression",
+      "bug": "Remito Importe must be rate×kg (22500×6.092=137070), never stale DN rate×units (4×22500=90000)"
+    },
+    {
+      "id": "enrich_print_weight_importe_never_rate_alone",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.print_templates_api._enrich_print_line_item",
+      "args": {
+        "row": {
+          "item_code": "SMOKE-WT",
+          "qty": 1,
+          "uom": "WEIGHT",
+          "rate": 19000,
+          "amount": 19000,
+          "total_weight": 2
+        },
+        "blank_unknown_weight_amount": false
+      },
+      "expect": {
+        "amount": 38000.0
+      },
+      "source": "regression",
+      "bug": "Remito Importe with peso 2 must be rate×kg (38000), never printed rate alone (19000)"
+    },
+    {
       "id": "line_weight_policy_null_row_ok",
       "method": "erpnext.erpnext_integrations.ecommerce_api.weight_policy.line_weight_policy",
       "args": {
