@@ -10070,9 +10070,12 @@ def _armado_rewrite_items_for_admin_max(so, items):
 			if req is None:
 				req = item.get("max_qty")
 			if req is not None:
-				# Explicit Pedidos max — keep packed SO qty on this line.
+				# Explicit Pedidos max. Keep packed SO qty unless the client
+				# also sent a different qty (Armado cell edit).
 				max_by_key[cstr(row.name)] = flt(req)
-				item["qty"] = flt(row.qty)
+				incoming_qty = item.get("qty")
+				if incoming_qty is None or abs(flt(incoming_qty) - flt(row.qty)) < 1e-9:
+					item["qty"] = flt(row.qty)
 			item.pop("requested_qty", None)
 			item.pop("max_qty", None)
 		rewritten.append(item)

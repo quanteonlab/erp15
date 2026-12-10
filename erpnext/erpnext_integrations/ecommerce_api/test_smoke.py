@@ -3920,6 +3920,22 @@ def suite_5_11_pos_session():
             )
             # Pedidos row must leave packed-green (changed=1) after max revise.
             assert cint(by_max[line0.name].get("changed")) == 1, by_max.get(line0.name)
+            # Pedidos Armado cell: explicit packed qty + requested_qty updates both.
+            new_packed = max(0, packed0 - 1) if packed0 >= 1 else packed0 + 1
+            packed_items = [
+                {
+                    "item_code": r.item_code,
+                    "qty": new_packed if r.item_code == code0 else flt(r.qty),
+                    "rate": flt(r.rate),
+                    "requested_qty": 9 if r.item_code == code0 else None,
+                }
+                for r in so_after_max.items
+            ]
+            api.update_guest_preorder_items(so_name, packed_items)
+            so_packed_edit = frappe.get_doc("Sales Order", so_name)
+            assert abs(flt(so_packed_edit.items[0].qty) - new_packed) < 0.001, (
+                f"packed qty must become {new_packed}, got {so_packed_edit.items[0].qty}"
+            )
             # UOM change after armado must be rejected.
             try:
                 api.update_guest_preorder_items(
