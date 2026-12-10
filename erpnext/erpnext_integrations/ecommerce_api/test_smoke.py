@@ -8302,23 +8302,24 @@ def check_print_stale_dn_weight_prefers_so():
 
 
 def check_partial_faltante_bills_packed_qty():
-    """2/3 packed + faltante → Importe = rate×2, not 0."""
+    """Armado packed drives Importe: 2/3, 4/3, and 0/3 faltante."""
     from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
     from frappe.utils import flt
 
-    row = {
-        "item_code": "SMOKE-NOS",
-        "qty": 2,
-        "uom": "Nos",
-        "stock_uom": "Nos",
-        "rate": 6000,
-        "amount": 18000,
-        "armado_missing": 1,
-        "so_detail": "row-salsa",
-        "against_sales_order": "SAL-ORD-FAKE",
-    }
     orig_prog = pta._armado_progress_lines
     try:
+        # Partial faltante 2/3 → 12000
+        row = {
+            "item_code": "SMOKE-NOS",
+            "qty": 3,
+            "uom": "Nos",
+            "stock_uom": "Nos",
+            "rate": 6000,
+            "amount": 18000,
+            "armado_missing": 1,
+            "so_detail": "row-salsa",
+            "against_sales_order": "SAL-ORD-FAKE",
+        }
         pta._armado_progress_lines = lambda *_a, **_k: {
             "row-salsa": {"missing": True, "qty": 2, "requested_qty": 3}
         }
@@ -8329,6 +8330,37 @@ def check_partial_faltante_bills_packed_qty():
         )
         assert abs(flt(row.get("amount")) - 12000) < 0.05, row
         assert abs(flt(row.get("rate")) - 6000) < 0.05, row
+
+        # Over-armado 4/3 → 24000 (bill packed, not ordered 3)
+        over = {
+            "item_code": "SMOKE-NOS",
+            "qty": 3,
+            "uom": "Nos",
+            "stock_uom": "Nos",
+            "rate": 6000,
+            "amount": 18000,
+            "so_detail": "row-over",
+            "against_sales_order": "SAL-ORD-FAKE",
+        }
+        pta._armado_progress_lines = lambda *_a, **_k: {
+            "row-over": {"packed": True, "qty": 4, "requested_qty": 3}
+        }
+        pta._apply_armado_measured_print_fills([over], "SAL-ORD-FAKE", None)
+        packed = pta._armado_progress_packed_qty(
+            pta._armado_progress_lines("SAL-ORD-FAKE").get("row-over") or {}
+        )
+        assert packed == 4, packed
+        over["qty"] = packed
+        pta._force_print_line_importe(
+            over,
+            qty=flt(over.get("qty") or 0),
+            total_w=0,
+            blank_unknown_weight_amount=False,
+            client_knows_weight=False,
+        )
+        assert abs(flt(over.get("qty")) - 4) < 1e-6, over
+        assert abs(flt(over.get("amount")) - 24000) < 0.05, over
+
         # Full faltante (0 packed) still zeros.
         full = {
             "item_code": "SMOKE-NOS",
@@ -8351,7 +8383,7 @@ def check_partial_faltante_bills_packed_qty():
         assert not flt(full.get("amount") or 0), full
     finally:
         pta._armado_progress_lines = orig_prog
-    return {"ok": True, "partial_amount": 12000.0}
+    return {"ok": True, "partial_amount": 12000.0, "over_amount": 24000.0}
 
 
 def check_print_merges_new_pedido_lines():

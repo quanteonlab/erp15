@@ -7080,10 +7080,11 @@
       "method": "erpnext.erpnext_integrations.ecommerce_api.test_smoke.check_partial_faltante_bills_packed_qty",
       "args": {},
       "expect": {
-        "partial_amount": 12000.0
+        "partial_amount": 12000.0,
+        "over_amount": 24000.0
       },
       "source": "regression",
-      "bug": "Partial faltante 2/3 must bill rate×2 (12000), not zero the whole line Importe"
+      "bug": "Armado packed drives Importe: 2/3→12000, 4/3→24000, full faltante→0"
     },
     {
       "id": "line_weight_policy_null_row_ok",

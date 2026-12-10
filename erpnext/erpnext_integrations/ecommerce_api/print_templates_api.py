@@ -672,6 +672,8 @@ def _apply_armado_measured_print_fills(rows, so_name, so_items=None) -> None:
 			row["weight"] = tw_print
 
 		if qty_pos is not None:
+			# Drive money + Cantidad from armado packed (2/3, 3/3, or 4/3).
+			row["qty"] = qty_pos
 			uni = _format_units_qty(qty_pos)
 			# Uni column = Unidad / Caja / Peso (not the pack count).
 			row["confirm_uni"] = uom_label or uni
@@ -2014,13 +2016,14 @@ def _overlay_pedido_armado_on_commercial_rows(data: dict, rows: list) -> None:
 	for r in rows:
 		if not isinstance(r, dict):
 			continue
-		# Full faltante only — partial (packed>0) still gets rate×packed Importe.
-		if frappe.utils.cint(r.get("armado_missing")):
-			key = cstr(r.get("so_detail") or r.get("against_sales_order_item") or r.get("name") or "")
-			packed = _armado_progress_packed_qty(progress.get(key) or {})
-			if packed is None or packed <= 0:
-				_blank_print_line_money(r)
-				continue
+		key = cstr(r.get("so_detail") or r.get("against_sales_order_item") or r.get("name") or "")
+		packed = _armado_progress_packed_qty(progress.get(key) or {})
+		# Full faltante (0 packed) → zero money. Else always bill armado packed
+		# (under 2/3, exact 3/3, or over 4/3) — never freeze SO/DN ordered qty.
+		if frappe.utils.cint(r.get("armado_missing")) and (packed is None or packed <= 0):
+			_blank_print_line_money(r)
+			continue
+		if packed is not None:
 			r["qty"] = packed
 		tw = _positive_float(r.get("total_weight"))
 		qty = flt(r.get("qty") or 0)
