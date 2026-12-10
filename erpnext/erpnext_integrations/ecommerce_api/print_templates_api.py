@@ -273,8 +273,8 @@ def _format_units_qty(raw) -> str:
 	return f"{v:.3f}".rstrip("0").rstrip(".")
 
 
-def _qty_display_for_print(qty, uom) -> str:
-	"""Cantidad cell: number only for WEIGHT lines (Uni/Peso col carries the label)."""
+def _qty_display_for_print(qty, uom=None) -> str:
+	"""Cantidad cell: number only — Uni/Peso column carries the label (never ``2 Unidad``)."""
 	if qty is None:
 		return ""
 	try:
@@ -282,15 +282,8 @@ def _qty_display_for_print(qty, uom) -> str:
 	except (TypeError, ValueError):
 		return ""
 	if abs(n - round(n)) < 1e-6:
-		q = str(int(round(n)))
-	else:
-		q = f"{n:.2f}".rstrip("0").rstrip(".")
-	# WEIGHT / Kg / Peso: the Uni column carries the label, so Cantidad is the number only.
-	nu = _norm_uom(uom)
-	if _is_catalog_weight_uom(uom) or nu in ("peso", "weight", "kil", "kg"):
-		return q
-	label = _uom_print_label(uom)
-	return f"{q} {label}".strip() if label else q
+		return str(int(round(n)))
+	return f"{n:.2f}".rstrip("0").rstrip(".")
 
 
 def _round_print_number(value, places: int):
@@ -460,22 +453,20 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 	else:
 		out["precio_kg"] = ""
 		out["precio_u"] = ""
-	# Weight lines without measured kg: never print qty×rate as Importe.
-	policy = line_weight_policy({**out, "qty": qty, "total_weight": total_w or 0})
-	if policy["sell_by"] == "weight" and not client_knows_weight and total_w is None:
-		out["amount"] = "" if blank_unknown_weight_amount else 0
-	elif not _positive_float(out.get("amount")) and policy["amount"] > 0:
-		out["amount"] = round(policy["amount"], 2)
+	# HARD RULE: weight Importe = rate×kg only. Never keep DN/SI rate×units.
+	_force_print_line_importe(
+		out,
+		qty=qty,
+		total_w=total_w,
+		blank_unknown_weight_amount=blank_unknown_weight_amount,
+		client_knows_weight=client_knows_weight,
+	)
 	if weight_based or _is_catalog_weight_uom(tx_uom) or _line_needs_measured_weight(out):
 		out["line_weigh_code"] = _line_weigh_code(item_code)
 	else:
 		out["line_weigh_code"] = ""
 	if frappe.utils.cint(out.get("armado_missing")):
-		out["amount"] = 0
-		out["net_amount"] = 0
-		out["rate"] = 0
-		out["precio_kg"] = ""
-		out["precio_u"] = ""
+		_blank_print_line_money(out)
 	else:
 		for key, places in (
 			("amount", 2),
@@ -490,6 +481,71 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 			if out.get(key) not in (None, ""):
 				out[key] = _round_print_number(out.get(key), places)
 	return out
+
+
+def _force_print_line_importe(
+	out: dict,
+	*,
+	qty,
+	total_w,
+	blank_unknown_weight_amount: bool,
+	client_knows_weight: bool,
+) -> None:
+	"""Lock remito/SI line Importe to ``line_weight_policy`` (rate×kg for weight).
+
+	Stale Delivery Note amounts often store ERPNext's rate×qty (pack units). That
+	must never print when the line sells by weight and kg is known — e.g. qty=4,
+	rate=22500, kg=6.092 must print ~137070, never 90000.
+	"""
+	policy = line_weight_policy({**out, "qty": qty, "total_weight": total_w or 0})
+	if policy["sell_by"] == "weight":
+		if total_w is None and not client_knows_weight:
+			out["amount"] = "" if blank_unknown_weight_amount else 0
+			out["net_amount"] = out["amount"]
+			return
+		correct = round(flt(policy["amount"]), 2)
+		if correct > 0:
+			out["amount"] = correct
+			out["net_amount"] = correct
+		elif not _positive_float(out.get("amount")):
+			out["amount"] = "" if blank_unknown_weight_amount else 0
+			out["net_amount"] = out["amount"]
+		return
+	# Unit lines: fill only when blank.
+	if not _positive_float(out.get("amount")) and policy["amount"] > 0:
+		out["amount"] = round(flt(policy["amount"]), 2)
+		if not _positive_float(out.get("net_amount")):
+			out["net_amount"] = out["amount"]
+
+
+def _resync_commercial_print_totals(data: dict, rows: list) -> None:
+	"""After weight importe rewrite, rebuild net/grand from line amounts.
+
+	Preserves the tax wedge (grand − net) from the source doc so IVA stays stable
+	while line Importe stops lying (rate×units → rate×kg).
+	"""
+	if not isinstance(data, dict) or not rows:
+		return
+	new_net = 0.0
+	for r in rows:
+		if isinstance(r, dict):
+			new_net += flt(r.get("amount") or 0)
+	new_net = round(new_net, 2)
+	old_net = flt(data.get("net_total"))
+	old_grand = flt(data.get("grand_total"))
+	tax = max(0.0, round(old_grand - old_net, 2)) if (old_grand or old_net) else 0.0
+	data["net_total"] = new_net
+	data["grand_total"] = round(new_net + tax, 2)
+	if data.get("rounded_total") not in (None, ""):
+		data["rounded_total"] = data["grand_total"]
+	if data.get("base_net_total") not in (None, ""):
+		data["base_net_total"] = new_net
+	if data.get("base_grand_total") not in (None, ""):
+		data["base_grand_total"] = data["grand_total"]
+	if data.get("base_rounded_total") not in (None, ""):
+		data["base_rounded_total"] = data["grand_total"]
+	if data.get("total") not in (None, ""):
+		data["total"] = new_net
 
 
 def _armado_progress_lines(so_name) -> dict:
@@ -1759,9 +1815,16 @@ def _enrich_commercial_print_doc(source_doctype: str, data: dict, rows: list) ->
 					continue
 				if r.get("discount_amount") in (None, ""):
 					try:
+						# Weight lines: disc% of rate×kg (never rate×pack units).
+						pol = line_weight_policy(r)
+						bill_qty = (
+							flt(pol.get("bill_qty"))
+							if pol.get("sell_by") == "weight"
+							else flt(r.get("qty") or 0)
+						)
 						r["discount_amount"] = round(
 							flt(r.get("price_list_rate") or r.get("rate") or 0)
-							* flt(r.get("qty") or 0)
+							* bill_qty
 							* flt(r.get("discount_percentage") or 0)
 							/ 100.0,
 							2,
@@ -1961,6 +2024,9 @@ def get_print_data(source_doctype, docname, warehouse=None, floor_id=None):
 	if source_doctype in ("Delivery Note", "Sales Invoice", "Purchase Receipt"):
 		_enrich_commercial_print_doc(source_doctype, data, rows)
 	_apply_armado_missing_print_money(source_doctype, data, rows)
+	if source_doctype in ("Delivery Note", "Sales Invoice", "Purchase Receipt"):
+		# After weight Importe rewrite (+ faltante blanks), rebuild footer from lines.
+		_resync_commercial_print_totals(data, rows)
 
 	return {
 		"doc": data,

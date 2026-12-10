@@ -5102,6 +5102,49 @@ def suite_5_12_modules_read():
         )
         assert abs(flt(filled.get("amount")) - 36000) < 1e-6, filled
         assert abs(flt(filled.get("weight")) - 2) < 1e-9, filled
+        # Remito: overwrite stale DN amount that was rate×units (not rate×kg).
+        # Real bug: Bondiola 42 printed 90000 (4×22500) with peso 6.092.
+        stale_units = pta._enrich_print_line_item(
+            {
+                "item_code": "SMOKE-WT",
+                "qty": 4,
+                "uom": "WEIGHT",
+                "rate": 22500,
+                "amount": 90000,  # 4×22500 — wrong for /kg
+                "total_weight": 6.092,
+            },
+            blank_unknown_weight_amount=False,
+        )
+        expect_kg = round(22500 * 6.092, 2)
+        assert abs(flt(stale_units.get("amount")) - expect_kg) < 0.02, stale_units
+        assert abs(flt(stale_units.get("net_amount")) - expect_kg) < 0.02, stale_units
+        assert abs(flt(stale_units.get("amount")) - 90000) > 1, "must not keep rate×units"
+        assert cstr(stale_units.get("qty_display") or "") == "4", stale_units
+        # Real bug: Bondiola Vaes printed 19000 (rate alone) with peso 2 → must be 38000.
+        stale_rate = pta._enrich_print_line_item(
+            {
+                "item_code": "SMOKE-WT",
+                "qty": 1,
+                "uom": "WEIGHT",
+                "rate": 19000,
+                "amount": 19000,
+                "total_weight": 2,
+            },
+            blank_unknown_weight_amount=False,
+        )
+        assert abs(flt(stale_rate.get("amount")) - 38000) < 1e-6, stale_rate
+        # Footer totals follow corrected line importes.
+        doc = {"net_total": 109000, "grand_total": 109000, "rounded_total": 109000}
+        rows = [stale_units, stale_rate]
+        pta._resync_commercial_print_totals(doc, rows)
+        assert abs(flt(doc["net_total"]) - (expect_kg + 38000)) < 0.05, doc
+        assert abs(flt(doc["grand_total"]) - flt(doc["net_total"])) < 0.05, doc
+        # Countable: Cantidad is number only (Uni column shows Unidad — no "2 Unidad").
+        nos_qd = pta._enrich_print_line_item(
+            {"item_code": "SMOKE-NOS", "qty": 2, "uom": "Nos", "rate": 20000, "amount": 40000}
+        )
+        assert cstr(nos_qd.get("qty_display") or "") == "2", nos_qd
+        assert nos_qd.get("uom") == "Unidad", nos_qd
         remito_els = pta._dn_remito_a4_elements()
         items_el = next(
             (e for e in remito_els if isinstance(e, dict) and e.get("kind") == "line-items"),

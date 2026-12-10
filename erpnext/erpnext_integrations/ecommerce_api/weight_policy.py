@@ -5,6 +5,8 @@ Rules (locked by smoke + edge):
   (that field is the UOM of peso promedio, often Kg on Nos/CAJA).
 - Only measured ``total_weight`` is billable kg. Peso promedio × qty is estimate-only.
 - Weight + no measured kg → amount 0 (Armado / scale required).
+- Weight + measured kg → amount = rate × kg. NEVER rate × pack units
+  (ERPNext DN lines often store rate×qty; remito print must overwrite).
 - Nos/CAJA → amount = rate × qty.
 """
 
