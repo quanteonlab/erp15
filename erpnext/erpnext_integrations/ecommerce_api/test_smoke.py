@@ -6895,15 +6895,7 @@ def suite_5_12_modules_read():
     _run("5.12.3 device link + push status", check_devices, "S3")
     _run("5.12.4 get_floors", check_floors, "S3")
 
-    def check_afip_invoice_list():
-        from erpnext.erpnext_integrations.ecommerce_api import afip_api
-
-        out = afip_api.list_afip_invoices(from_date=None, to_date="null")
-        assert isinstance(out, dict), out
-        assert isinstance(out.get("rows"), list), out
-        assert out.get("from_date") and out.get("to_date"), out
-
-    _run("5.12.4b AFIP invoice list", check_afip_invoice_list, "S3")
+    _run("5.12.4b API list AFIP sales + compras", check_afip_api_list_sales_and_compras, "S2")
     _run("5.12.5 list_print_templates", check_print, "S3")
     _run("5.12.5b get/save company settings (rename + orphan Shopify Single)", check_company_settings, "S2")
     _run("5.12.5d price list auto rules (Transferencia=103% Standard Selling; Buying=65%)", check_price_list_auto_rules, "S2")
@@ -6952,6 +6944,150 @@ def suite_5_12_modules_read():
     _run("5.12.10 crm party invoices/payments/products", check_crm_party, "S3")
     _run("5.12.11 buying list + cost trail + cost_edited upsert", check_buying, "S3")
     _run("5.12.12 doc activity get + comment", check_doc_activity, "S3")
+
+
+def check_afip_api_list_sales_and_compras():
+    """API tab (list_afip_invoices): AFIP-referred sales + *referred* compras in range.
+
+    Compras = only docs carrying the supplier invoice number (PO
+    ``custom_supplier_invoice_ref`` / PI ``bill_no``); a plain PO is excluded.
+    """
+    from erpnext.erpnext_integrations.ecommerce_api import afip_api
+    from erpnext.erpnext_integrations.ecommerce_api.company_context import resolve_company
+
+    company = resolve_company() or frappe.db.get_value("Company", {}, "name")
+    assert company, "company required"
+    day = nowdate()
+    created_si = None
+    created_po = None
+    plain_po = None
+    try:
+        # Sale: Factura-mode SI (remarks gate used by list_afip_invoices).
+        customers = frappe.get_all(
+            "Customer", pluck="name", limit_page_length=1, ignore_permissions=True
+        )
+        items = frappe.get_all(
+            "Item",
+            filters={"disabled": 0, "is_sales_item": 1},
+            pluck="name",
+            limit_page_length=1,
+            ignore_permissions=True,
+        )
+        assert customers and items, "need Customer + sales Item"
+        si = frappe.get_doc(
+            {
+                "doctype": "Sales Invoice",
+                "customer": customers[0],
+                "company": company,
+                "posting_date": day,
+                "due_date": day,
+                "currency": frappe.db.get_value("Company", company, "default_currency") or "ARS",
+                "remarks": "invoice_mode:factura_b|sale_mode:WHITE|api_smoke:1",
+                "items": [
+                    {
+                        "item_code": items[0],
+                        "qty": 1,
+                        "rate": 11,
+                    }
+                ],
+            }
+        )
+        si.flags.ignore_permissions = True
+        si.flags.ignore_mandatory = True
+        si.insert(ignore_permissions=True)
+        # List filters docstatus=1; avoid full submit validation on sparse sites.
+        frappe.db.set_value(
+            "Sales Invoice",
+            si.name,
+            {
+                "docstatus": 1,
+                "remarks": "invoice_mode:factura_b|sale_mode:WHITE|api_smoke:1",
+                "grand_total": 11,
+            },
+            update_modified=False,
+        )
+        frappe.db.commit()
+        created_si = si.name
+
+        # Compra: PO in range (API tab includes related purchases).
+        suppliers = frappe.get_all(
+            "Supplier", pluck="name", limit_page_length=1, ignore_permissions=True
+        )
+        pitems = frappe.get_all(
+            "Item",
+            filters={"disabled": 0, "is_purchase_item": 1},
+            pluck="name",
+            limit_page_length=1,
+            ignore_permissions=True,
+        )
+        assert suppliers and pitems, "need Supplier + purchase Item"
+        po_kwargs = {
+            "doctype": "Purchase Order",
+            "supplier": suppliers[0],
+            "title": frappe.db.get_value("Supplier", suppliers[0], "supplier_name") or suppliers[0],
+            "status": "Draft",
+            "company": company,
+            "transaction_date": day,
+            "schedule_date": day,
+            "items": [
+                {
+                    "item_code": pitems[0],
+                    "qty": 1,
+                    "rate": 7,
+                    "schedule_date": day,
+                }
+            ],
+        }
+        if frappe.db.has_column("Purchase Order", "custom_supplier_invoice_ref"):
+            po_kwargs["custom_supplier_invoice_ref"] = f"AFIP-API-{_uid()[:6]}"
+        has_ref_col = "custom_supplier_invoice_ref" in po_kwargs
+        po = frappe.get_doc(po_kwargs)
+        po.flags.ignore_permissions = True
+        po.insert(ignore_permissions=True)
+        frappe.db.commit()
+        created_po = po.name
+        # Twin PO without a supplier invoice ref — must NOT be listed.
+        plain_kwargs = {k: v for k, v in po_kwargs.items() if k != "custom_supplier_invoice_ref"}
+        plain_kwargs["items"] = [dict(plain_kwargs["items"][0])]
+        plain = frappe.get_doc(plain_kwargs)
+        plain.flags.ignore_permissions = True
+        plain.insert(ignore_permissions=True)
+        frappe.db.commit()
+        plain_po = plain.name
+
+        out = afip_api.list_afip_invoices(from_date=day, to_date=day)
+        assert isinstance(out, dict) and isinstance(out.get("rows"), list), out
+        assert out.get("from_date") == day and out.get("to_date") == day, out
+        rows = out["rows"]
+        by_name = {r.get("name"): r for r in rows}
+        sale = by_name.get(created_si)
+        assert sale, f"missing sale {created_si} in {list(by_name)[:20]}"
+        assert sale.get("side") == "sale", sale
+        assert sale.get("kind") in ("factura_a", "factura_b", "factura_c"), sale
+        assert out.get("purchases_scope") == "referred", out.get("purchases_scope")
+        if has_ref_col:
+            purchase = by_name.get(created_po)
+            assert purchase, f"missing referred compra {created_po} in {list(by_name)[:20]}"
+            assert purchase.get("side") == "purchase", purchase
+            assert purchase.get("kind") == "compra", purchase
+            assert purchase.get("bill_no"), purchase
+        assert plain_po not in by_name, f"plain PO {plain_po} (no supplier invoice ref) must be excluded"
+        assert all(
+            r.get("bill_no") for r in rows if r.get("side") == "purchase" and r.get("kind") != "pago"
+        ), [r for r in rows if r.get("side") == "purchase" and not r.get("bill_no")][:3]
+    finally:
+        if created_si and frappe.db.exists("Sales Invoice", created_si):
+            frappe.db.set_value("Sales Invoice", created_si, "docstatus", 0, update_modified=False)
+            frappe.delete_doc("Sales Invoice", created_si, ignore_permissions=True, force=True)
+        for po_name in (created_po, plain_po):
+            if po_name and frappe.db.exists("Purchase Order", po_name):
+                frappe.delete_doc("Purchase Order", po_name, ignore_permissions=True, force=True)
+        frappe.db.commit()
+
+    # Null dates still default to current month (edge regression).
+    soft = afip_api.list_afip_invoices(from_date=None, to_date="null")
+    assert isinstance(soft.get("rows"), list), soft
+    assert soft.get("from_date") and soft.get("to_date"), soft
 
 
 def check_doc_activity():

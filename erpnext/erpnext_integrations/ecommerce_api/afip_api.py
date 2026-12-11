@@ -952,11 +952,19 @@ def _cae_by_sales_invoice() -> dict:
 
 @frappe.whitelist(allow_guest=True)
 def list_afip_invoices(from_date=None, to_date=None):
-	"""SilkOS invoices in a date range: type, customer, pedido, total, CAE if AFIP issued one.
+	"""API tab rows: AFIP-referred sales + related compras in a date range.
 
-	Borrador is local (no CAE). Factura A/B/C show the CAE when the pedido billing
-	snapshot stored one. POS tickets that only called ``solicitar_cae`` without
-	saving a Sales Invoice are not in this list — nothing persisted them.
+	Product rule (option A — local fiscal mirror, no live WSFE call):
+
+	Sales: submitted Sales Invoices tagged with ``invoice_mode`` / borrador remarks
+	(Factura A/B/C show CAE when the pedido billing snapshot stored one; Borrador
+	is local / no CAE).
+	Purchases: only the **referred** set — documents that carry the supplier's own
+	invoice number: Purchase Orders with ``custom_supplier_invoice_ref``, Purchase
+	Invoices with ``bill_no``, and supplier Payment Entries that pay one of those.
+	A plain PO / PI / payment without a supplier invoice ref is not listed.
+	POS tickets that only called ``solicitar_cae`` without saving a Sales Invoice
+	are not listed — nothing persisted them.
 	Null / empty dates fall back to the current month.
 	"""
 	_require_link_token_or_session("")
@@ -1086,6 +1094,7 @@ def list_afip_invoices(from_date=None, to_date=None):
 		WHERE docstatus < 2
 		  AND transaction_date BETWEEN %(start)s AND %(end)s
 		  {company_sql}
+		  {"AND IFNULL(custom_supplier_invoice_ref, '') != ''" if has_inv_ref else "AND 1 = 0"}
 		ORDER BY transaction_date DESC, name DESC
 		LIMIT 400
 		""",
@@ -1124,6 +1133,7 @@ def list_afip_invoices(from_date=None, to_date=None):
 		WHERE docstatus = 1
 		  AND posting_date BETWEEN %(start)s AND %(end)s
 		  {company_sql}
+		  {"AND IFNULL(bill_no, '') != ''" if has_bill else "AND 1 = 0"}
 		ORDER BY posting_date DESC, name DESC
 		LIMIT 400
 		""",
@@ -1165,21 +1175,33 @@ def list_afip_invoices(from_date=None, to_date=None):
 			}
 		)
 
-	pay_rows = frappe.db.sql(
-		f"""
-		SELECT name, posting_date, party, party_name, paid_amount, mode_of_payment
-		FROM `tabPayment Entry`
-		WHERE docstatus = 1
-		  AND payment_type = 'Pay'
-		  AND IFNULL(party_type, '') = 'Supplier'
-		  AND posting_date BETWEEN %(start)s AND %(end)s
-		  {company_sql}
-		ORDER BY posting_date DESC, name DESC
-		LIMIT 400
-		""",
-		params,
-		as_dict=True,
-	)
+	# Supplier payments: only those that pay a referred PO / PI (any date for the
+	# paid doc — the payment itself must be in range).
+	referred = [("Purchase Order", r.name) for r in po_rows] + [
+		("Purchase Invoice", r.name) for r in pi_rows
+	]
+	pay_rows = []
+	if referred:
+		params["ref_names"] = tuple(n for _dt, n in referred)
+		pay_rows = frappe.db.sql(
+			f"""
+			SELECT DISTINCT pe.name, pe.posting_date, pe.party, pe.party_name,
+			       pe.paid_amount, pe.mode_of_payment
+			FROM `tabPayment Entry` pe
+			INNER JOIN `tabPayment Entry Reference` per ON per.parent = pe.name
+			WHERE pe.docstatus = 1
+			  AND pe.payment_type = 'Pay'
+			  AND IFNULL(pe.party_type, '') = 'Supplier'
+			  AND pe.posting_date BETWEEN %(start)s AND %(end)s
+			  {"AND pe.company = %(company)s" if company else ""}
+			  AND per.reference_doctype IN ('Purchase Order', 'Purchase Invoice')
+			  AND per.reference_name IN %(ref_names)s
+			ORDER BY pe.posting_date DESC, pe.name DESC
+			LIMIT 400
+			""",
+			params,
+			as_dict=True,
+		)
 	for r in pay_rows:
 		posted = str(r.posting_date) if r.posting_date else None
 		out.append(
@@ -1205,6 +1227,7 @@ def list_afip_invoices(from_date=None, to_date=None):
 	return {
 		"from_date": start,
 		"to_date": end,
+		"purchases_scope": "referred",
 		"environment": env,
 		"last_wsaa_login": last_login,
 		"last_error": last_error,
