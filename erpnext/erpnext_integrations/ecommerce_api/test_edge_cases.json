@@ -2984,6 +2984,17 @@
       "expect": "ok"
     },
     {
+      "id": "resolve_client_access_password_username_no_at_ok",
+      "source": "regression",
+      "bug": "resolve_client_access_password accepts username without @ (client login) and returns ok:false not_found when unknown — never TypeError / never require email shape",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.client_access_api.resolve_client_access_password",
+      "args": {
+        "email": "Agustin",
+        "password": "not-the-real-password"
+      },
+      "expect": "ok"
+    },
+    {
       "id": "set_client_access_password_null_auth",
       "source": "regression",
       "bug": "set_client_access_password without phone/PIN must controlled ValidationError/AuthenticationError",
@@ -7925,15 +7936,26 @@
       "expect": "fail"
     },
     {
-      "id": "create_employee_user_username_as_email_fail",
+      "id": "create_employee_user_username_with_at_missing_emp_fail",
       "source": "regression",
-      "bug": "create_employee_user rejects username that looks like an email",
+      "bug": "create_employee_user allows username with @ then fails controlled on missing employee (never TypeError)",
       "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.create_employee_user",
       "args": {
         "employee": "nonexistent-emp-edge",
         "email": null,
         "password": null,
         "username": "someone@company.com"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "reset_employee_password_null_emp_fail",
+      "source": "regression",
+      "bug": "reset_employee_user_password with null employee must controlled fail (Usuarios password button)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.employee_api.reset_employee_user_password",
+      "args": {
+        "employee": null,
+        "password": "Aa1!edge99"
       },
       "expect": "fail"
     },

@@ -1719,18 +1719,25 @@ def _coerce_staff_login_fields(email=None, username=None) -> tuple[str, str]:
 
 
 def _normalize_login_username(raw) -> str:
-	"""Custom login handle (employee code / username). Blank → login via email only."""
+	"""Custom login handle (employee code / username). Blank → login via email only.
+
+	``@`` is allowed when explicitly set (e.g. ``tes@employees.local`` as a short
+	handle). Frappe ``User.name`` remains the real login email; SilkOS login
+	resolves the handle → email via ``check_staff_login``.
+	"""
 	import re
 
-	s = str(raw or "").strip().strip("@")
+	s = str(raw or "").strip()
+	# Trim accidental leading/trailing @ only; mid-string @ is a valid handle.
+	s = s.strip("@") if s.startswith("@") or s.endswith("@") else s
 	s = re.sub(r"\s+", "", s)
 	if not s:
 		return ""
-	if "@" in s:
-		frappe.throw(_("Username cannot be an email — leave blank to use the email as login"))
-	if not re.match(r"^[A-Za-z0-9._-]{2,64}$", s):
+	if not re.match(r"^[A-Za-z0-9._@-]{2,64}$", s):
 		frappe.throw(
-			_("Username may only contain letters, numbers, dots, underscores and hyphens (2–64 chars)")
+			_(
+				"Username may only contain letters, numbers, dots, @, underscores and hyphens (2–64 chars)"
+			)
 		)
 	return s
 
@@ -2008,7 +2015,7 @@ def reset_employee_user_password(employee, password=None):
 	return {
 		"ok": True,
 		"user_id": user.name,
-		"email": user.email,
+		"email": user.email or user.name,
 		"username": frappe.db.get_value("User", user.name, "username") or None,
 		"password": password,
 		"password_was_set": chosen is not None,

@@ -4401,6 +4401,28 @@ def smoke_custom_login_username():
             and found_mint_e.get("name") == minted_user
             and found_mint_e.get("is_authenticated")
         ), found_mint_e
+
+        # Explicit username with ``@`` must save + authenticate (Usuarios allows it).
+        at_handle = f"tes@{handle}.local"
+        assert ea._normalize_login_username(at_handle) == at_handle
+        ea._set_user_login_username(minted_user, at_handle)
+        frappe.db.commit()
+        pwd2 = "SmokeUser2!"
+        reset_at = ea.reset_employee_user_password(emp_name, password=pwd2)
+        assert reset_at.get("username") == at_handle, reset_at
+        assert reset_at.get("email") == created["email"], reset_at
+        found_at = User.find_by_credentials(at_handle, pwd2, validate_password=True)
+        assert (
+            found_at
+            and found_at.get("name") == minted_user
+            and found_at.get("is_authenticated")
+        ), found_at
+        found_email2 = User.find_by_credentials(created["email"], pwd2, validate_password=True)
+        assert (
+            found_email2
+            and found_email2.get("name") == minted_user
+            and found_email2.get("is_authenticated")
+        ), found_email2
     finally:
         frappe.flags.in_test = prev_in_test
         if emp_name and frappe.db.exists("Employee", emp_name):

@@ -818,6 +818,87 @@ def _find_party_by_login_email(email: str):
 	return None, None
 
 
+def _find_party_by_login_username(handle: str):
+	"""Return (doctype, name) for a non-email portal username / display name.
+
+	Matches (in order): ``custom_client_login_email`` stored as a handle (no @),
+	then a unique ``customer_name`` / ``lead_name`` among parties that have a
+	portal password. Ambiguous names → no match (caller returns not_found).
+	"""
+	ensure_client_access_custom_fields()
+	handle = cstr(handle or "").strip()
+	if not handle or "@" in handle:
+		return None, None
+	handle_l = handle.lower()
+
+	if frappe.db.has_column("Customer", "custom_client_login_email"):
+		name = frappe.db.get_value(
+			"Customer",
+			{"custom_client_login_email": handle_l, "disabled": 0},
+			"name",
+		)
+		if name and not _customer_is_bucket(name):
+			return "Customer", name
+
+	if frappe.db.has_column("Customer", "custom_client_password_hash"):
+		cust_hits = frappe.db.sql(
+			"""
+			SELECT name, customer_name, custom_client_password_hash
+			FROM `tabCustomer`
+			WHERE IFNULL(disabled, 0) = 0
+			  AND LOWER(TRIM(customer_name)) = %s
+			LIMIT 8
+			""",
+			(handle_l,),
+			as_dict=True,
+		)
+		cust_ok = []
+		for row in cust_hits or []:
+			if _customer_is_bucket(row.name, row.customer_name):
+				continue
+			if cstr(row.custom_client_password_hash or "").strip():
+				cust_ok.append(row.name)
+		if len(cust_ok) == 1:
+			return "Customer", cust_ok[0]
+
+	if frappe.db.has_column("Lead", "custom_client_login_email"):
+		name = frappe.db.get_value(
+			"Lead", {"custom_client_login_email": handle_l}, "name"
+		)
+		if name:
+			return "Lead", name
+
+	if frappe.db.has_column("Lead", "custom_client_password_hash"):
+		lead_hits = frappe.db.sql(
+			"""
+			SELECT name, lead_name, custom_client_password_hash
+			FROM `tabLead`
+			WHERE LOWER(TRIM(IFNULL(lead_name, ''))) = %s
+			LIMIT 8
+			""",
+			(handle_l,),
+			as_dict=True,
+		)
+		lead_ok = [
+			row.name
+			for row in (lead_hits or [])
+			if cstr(row.custom_client_password_hash or "").strip()
+		]
+		if len(lead_ok) == 1:
+			return "Lead", lead_ok[0]
+	return None, None
+
+
+def _find_party_by_login_id(login_id: str):
+	"""Email (with @) or username / client name (no @) → (doctype, name)."""
+	raw = cstr(login_id or "").strip()
+	if not raw:
+		return None, None
+	if "@" in raw:
+		return _find_party_by_login_email(raw)
+	return _find_party_by_login_username(raw)
+
+
 def _login_email_taken(email: str, customer=None, lead=None) -> bool:
 	email = _normalize_login_email(email)
 	if not email:
@@ -834,14 +915,16 @@ def _login_email_taken(email: str, customer=None, lead=None) -> bool:
 
 @frappe.whitelist(allow_guest=True)
 def resolve_client_access_password(email=None, password=None):
-	"""Resolve portal identity by email + password (same shape as PIN resolve).
+	"""Resolve portal identity by email **or username** + password.
 
-	Returns the existing PIN so IndexedDB sessions keep working with phone+PIN APIs.
+	``email`` accepts a full login email (``a@b.c``) or a non-email username /
+	client display name (e.g. ``Agustin``). Same response shape as PIN resolve;
+	returns the existing PIN so IndexedDB sessions keep working.
 	"""
 	ensure_client_access_custom_fields()
-	email = _normalize_login_email(email)
+	login_id = cstr(email or "").strip()
 	password = cstr(password or "")
-	if not email or "@" not in email or not password:
+	if not login_id or not password:
 		return {"ok": False, "reason": "invalid", "kind": None}
 
 	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
@@ -851,7 +934,7 @@ def resolve_client_access_password(email=None, password=None):
 
 	_pin_lockout_check()
 
-	doctype, name = _find_party_by_login_email(email)
+	doctype, name = _find_party_by_login_id(login_id)
 	if not doctype or not name:
 		_pin_record_failure()
 		return {"ok": False, "reason": "not_found", "kind": None}
