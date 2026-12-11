@@ -235,8 +235,10 @@ PREVENTA_SETTINGS_DEFAULTS = {
 		# contacted: no gate — sellers often mark “I reached out” before CRM has a channel
 		"qualified": [["company_name"], ["mobile_no", "whatsapp_no", "phone", "email_id"]],
 		"proposition": [["address_line1"], ["city"]],
+		# Cliente: same delivery-address gate as seller CRM create (map pin)
+		"customer": [["address_line1"], ["city"]],
 	},
-	"conversion_checklist": ["lead_name", "customer_type"],
+	"conversion_checklist": ["lead_name", "customer_type", "address_line1", "city"],
 	"default_columns_template": [
 		{"key": "prospect", "label": "Prospecto", "is_default_new": True},
 		{"key": "contacted", "label": "Contactado"},
@@ -267,10 +269,20 @@ def _load_preventa_settings() -> dict:
 			settings.update(stored)
 	# Legacy: contacted used to require a contact channel; that blocked Kanban drops.
 	reqs = settings.get("stage_requirements")
-	if isinstance(reqs, dict) and "contacted" in reqs:
+	if isinstance(reqs, dict):
 		reqs = dict(reqs)
 		reqs.pop("contacted", None)
+		# Existing tenants: ensure Cliente requires map address (delivery clients).
+		if "customer" not in reqs:
+			reqs["customer"] = [["address_line1"], ["city"]]
 		settings["stage_requirements"] = reqs
+	# Mirror seller CRM create: address is required to convert when the flag is on.
+	if settings.get("seller_create_require_cuit_address", True):
+		checklist = list(settings.get("conversion_checklist") or [])
+		for fid in ("address_line1", "city"):
+			if fid not in checklist:
+				checklist.append(fid)
+		settings["conversion_checklist"] = checklist
 	return settings
 
 
@@ -626,19 +638,20 @@ def _require_any_permission(pids: list) -> None:
 
 
 def _field_label(fid: str) -> str:
+	# Spanish defaults — site UI lang is es; Frappe _() still allows translation CSVs.
 	labels = {
-		"lead_name": _("Name"),
-		"company_name": _("Company"),
-		"mobile_no": _("Mobile"),
+		"lead_name": _("Nombre"),
+		"company_name": _("Empresa"),
+		"mobile_no": _("Celular"),
 		"whatsapp_no": _("WhatsApp"),
-		"phone": _("Phone"),
+		"phone": _("Teléfono"),
 		"email_id": _("Email"),
-		"address_line1": _("Address"),
-		"city": _("City"),
-		"state": _("State"),
-		"pincode": _("Zip"),
-		"country": _("Country"),
-		"tax_id": _("Tax ID"),
+		"address_line1": _("Dirección"),
+		"city": _("Ciudad"),
+		"state": _("Provincia"),
+		"pincode": _("CP"),
+		"country": _("País"),
+		"tax_id": _("CUIT"),
 	}
 	return str(labels.get(fid) or fid)
 
@@ -646,7 +659,7 @@ def _field_label(fid: str) -> str:
 def _format_missing_groups(missing: list) -> str:
 	parts = []
 	for group in missing:
-		parts.append(_(" or ").join(_field_label(f) for f in group))
+		parts.append(_(" o ").join(_field_label(f) for f in group))
 	return "; ".join(parts)
 
 
@@ -1643,7 +1656,7 @@ def move_lead(lead, to_stage, lost_reason=None, values=None, force=0):
 	missing = _missing_requirement_groups(doc, reqs)
 	soft = bool(settings.get("soft_stage_rules", True))
 	if missing and not force:
-		msg = _("Add {1} before moving to “{0}”.").format(
+		msg = _("Agregá {1} antes de mover a “{0}”.").format(
 			stage_label, _format_missing_groups(missing)
 		)
 		if soft:
@@ -2294,7 +2307,11 @@ def _do_convert_lead(
 		if not getattr(lead_doc, LEAD_FIELD_MAP.get(fid, fid), None):
 			missing.append(fid)
 	if missing:
-		frappe.throw(_("Missing required field(s) to convert: {0}").format(", ".join(missing)))
+		frappe.throw(
+			_("Faltan campos para convertir: {0}").format(
+				", ".join(_field_label(f) for f in missing)
+			)
+		)
 
 	target = _make_customer(lead, ignore_permissions=True)
 	if customer_type:
@@ -2741,6 +2758,7 @@ def get_lead_timeline(lead):
 			"client_phone_e164": getattr(doc, "custom_client_phone_e164", None),
 			"fields": fields_out,
 		},
+		"field_layout": layout,
 		"notes": notes,
 		"checklist": checklist,
 		"consultas": consultas,

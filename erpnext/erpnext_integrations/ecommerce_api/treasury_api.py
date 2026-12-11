@@ -601,6 +601,10 @@ def _pe_so_cobro_rows(company: str | None, start, end) -> list[dict]:
 		)
 		meta = so_meta.get(so_name) or {}
 		label = (meta.get("customer_name") or r.party_name or so_name or "").strip() or so_name
+		# Legal = Factura A/B/C (WHITE). Borrador / no SI → activity still needed on Cuenta B.
+		has_legal = mode == "WHITE" or any(
+			_sale_mode_from_remarks(si_remarks.get(n, "")) == "WHITE" for n in si_names
+		)
 		row = _row(
 			account=_account_for_flow(mode, mop),
 			date=str(r.posting_date),
@@ -612,6 +616,7 @@ def _pe_so_cobro_rows(company: str | None, start, end) -> list[dict]:
 			ref_name=r.pe_name,
 			note=f"{mop}|{mode or '—'}",
 		)
+		row["has_legal_doc"] = bool(has_legal)
 		row["_slices"] = [("Sales Order", so_name, amt), ("Payment Entry", r.pe_name, amt)]
 		out.append(row)
 	return out
@@ -704,6 +709,9 @@ def _so_paid_rows(company: str | None, start, end) -> list[dict]:
 		day = so.transaction_date
 		label = (so.customer_name or so.name or "").strip() or so.name
 		mode = _so_sale_mode(so.name, {n: remarks[n] for n in si_names if n in remarks})
+		has_legal = mode == "WHITE" or any(
+			_sale_mode_from_remarks(remarks.get(n, "")) == "WHITE" for n in si_names
+		)
 		for mop_kind, amt in slices.items():
 			if abs(amt) < PAID_EPS:
 				continue
@@ -718,6 +726,7 @@ def _so_paid_rows(company: str | None, start, end) -> list[dict]:
 				ref_name=so.name,
 				note=f"{mop_kind}|{mode or '—'}",
 			)
+			row["has_legal_doc"] = bool(has_legal)
 			row["_slices"] = [("Sales Order", so.name, amt)]
 			out.append(row)
 	return out
