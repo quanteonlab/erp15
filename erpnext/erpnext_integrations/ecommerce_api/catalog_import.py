@@ -108,6 +108,181 @@ def finish_import_session(session_name, status="done"):
 	frappe.db.set_value("Catalog Import Session", session_name, "status", status)
 
 
+# Caps so a full-catalog import stays a readable review payload.
+_SUMMARY_LIST_CAP = 4000
+_SUMMARY_NAME_CAP = 500
+SUMMARY_COUNT_KEYS = (
+	"created_items",
+	"updated_items",
+	"review_created",
+	"skipped_invalid",
+	"skipped_existing",
+	"skipped_excluded",
+	"price_updates",
+	"barcode_updates",
+	"image_updates",
+	"image_failures",
+	"uom_updates",
+	"promo_updates",
+	"promo_disabled",
+	"items_enabled",
+	"items_disabled",
+	"aborted",
+)
+
+
+def master_names(doctype):
+	"""All names of a small master (Brand / Item Group / UOM)."""
+	if not doctype or not frappe.db.table_exists(doctype):
+		return set()
+	return set(
+		frappe.get_all(
+			doctype,
+			pluck="name",
+			limit_page_length=0,
+			ignore_permissions=True,
+		)
+		or []
+	)
+
+
+def _parse_summary(raw):
+	if isinstance(raw, dict):
+		return raw
+	if not raw:
+		return {}
+	try:
+		data = json.loads(raw)
+	except Exception:
+		return {}
+	return data if isinstance(data, dict) else {}
+
+
+def _summary_column_ready():
+	return bool(
+		frappe.db.table_exists("Catalog Import Session")
+		and frappe.db.has_column("Catalog Import Session", "summary_json")
+	)
+
+
+def _extend_capped(prev, key, extra, cap):
+	cur = list(prev.get(key) or [])
+	if not isinstance(cur, list):
+		cur = []
+	extra = extra or []
+	if not isinstance(extra, list):
+		extra = [extra]
+	cur.extend(extra)
+	truncated = prev.get("truncated") if isinstance(prev.get("truncated"), dict) else {}
+	if len(cur) > cap:
+		overflow = len(cur) - cap
+		truncated[key] = cint(truncated.get(key)) + overflow
+		cur = cur[:cap]
+	prev["truncated"] = truncated
+	prev[key] = cur
+
+
+def _union_names(prev, key, extra, cap):
+	seen = []
+	incoming = list(prev.get(key) or []) + list(extra or [])
+	for name in incoming:
+		name = cstr(name).strip()
+		if name and name not in seen:
+			seen.append(name)
+	truncated = prev.get("truncated") if isinstance(prev.get("truncated"), dict) else {}
+	if len(seen) > cap:
+		truncated[key] = cint(truncated.get(key)) + (len(seen) - cap)
+		seen = seen[:cap]
+	prev["truncated"] = truncated
+	prev[key] = seen
+
+
+def merge_import_summary(
+	session_name,
+	*,
+	errors=None,
+	warnings=None,
+	price_changes=None,
+	brands_created=None,
+	groups_created=None,
+	uoms_created=None,
+	counts=None,
+):
+	"""Merge one batch of import work into Catalog Import Session.summary_json.
+
+	Does not commit — the caller owns the transaction (including abort/rollback).
+	No-op when the column is not migrated yet, so imports keep working.
+	"""
+	if not session_name or not _summary_column_ready():
+		return
+	if not frappe.db.exists("Catalog Import Session", session_name):
+		return
+	prev = _parse_summary(
+		frappe.db.get_value("Catalog Import Session", session_name, "summary_json")
+	)
+	_extend_capped(prev, "errors", errors, _SUMMARY_LIST_CAP)
+	_extend_capped(prev, "warnings", warnings, _SUMMARY_LIST_CAP)
+	_extend_capped(prev, "price_changes", price_changes, _SUMMARY_LIST_CAP)
+	_union_names(prev, "brands_created", brands_created, _SUMMARY_NAME_CAP)
+	_union_names(prev, "groups_created", groups_created, _SUMMARY_NAME_CAP)
+	_union_names(prev, "uoms_created", uoms_created, _SUMMARY_NAME_CAP)
+	counts_prev = prev.get("counts") if isinstance(prev.get("counts"), dict) else {}
+	for key, value in (counts or {}).items():
+		if key not in SUMMARY_COUNT_KEYS:
+			continue
+		counts_prev[key] = cint(counts_prev.get(key)) + cint(value)
+	prev["counts"] = counts_prev
+	frappe.db.set_value(
+		"Catalog Import Session",
+		session_name,
+		"summary_json",
+		_json_dumps(prev),
+		update_modified=False,
+	)
+
+
+def _session_row_summary(row):
+	summary = _parse_summary(row.get("summary_json"))
+	counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
+	if not counts:
+		counts = {field: cint(row.get(field)) for field in _SESSION_COUNTER_FIELDS}
+		summary["counts"] = counts
+	return summary
+
+
+def list_import_sessions(limit=30, start=0):
+	"""Recent Catalog Import Sessions with the work summary for Revisar."""
+	if not frappe.db.table_exists("Catalog Import Session"):
+		return []
+	limit_n = min(cint(limit) or 30, 100)
+	start_n = max(cint(start), 0)
+	fields = [
+		"name",
+		"status",
+		"operator",
+		"file_name",
+		"price_list",
+		"default_item_group",
+		"creation",
+		"modified",
+		*_SESSION_COUNTER_FIELDS,
+	]
+	if _summary_column_ready():
+		fields.append("summary_json")
+	rows = frappe.get_all(
+		"Catalog Import Session",
+		fields=fields,
+		order_by="creation desc",
+		limit_start=start_n,
+		limit_page_length=limit_n,
+		ignore_permissions=True,
+	)
+	for row in rows:
+		row["summary"] = _session_row_summary(row)
+		row.pop("summary_json", None)
+	return rows
+
+
 def enqueue_import_review(
 	session_name,
 	*,

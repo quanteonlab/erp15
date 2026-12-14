@@ -703,6 +703,17 @@
       "expect": "no_500"
     },
     {
+      "id": "list_catalog_import_sessions_nullish",
+      "source": "regression",
+      "bug": "list_catalog_import_sessions must tolerate null limit/start and return session summaries",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.list_catalog_import_sessions",
+      "args": {
+        "limit": null,
+        "start": null
+      },
+      "expect": "no_500"
+    },
+    {
       "id": "import_catalog_csv_products_empty_csv",
       "source": "regression",
       "bug": "Empty csv_text must return report with review_created, never crash before DocType session",
@@ -927,7 +938,7 @@
     {
       "id": "import_catalog_csv_skip_line_and_fields_dirty",
       "source": "regression",
-      "bug": "Preview skip_fields / skip_line_nos null/\"\" must not crash; line exclusion must count skipped_excluded",
+      "bug": "Excluding a CSV line must abort as an invalid row (Row is invalid), not silently skip it",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
       "args": {
         "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-SKIP-LN,Edge Skip Line,Products,,,Nos,2,,,5,,En Stock,,\n",
@@ -943,7 +954,39 @@
         "skip_line_nos": "[2]",
         "file_name": "edge-skip-line.csv"
       },
-      "expect": {"skipped_excluded": 1, "created_items": 0, "updated_items": 0}
+      "expect": {
+        "aborted": 1,
+        "skipped_invalid": 1,
+        "skipped_excluded": 0,
+        "created_items": 0,
+        "updated_items": 0,
+        "errors": [{"line_no": 2, "errors": ["Row is invalid."]}]
+      }
+    },
+    {
+      "id": "import_catalog_csv_skip_line_aborts_siblings",
+      "source": "regression",
+      "bug": "Excluding one row as invalid must abort the file so a sibling row is not written",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.import_catalog_csv_products",
+      "args": {
+        "csv_text": "item_code,item_name,item_group,brand,barcode,stock_uom,pack_qty,pack_size,unit,price,cost_price,status,tags,image_url\nEDGE-SKIP-SIB,Edge Skip Sibling,Products,,,Nos,1,,,4,,En Stock,,\nEDGE-SKIP-BAD,Edge Skip Bad,Products,,,Nos,1,,,4,,En Stock,,\n",
+        "price_list": "Standard Selling",
+        "default_item_group": "Products",
+        "update_existing": 1,
+        "create_missing_groups": 0,
+        "start": 0,
+        "batch_size": 0,
+        "source": "sistem",
+        "image_mode": "none",
+        "skip_line_nos": "[3]",
+        "file_name": "edge-skip-line-sibling.csv"
+      },
+      "expect": {
+        "aborted": 1,
+        "created_items": 0,
+        "updated_items": 0,
+        "errors": [{"line_no": 3, "errors": ["Row is invalid."]}]
+      }
     },
     {
       "id": "preview_catalog_csv_preview_limit",

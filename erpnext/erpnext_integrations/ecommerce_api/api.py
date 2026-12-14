@@ -18597,8 +18597,12 @@ def _ensure_price_list(price_list_name):
 	).insert(ignore_permissions=True)
 
 
-def _upsert_item_price(item_code, price_list, rate):
-	"""Create or update a selling Item Price row. Returns True if written."""
+def _upsert_item_price(item_code, price_list, rate, log=None):
+	"""Create or update a selling Item Price row. Returns True if written.
+
+	``log`` (optional list) receives one entry when the rate actually changes
+	or the row is new: {item_code, price_list, from, to}.
+	"""
 	rate = flt(rate)
 	if rate <= 0 or not item_code or not price_list:
 		return False
@@ -18607,7 +18611,9 @@ def _upsert_item_price(item_code, price_list, rate):
 		{"item_code": item_code, "price_list": price_list, "selling": 1},
 		"name",
 	)
+	previous = None
 	if price_name:
+		previous = flt(frappe.db.get_value("Item Price", price_name, "price_list_rate"))
 		frappe.db.set_value("Item Price", price_name, "price_list_rate", rate)
 	else:
 		frappe.get_doc(
@@ -18619,6 +18625,15 @@ def _upsert_item_price(item_code, price_list, rate):
 				"selling": 1,
 			}
 		).insert(ignore_permissions=True)
+	if log is not None and (previous is None or abs(flt(previous) - rate) >= 0.0001):
+		log.append(
+			{
+				"item_code": item_code,
+				"price_list": price_list,
+				"from": previous,
+				"to": rate,
+			}
+		)
 	return True
 
 
@@ -19155,7 +19170,9 @@ def import_catalog_csv_products(
 	skip_fields: logical field names to leave unchanged on *existing* Items
 	(e.g. stock_uom, price, cash_price, brand). New Items still use CSV values
 	for required fields.
-	skip_line_nos: CSV line numbers to skip entirely (preview row toggle).
+	skip_line_nos: CSV line numbers the operator excluded in preview. Each
+	excluded line is an invalid row (that is why it was skipped) and aborts
+	the import like any other hard row error.
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
 	from erpnext.erpnext_integrations.ecommerce_api.catalog_system_items import (
@@ -19256,6 +19273,31 @@ def import_catalog_csv_products(
 		"errors": [],
 		"warnings": [],
 	}
+	price_log = []
+	brands_before = cir.master_names("Brand")
+	groups_before = cir.master_names("Item Group")
+	uoms_before = cir.master_names("UOM")
+
+	def _persist_work_summary(target_session, *, masters=True, errors=None, warnings=None, counts=None, prices=None):
+		brands, groups, uoms = [], [], []
+		if masters:
+			brands = sorted(cir.master_names("Brand") - brands_before)
+			groups = sorted(cir.master_names("Item Group") - groups_before)
+			uoms = sorted(cir.master_names("UOM") - uoms_before)
+		cir.merge_import_summary(
+			target_session,
+			errors=report.get("errors") if errors is None else errors,
+			warnings=report.get("warnings") if warnings is None else warnings,
+			price_changes=price_log if prices is None else prices,
+			brands_created=brands,
+			groups_created=groups,
+			uoms_created=uoms,
+			counts=(
+				{key: report.get(key) or 0 for key in cir.SUMMARY_COUNT_KEYS}
+				if counts is None
+				else counts
+			),
+		)
 
 	# Cross-file barcode duplicates → row errors (first wins).
 	_mark_duplicate_barcodes_in_file(parsed_rows)
@@ -19294,6 +19336,15 @@ def import_catalog_csv_products(
 		preflight_errors = []
 		for prow in parsed_rows:
 			pcode = cstr(prow.get("item_code") or "").strip()
+			pline = cint(prow.get("line_no") or 0)
+			# Operator excluded this line because it is invalid — same abort
+			# as a parse error, with the row's own errors when it has them.
+			if pline and pline in skip_lines:
+				excluded_errs = [cstr(e) for e in (prow.get("errors") or []) if cstr(e).strip()]
+				if not excluded_errs:
+					excluded_errs = ["Row is invalid."]
+				preflight_errors.append({"line_no": prow.get("line_no"), "errors": excluded_errs})
+				continue
 			if prow.get("errors"):
 				preflight_errors.append(
 					{"line_no": prow.get("line_no"), "errors": list(prow.get("errors") or [])}
@@ -19341,6 +19392,7 @@ def import_catalog_csv_products(
 			report["processed_rows"] = 0
 			report["has_more"] = 0
 			report["next_start"] = None
+			_persist_work_summary(session_name)
 			cir.finish_import_session(session_name, "failed")
 			frappe.db.commit()
 			return report
@@ -19352,9 +19404,15 @@ def import_catalog_csv_products(
 			break
 		item_code = (row.get("item_code") or "").strip()
 		line_no = cint(row.get("line_no") or 0)
-		# Preview row toggle — exclude this CSV line entirely.
+		# Preview exclusion: the row is invalid (why it was skipped). Strict
+		# mode already aborted in preflight; this path is the non-strict fallback.
 		if line_no and line_no in skip_lines:
-			report["skipped_excluded"] += 1
+			excluded_errs = [cstr(e) for e in (row.get("errors") or []) if cstr(e).strip()]
+			if not excluded_errs:
+				excluded_errs = ["Row is invalid."]
+			report["skipped_invalid"] += 1
+			report["errors"].append({"line_no": line_no, "errors": excluded_errs})
+			hard_failure = True
 			continue
 		# System non-catalog Items (POS-CAJA, ENVIO-DELIVERY) — skip; never
 		# flip Maintain Stock / abort the whole import on SO history.
@@ -19669,7 +19727,9 @@ def import_catalog_csv_products(
 					and flt(row.get("price")) > 0
 				):
 					try:
-						if _upsert_item_price(item_doc.item_code, transfer_price_list, row["price"]):
+						if _upsert_item_price(
+							item_doc.item_code, transfer_price_list, row["price"], log=price_log
+						):
 							report["price_updates"] += 1
 					except Exception as price_exc:
 						report["warnings"].append(
@@ -19696,7 +19756,9 @@ def import_catalog_csv_products(
 				if not skip_cash and flt(row.get("cash_price")) > 0:
 					for target_list in cash_targets:
 						try:
-							if _upsert_item_price(item_doc.item_code, target_list, row["cash_price"]):
+							if _upsert_item_price(
+								item_doc.item_code, target_list, row["cash_price"], log=price_log
+							):
 								report["price_updates"] += 1
 						except Exception as cash_price_exc:
 							report["warnings"].append(
@@ -19728,7 +19790,9 @@ def import_catalog_csv_products(
 				if not skip_price and flt(row.get("price")) > 0:
 					for target_list in price_targets:
 						try:
-							if _upsert_item_price(item_doc.item_code, target_list, row["price"]):
+							if _upsert_item_price(
+								item_doc.item_code, target_list, row["price"], log=price_log
+							):
 								report["price_updates"] += 1
 						except Exception as price_exc:
 							report["warnings"].append(
@@ -19752,7 +19816,9 @@ def import_catalog_csv_products(
 				write_cash = source == "custom" and resolved_map.get("cash_price")
 				if not skip_cash and write_cash and flt(row.get("cash_price")) > 0:
 					try:
-						if _upsert_item_price(item_doc.item_code, cash_price_list, row["cash_price"]):
+						if _upsert_item_price(
+							item_doc.item_code, cash_price_list, row["cash_price"], log=price_log
+						):
 							report["price_updates"] += 1
 					except Exception as cash_price_exc:
 						report["warnings"].append(
@@ -19779,11 +19845,33 @@ def import_catalog_csv_products(
 			):
 				try:
 					from erpnext.erpnext_integrations.ecommerce_api.product_manager import (
+						_ensure_buying_price_list,
 						_upsert_item_price_buying,
 					)
 
-					_upsert_item_price_buying(item_doc.item_code, flt(row.get("cost_price")))
+					buying_list = _ensure_buying_price_list()
+					cost_rate = flt(row.get("cost_price"))
+					previous_cost = frappe.db.get_value(
+						"Item Price",
+						{
+							"item_code": item_doc.item_code,
+							"price_list": buying_list,
+							"buying": 1,
+						},
+						"price_list_rate",
+					)
+					_upsert_item_price_buying(item_doc.item_code, cost_rate)
 					report["price_updates"] += 1
+					if previous_cost is None or abs(flt(previous_cost) - cost_rate) >= 0.0001:
+						price_log.append(
+							{
+								"item_code": item_doc.item_code,
+								"price_list": buying_list,
+								"from": None if previous_cost is None else flt(previous_cost),
+								"to": cost_rate,
+								"buying": 1,
+							}
+						)
 				except Exception as cost_exc:
 					report["warnings"].append(
 						{
@@ -19903,6 +19991,16 @@ def import_catalog_csv_products(
 			parsed_rows=len(parsed_rows),
 		)
 		cir.finish_import_session(session_name, "failed")
+		cir.merge_import_summary(
+			session_name,
+			errors=err_copy,
+			warnings=warn_copy,
+			price_changes=[],
+			brands_created=[],
+			groups_created=[],
+			uoms_created=[],
+			counts={"aborted": 1, "skipped_invalid": len(err_copy)},
+		)
 		frappe.db.commit()
 		report.update(
 			{
@@ -19931,6 +20029,7 @@ def import_catalog_csv_products(
 		)
 		return report
 
+	_persist_work_summary(session_name)
 	cir.bump_session_counters(
 		session_name,
 		{
@@ -19964,6 +20063,14 @@ def list_catalog_import_reviews(status="open", session=None, limit=100, start=0)
 	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
 
 	return cir.list_import_reviews(status=status, session=session, limit=limit, start=start)
+
+
+@frappe.whitelist()
+def list_catalog_import_sessions(limit=30, start=0):
+	"""Recent catalog import jobs and their work summary (Revisar → Importación)."""
+	from erpnext.erpnext_integrations.ecommerce_api import catalog_import as cir
+
+	return cir.list_import_sessions(limit=limit, start=start)
 
 
 @frappe.whitelist()

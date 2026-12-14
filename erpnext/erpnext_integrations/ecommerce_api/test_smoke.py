@@ -5721,6 +5721,8 @@ def suite_5_12_modules_read():
         from erpnext.erpnext_integrations.ecommerce_api import api as ecommerce_api
         rows = ecommerce_api.list_catalog_import_reviews(status="open", limit=5, start=0)
         assert isinstance(rows, list)
+        sessions = ecommerce_api.list_catalog_import_sessions(limit=None, start=None)
+        assert isinstance(sessions, list)
         # Bulk dismiss with empty names must no-op (never wipe the open queue).
         empty_bulk = ecommerce_api.dismiss_open_catalog_import_reviews(names=[])
         assert isinstance(empty_bulk, dict) and empty_bulk.get("dismissed") == 0
@@ -5769,6 +5771,18 @@ def suite_5_12_modules_read():
         )
         assert at_report.get("created_items", 0) + at_report.get("updated_items", 0) >= 1, at_report
         assert at_report.get("price_updates", 0) >= 2, at_report
+        sessions = ecommerce_api.list_catalog_import_sessions(limit=30, start=0)
+        match = next(
+            (s for s in sessions if s.get("name") == at_report.get("import_session")),
+            None,
+        )
+        assert match, at_report.get("import_session")
+        summary = match.get("summary") or {}
+        assert parent_g in (summary.get("groups_created") or []), summary.get("groups_created")
+        assert leaf_g in (summary.get("groups_created") or []), summary.get("groups_created")
+        assert any(
+            p.get("item_code") == sku for p in (summary.get("price_changes") or [])
+        ), summary.get("price_changes")
         assert cstr(frappe.db.get_value("Item", sku, "stock_uom")) == "WEIGHT", (
             f"Airtable import must set stock_uom=WEIGHT, got "
             f"{frappe.db.get_value('Item', sku, 'stock_uom')!r}"

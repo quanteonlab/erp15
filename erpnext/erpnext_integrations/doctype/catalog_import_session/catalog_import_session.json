@@ -24,6 +24,7 @@
   "skipped_existing",
   "price_updates",
   "barcode_updates",
+  "summary_json",
   "section_opts",
   "options_json"
  ],
@@ -139,6 +140,11 @@
    "label": "Barcode Updates"
   },
   {
+   "fieldname": "summary_json",
+   "fieldtype": "Long Text",
+   "label": "Summary JSON"
+  },
+  {
    "fieldname": "section_opts",
    "fieldtype": "Section Break",
    "label": "Options"
@@ -151,7 +157,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-09-16 00:00:00.000000",
+ "modified": "2026-12-14 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "ERPNext Integrations",
  "name": "Catalog Import Session",
