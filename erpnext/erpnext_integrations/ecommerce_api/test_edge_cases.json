@@ -11590,6 +11590,22 @@
       "expect": "ok"
     },
     {
+      "id": "get_menu_pdf_dirty_id",
+      "source": "regression",
+      "bug": "Unknown / null menu PDF id answers enabled false, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.menu_api.get_menu_pdf",
+      "args": {"pdf_id": null},
+      "expect": "ok"
+    },
+    {
+      "id": "save_menu_pdf_dirty_file",
+      "source": "regression",
+      "bug": "save_menu_pdf with null file fails controlled, never TypeError/500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.menu_api.save_menu_pdf",
+      "args": {"pdf_id": "null", "title": null, "filedata": null},
+      "expect": "error"
+    },
+    {
       "id": "save_company_settings_unknown_module_ids",
       "source": "regression",
       "bug": "enabled_modules with unknown ids / non-list strips unknowns (then reset to default), never 500",

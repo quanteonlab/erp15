@@ -171,6 +171,29 @@ def filter_permission_ids(perms: list[str], enabled: list[str] | None = None) ->
 	return [p for p in (perms or []) if permission_enabled(p, en)]
 
 
+def normalize_menu_pdfs(raw) -> list[dict]:
+	"""Hosted menu PDFs ``[{id, title, url, updated}]``; anything malformed is dropped."""
+	out: list[dict] = []
+	seen = set()
+	for row in raw if isinstance(raw, list) else []:
+		if not isinstance(row, dict):
+			continue
+		pid = str(row.get("id") or "")
+		url = str(row.get("url") or "")
+		if not pid.isalnum() or pid in seen or not url.startswith("/files/"):
+			continue
+		seen.add(pid)
+		out.append(
+			{
+				"id": pid,
+				"title": str(row.get("title") or "")[:80],
+				"url": url,
+				"updated": str(row.get("updated") or ""),
+			}
+		)
+	return out
+
+
 def normalize_section(raw) -> dict:
 	"""Clean a stored/incoming ``modules`` section (never raises)."""
 	src = raw if isinstance(raw, dict) else {}
@@ -196,6 +219,9 @@ def normalize_section(raw) -> dict:
 	if url and not (url.startswith("/files/") or url.startswith("http://") or url.startswith("https://")):
 		url = ""
 	out["menuKioskVideoUrl"] = url[:500]
+	pdfs = normalize_menu_pdfs(src.get("menuPdfs"))
+	if pdfs:
+		out["menuPdfs"] = pdfs
 	return out
 
 

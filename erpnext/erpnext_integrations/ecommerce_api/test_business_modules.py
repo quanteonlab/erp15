@@ -192,6 +192,51 @@ def test_menu_board_and_print_source():
 	assert isinstance(pd["lineItems"], list) and "company_name" in pd["doc"]
 
 
+def test_menu_pdf_keeps_address_when_replaced():
+	import base64
+
+	from erpnext.erpnext_integrations.ecommerce_api import menu_api, shop_ui_settings
+
+	def b64(tag):
+		return "data:application/pdf;base64," + base64.b64encode(f"%PDF-1.4 {tag}".encode()).decode()
+
+	def fails(**kw):
+		try:
+			menu_api.save_menu_pdf(**kw)
+		except (frappe.ValidationError, frappe.PermissionError):
+			return True
+		return False
+
+	real_gate = shop_ui_settings._require_settings_staff
+	pid = None
+	_save(enabled_modules=bm.PRESETS["restaurant"])
+	before = len(menu_api._menu_pdfs())
+	assert fails(title="x", filedata=b64("anon")), "upload must need a signed-in staff user"
+	shop_ui_settings._require_settings_staff = lambda: None
+	try:
+		for dirty in (None, "", "null", 7, "bm90IGEgcGRm"):
+			assert fails(title="x", filedata=dirty), dirty
+		assert fails(pdf_id="nope", filedata=b64("x"))
+		pid = menu_api.save_menu_pdf(title="Almuerzo", filedata=b64(frappe.generate_hash()))["id"]
+		first = menu_api.get_menu_pdf(pid)
+		assert first["enabled"] and first["title"] == "Almuerzo", first
+		menu_api.save_menu_pdf(pdf_id=pid, filedata=b64(frappe.generate_hash()))
+		second = menu_api.get_menu_pdf(pid)
+		assert second["url"] != first["url"] and second["title"] == "Almuerzo", second
+		assert not frappe.db.exists("File", {"file_url": first["url"]}), "old file must be removed"
+		# Other module settings saves must not drop the PDFs.
+		_save(qr_menu_allow_order=0)
+		assert menu_api.get_menu_pdf(pid)["url"] == second["url"]
+		assert menu_api.get_menu_pdf("null") == {"enabled": False}
+		_save(enabled_modules=bm.PRESETS["bazar"])
+		assert menu_api.get_menu_pdf(pid) == {"enabled": False}
+	finally:
+		if pid:
+			menu_api.delete_menu_pdf(pid)
+		shop_ui_settings._require_settings_staff = real_gate
+	assert len(menu_api._menu_pdfs()) == before
+
+
 def test_pedidosya_webhook_creates_dedupes_and_guards():
 	from erpnext.erpnext_integrations.ecommerce_api import delivery_platforms_api as dp
 	from erpnext.erpnext_integrations.ecommerce_api import menu_api
@@ -274,6 +319,7 @@ def run():
 		test_mesas_tokens_stable_and_scoped,
 		test_menu_context_order_toggle_and_table,
 		test_menu_board_and_print_source,
+		test_menu_pdf_keeps_address_when_replaced,
 		test_pedidosya_webhook_creates_dedupes_and_guards,
 		test_guest_order_from_table_qr_stamps_mesa,
 	]

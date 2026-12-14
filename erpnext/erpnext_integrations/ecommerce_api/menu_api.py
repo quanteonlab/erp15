@@ -344,3 +344,122 @@ def menu_print_data(price_list=None) -> dict:
 		"items": rows,
 	}
 	return {"doc": doc, "lineItems": rows}
+
+
+# ── Hosted menu PDFs ─────────────────────────────────────────────────────────────
+# The QR encodes /menu/pdf/<id>, never the file URL: replacing the file keeps the id,
+# so printed QRs stay valid.
+
+MAX_MENU_PDFS = 20
+MAX_MENU_PDF_BYTES = 15 * 1024 * 1024
+
+
+def _menu_pdfs() -> list[dict]:
+	return list(bm._load_section().get("menuPdfs") or [])
+
+
+def _store_menu_pdfs(pdfs: list[dict]) -> None:
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import save_modules_section
+
+	save_modules_section({"menuPdfs": pdfs})
+	frappe.db.commit()
+
+
+def _decode_pdf(filedata) -> bytes:
+	import base64
+
+	raw = filedata.strip() if isinstance(filedata, str) else ""
+	if raw.startswith("data:"):
+		raw = raw.partition(",")[2]
+	if not raw or raw.lower() in ("null", "none", "undefined"):
+		frappe.throw(_("Choose a PDF file"), frappe.ValidationError)
+	try:
+		content = base64.b64decode(raw)
+	except Exception:
+		frappe.throw(_("Invalid file data"), frappe.ValidationError)
+	if len(content) > MAX_MENU_PDF_BYTES:
+		frappe.throw(_("The PDF is too large (max 15 MB)"), frappe.ValidationError)
+	if not content.startswith(b"%PDF-"):
+		frappe.throw(_("That file is not a PDF"), frappe.ValidationError)
+	return content
+
+
+def _delete_pdf_file(url: str) -> None:
+	for name in frappe.get_all(
+		"File", filters={"file_url": url, "is_private": 0}, pluck="name", ignore_permissions=True
+	):
+		frappe.delete_doc("File", name, ignore_permissions=True, force=True)
+
+
+@frappe.whitelist(allow_guest=True)
+def get_menu_pdf(pdf_id=None):
+	"""Public: current file behind a printed QR. Module off / unknown id → ``enabled: false``."""
+	if bm.is_enabled("qr_menu"):
+		for row in _menu_pdfs():
+			if row["id"] == cstr(pdf_id):
+				return {"enabled": True, "title": row["title"], "url": row["url"]}
+	return {"enabled": False}
+
+
+@frappe.whitelist(allow_guest=True)
+def list_menu_pdfs():
+	"""Staff: hosted PDFs for Ajustes → Módulos and the printable QR sheet."""
+	if not _can_manage_tables():
+		frappe.throw(_("Not permitted ({0})").format("tools.settings"), frappe.PermissionError)
+	return {"pdfs": _menu_pdfs()}
+
+
+@frappe.whitelist()
+def save_menu_pdf(pdf_id=None, title=None, filedata=None):
+	"""Add a PDF (no ``pdf_id``) or replace the file / title of one, keeping its QR address."""
+	from frappe.utils.file_manager import save_file
+
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import _require_settings_staff
+
+	_require_settings_staff()
+	pdfs = _menu_pdfs()
+	pid = cstr(pdf_id).strip()
+	row = None
+	if pid and pid.lower() not in ("null", "none", "undefined"):
+		row = next((p for p in pdfs if p["id"] == pid), None)
+		if not row:
+			frappe.throw(_("That menu no longer exists"), frappe.ValidationError)
+	elif len(pdfs) >= MAX_MENU_PDFS:
+		frappe.throw(_("You can host up to {0} PDFs").format(MAX_MENU_PDFS), frappe.ValidationError)
+
+	old_url = ""
+	if row is None or filedata is not None:
+		content = _decode_pdf(filedata)
+		if row is None:
+			row = {"id": frappe.generate_hash(length=10), "title": "", "url": ""}
+			pdfs.append(row)
+		old_url = row["url"]
+		# A fresh name per upload so phones never show a cached older menu.
+		fname = f"menu-{row['id']}-{frappe.generate_hash(length=6)}.pdf"
+		row["url"] = save_file(fname, content, None, None, is_private=0).file_url
+		row["updated"] = cstr(frappe.utils.now())
+	if title is not None:
+		row["title"] = cstr(title).strip()[:80]
+	row["title"] = row["title"] or _("Menu")
+	_store_menu_pdfs(pdfs)
+	if old_url and old_url != row["url"] and not any(p["url"] == old_url for p in pdfs):
+		_delete_pdf_file(old_url)
+		frappe.db.commit()
+	return {"pdfs": pdfs, "id": row["id"]}
+
+
+@frappe.whitelist()
+def delete_menu_pdf(pdf_id=None):
+	"""Remove a hosted PDF; its printed QRs fall back to /menu."""
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import _require_settings_staff
+
+	_require_settings_staff()
+	pdfs = _menu_pdfs()
+	gone = [p for p in pdfs if p["id"] == cstr(pdf_id)]
+	if gone:
+		pdfs = [p for p in pdfs if p["id"] != cstr(pdf_id)]
+		_store_menu_pdfs(pdfs)
+		if not any(p["url"] == gone[0]["url"] for p in pdfs):
+			_delete_pdf_file(gone[0]["url"])
+			frappe.db.commit()
+	return {"pdfs": pdfs}

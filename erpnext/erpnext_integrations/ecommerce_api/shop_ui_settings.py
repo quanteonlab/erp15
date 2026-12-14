@@ -724,7 +724,7 @@ def save_modules_section(patch: dict | None) -> dict:
 		else:
 			section["enabled"] = enabled
 			section["known"] = list(bm.PAGE_IDS)
-	for key in ("qrMenuAllowOrder", "menuKioskVideoUrl"):
+	for key in ("qrMenuAllowOrder", "menuKioskVideoUrl", "menuPdfs"):
 		if key in patch:
 			section[key] = patch.get(key)
 	current["modules"] = bm.normalize_section(section)
