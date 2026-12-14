@@ -4067,6 +4067,18 @@ def suite_5_11_pos_session():
 
             chk = pta._delivery_checklist_print_data(so_name)
             assert (chk.get("doc") or {}).get("cajas") == "2", (chk.get("doc") or {}).get("cajas")
+            # No MAT driver yet: Fletero falls back to the vehicle saved in armado.
+            so_tag = frappe.get_doc("Sales Order", so_name)
+            api._update_guest_preorder_tag(so_tag, "guest_vehicle", "ZZSMOKEFLT99")
+            tag_fn = api._guest_preorder_tag_fieldname()
+            if tag_fn:
+                frappe.db.set_value(
+                    "Sales Order", so_name, tag_fn, getattr(so_tag, tag_fn, None)
+                )
+            chk_flt = pta._delivery_checklist_print_data(so_name)
+            assert (chk_flt.get("doc") or {}).get("fletero") == "ZZSMOKEFLT99", (
+                chk_flt.get("doc") or {}
+            ).get("fletero")
         finally:
             if so_name and frappe.db.exists("Sales Order", so_name):
                 doc = frappe.get_doc("Sales Order", so_name)

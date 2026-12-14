@@ -1396,6 +1396,8 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 	)
 	mat_ref = _mat_ref_for_delivery_note(dn_name) if dn_name else ""
 	fletero = _fletero_for_delivery_note(dn_name) if dn_name else ""
+	if not fletero:
+		fletero = _fletero_from_armado(so.name)
 
 	cargado = ""
 	if so.modified:
@@ -1997,6 +1999,11 @@ def _enrich_commercial_print_doc(source_doctype: str, data: dict, rows: list) ->
 			fletero = _fletero_for_delivery_note(data.get("name"))
 		elif source_doctype == "Sales Invoice" and dn_for_mat:
 			fletero = _fletero_for_delivery_note(dn_for_mat)
+		if not fletero and source_doctype in ("Delivery Note", "Sales Invoice", "Sales Order"):
+			so_for_fletero = cstr(data.get("pedido_ref") or "").strip()
+			if source_doctype == "Sales Order":
+				so_for_fletero = cstr(data.get("name") or so_for_fletero).strip()
+			fletero = _fletero_from_armado(so_for_fletero)
 		data["fletero"] = fletero or ""
 	elif data.get("fletero"):
 		# Firstname L. — keeps Fletero + tear strips from wrapping.
@@ -2176,6 +2183,44 @@ def _fletero_for_delivery_note(dn_name) -> str:
 	if not row:
 		return ""
 	return _short_person_name(row.get("fletero") or "")
+
+
+def _fletero_from_armado(so_name) -> str:
+	"""Driver of the vehicle saved on the order in armado, when no MAT driver yet.
+
+	Armado stores the patente as ``guest_vehicle``. The person is that vehicle's
+	primary driver. If the vehicle has no driver, the plate itself is printed
+	so Fletero is not blank.
+	"""
+	so_name = cstr(so_name or "").strip()
+	if not so_name or not frappe.db.exists("Sales Order", so_name):
+		return ""
+	fields = [fn for fn in ("remarks", "terms") if frappe.db.has_column("Sales Order", fn)]
+	if not fields:
+		return ""
+	so = frappe.db.get_value("Sales Order", so_name, fields, as_dict=True) or {}
+	raw = cstr(_so_remark_tags(so).get("guest_vehicle") or "").strip()
+	if not raw or raw.lower() in ("null", "undefined", "none", "—", "-"):
+		return ""
+	from erpnext.erpnext_integrations.ecommerce_api.api import _resolve_vehicle_ref
+
+	veh_name, plate = _resolve_vehicle_ref(raw)
+	driver = None
+	if veh_name:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.tms_api import (
+				_resolve_driver_from_vehicle,
+			)
+
+			driver = _resolve_driver_from_vehicle(veh_name)
+		except Exception:
+			driver = None
+	if driver:
+		full = ""
+		if frappe.db.exists("Driver", driver):
+			full = cstr(frappe.db.get_value("Driver", driver, "full_name") or "").strip()
+		return _short_person_name(full or driver)
+	return cstr(plate or raw).strip()
 
 
 def _armado_boxes_for_print(so_name) -> str:
