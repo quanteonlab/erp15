@@ -55,6 +55,78 @@ def _ensure_physical_section_field() -> bool:
 	return bool(frappe.db.has_column("Item", "custom_physical_section"))
 
 
+MAP_KIND_RESTAURANT = "restaurant"
+
+
+def _ensure_map_kind_field() -> bool:
+	"""Idempotent ECommerce Floor Map.custom_map_kind (warehouse | restaurant)."""
+	if frappe.db.has_column("ECommerce Floor Map", "custom_map_kind"):
+		return True
+	try:
+		from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+		create_custom_fields(
+			{
+				"ECommerce Floor Map": [
+					{
+						"fieldname": "custom_map_kind",
+						"fieldtype": "Data",
+						"label": "Map Kind",
+						"insert_after": "floor_name",
+						"description": "Empty = warehouse bins. restaurant = mesas (QR per table).",
+					}
+				]
+			},
+			ignore_validate=True,
+			update=True,
+		)
+		frappe.clear_cache(doctype="ECommerce Floor Map")
+		frappe.get_meta("ECommerce Floor Map", cached=False)
+	except Exception:
+		frappe.log_error(title="ensure ECommerce Floor Map.custom_map_kind")
+	return bool(frappe.db.has_column("ECommerce Floor Map", "custom_map_kind"))
+
+
+def _normalize_map_kind(raw) -> str:
+	return MAP_KIND_RESTAURANT if str(raw or "").strip().lower() == MAP_KIND_RESTAURANT else ""
+
+
+def _new_table_token(taken: set) -> str:
+	import secrets
+
+	for _ in range(20):
+		tok = secrets.token_urlsafe(6).replace("-", "x").replace("_", "y")[:8]
+		if tok not in taken:
+			return tok
+	return secrets.token_hex(6)
+
+
+def assign_table_tokens(sections: list, previous: list | None = None) -> list:
+	"""Give every mesa a stable ``qr_token`` (kept across renames / moves).
+
+	Tokens survive saves even when the editor does not send them back: they are
+	matched by section id against the previously stored sections.
+	"""
+	prev_by_id = {}
+	for row in previous or []:
+		if isinstance(row, dict) and row.get("id") and row.get("qr_token"):
+			prev_by_id[str(row["id"])] = str(row["qr_token"])
+	taken = set(prev_by_id.values())
+	out = []
+	seen = set()
+	for row in sections or []:
+		if not isinstance(row, dict):
+			continue
+		row = dict(row)
+		tok = str(row.get("qr_token") or "").strip() or prev_by_id.get(str(row.get("id") or ""), "")
+		if not tok or tok in seen:
+			tok = _new_table_token(taken | seen)
+		row["qr_token"] = tok
+		seen.add(tok)
+		out.append(row)
+	return out
+
+
 def _blankish(v) -> bool:
 	if v is None:
 		return True
@@ -200,9 +272,14 @@ def _set_item_provisional(item_code: str, path: str | None):
 
 
 @frappe.whitelist(allow_guest=True)
-def get_floors(company=None):
+def get_floors(company=None, kind=None):
+	"""Floor maps for the editor. ``kind=restaurant`` → mesas; default → warehouse maps."""
 	from erpnext.erpnext_integrations.ecommerce_api.company_context import company_scope
 
+	want_kind = _normalize_map_kind(kind)
+	has_kind = frappe.db.has_column("ECommerce Floor Map", "custom_map_kind")
+	if want_kind and not has_kind:
+		return {"floors": []}
 	filters = {}
 	if _has_company_column():
 		active = company_scope(company)
@@ -211,13 +288,16 @@ def get_floors(company=None):
 	floors_raw = frappe.get_all(
 		"ECommerce Floor Map",
 		filters=filters,
-		fields=["name", "location_name", "floor_name", "canvas_width", "canvas_height", "sections_data", "accent"],
+		fields=["name", "location_name", "floor_name", "canvas_width", "canvas_height", "sections_data", "accent"]
+		+ (["custom_map_kind"] if has_kind else []),
 		order_by="modified desc",
 		ignore_permissions=True,
 	)
 
 	floors = []
 	for f in floors_raw:
+		if _normalize_map_kind(f.get("custom_map_kind")) != want_kind:
+			continue
 		sections = json.loads(f.sections_data or "[]")
 		preview = [
 			{"x": s["x"], "y": s["y"], "width": s["width"], "height": s["height"], "color": s["color"]}
@@ -257,6 +337,7 @@ def get_floor_sections(floor_id):
 			"locationName": doc.location_name,
 			"floorName": doc.floor_name,
 			"accent": doc.accent or "#fb7185",
+			"mapKind": _normalize_map_kind(doc.get("custom_map_kind")) or "warehouse",
 		},
 		"sections": sections,
 		"notes": notes,
@@ -273,8 +354,13 @@ def save_floor_map(
 	canvas_width=1400,
 	canvas_height=900,
 	company=None,
+	map_kind=None,
 ):
 	from erpnext.erpnext_integrations.ecommerce_api.company_context import resolve_company
+
+	kind = _normalize_map_kind(map_kind)
+	if kind:
+		_ensure_map_kind_field()
 
 	# None / "null" / "" → omit (keep existing on update). Explicit "[]" still clears.
 	sections_omitted = sections_data is None or (
@@ -332,11 +418,34 @@ def save_floor_map(
 			"name",
 		)
 
+	# Mesas and warehouse maps may share "Local / PB" names — never cross-match.
+	if existing and frappe.db.has_column("ECommerce Floor Map", "custom_map_kind"):
+		if _normalize_map_kind(frappe.db.get_value("ECommerce Floor Map", existing, "custom_map_kind")) != kind:
+			existing = None
+			for cand in frappe.get_all(
+				"ECommerce Floor Map",
+				filters={"location_name": location_name, "floor_name": floor_name},
+				fields=["name", "custom_map_kind"],
+				ignore_permissions=True,
+			):
+				if _normalize_map_kind(cand.custom_map_kind) == kind:
+					existing = cand.name
+					break
+
 	if existing:
 		doc = frappe.get_doc("ECommerce Floor Map", existing)
+		is_restaurant = bool(kind) or _normalize_map_kind(doc.get("custom_map_kind")) == MAP_KIND_RESTAURANT
 		if sections_json is not None:
+			if is_restaurant:
+				try:
+					previous = json.loads(doc.sections_data or "[]")
+				except Exception:
+					previous = []
+				sections_json = json.dumps(assign_table_tokens(sections, previous))
 			doc.sections_data = sections_json
 			doc.accent = accent
+		if kind:
+			doc.custom_map_kind = kind
 		if notes_json is not None:
 			doc.notes_data = notes_json
 		if canvas_width not in (None, "", "null"):
@@ -355,6 +464,9 @@ def save_floor_map(
 	doc.floor_name = floor_name
 	if active:
 		doc.company = active
+	if kind:
+		doc.custom_map_kind = kind
+		sections_json = json.dumps(assign_table_tokens(sections, []))
 	doc.sections_data = sections_json if sections_json is not None else "[]"
 	doc.notes_data = notes_json if notes_json is not None else "[]"
 	doc.canvas_width = int(canvas_width or 1400)

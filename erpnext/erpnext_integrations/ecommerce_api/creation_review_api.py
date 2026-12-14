@@ -244,6 +244,26 @@ def viewer_can_decide_creation_review(customer: str | None, pending_sug=None) ->
 	return True
 
 
+def mark_party_creation_review_pending(doctype: str, name: str) -> bool:
+	"""Force ``Pending`` on Customer/Sales Order even when the API session is Administrator.
+
+	Catalog “Crear cuenta” runs as the tenant API key (often Administrator), so
+	``maybe_mark_creation_review_pending`` would skip — new clients never showed
+	in Revisar → Clientes.
+	"""
+	doctype = cstr(doctype or "").strip()
+	name = cstr(name or "").strip()
+	if doctype not in ("Customer", "Sales Order") or not name:
+		return False
+	ensure_creation_review_custom_fields()
+	if not frappe.db.has_column(doctype, FIELDNAME):
+		return False
+	if not frappe.db.exists(doctype, name):
+		return False
+	frappe.db.set_value(doctype, name, FIELDNAME, STATUS_PENDING, update_modified=False)
+	return True
+
+
 def mark_client_portal_order_for_review(name: str, customer: str | None = None) -> bool:
 	"""Park a PIN-client catalog Orden in Revisar (even if the API session is Administrator).
 

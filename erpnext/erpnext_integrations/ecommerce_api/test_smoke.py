@@ -6959,6 +6959,15 @@ def suite_5_12_modules_read():
         assert out["failed"] == 0, out["failures"]
 
     _run("5.12.6e habit zones + ranked patente tags (Delivered only)", check_habit_zones, "S2")
+
+    def check_business_modules():
+        # Empresa → Módulos: presets, perm filtering, mesas QR, carta, kiosk, PedidosYa.
+        from erpnext.erpnext_integrations.ecommerce_api import test_business_modules as tbm
+
+        out = tbm.run()
+        assert out["failed"] == 0, out["failures"]
+
+    _run("5.12.6f empresa modules + restaurant (carta, mesas, PedidosYa)", check_business_modules, "S2")
     _run("5.12.6b return capture registry (Revisar devoluciones)", check_return_capture_registry, "S2")
     _run("5.12.7 get_shop_ui_settings", check_shop_ui, "S3")
     _run("5.12.8 search_tags", check_tags, "S3")

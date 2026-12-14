@@ -61,26 +61,66 @@ def _norm_key(name) -> str:
 	return _norm(name).lower()
 
 
+# Display aliases for catalog / POS (same pattern as Item Group / Brand).
+_UOM_ALIAS_FIELDS = (
+	("es", "custom_alias_es", "Alias (Español)"),
+	("en", "custom_alias_en", "Alias (English)"),
+	("zh", "custom_alias_zh", "Alias (中文)"),
+)
+
+_BUILTIN_UOM_ALIASES = {
+	"CAJA": {"es": "Caja", "en": "Box", "zh": "箱"},
+	"Nos": {"es": "Unidad", "en": "Unit", "zh": "件"},
+	"WEIGHT": {"es": "Peso", "en": "Weight", "zh": "称重"},
+}
+
+
 def ensure_uom_kind_custom_field() -> None:
-	"""Idempotent Custom Field on UOM + seed kinds on built-ins."""
+	"""Idempotent Custom Field on UOM + seed kinds / aliases on built-ins."""
 	import frappe
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
-	create_custom_fields(
+	uom_fields = [
 		{
-			"UOM": [
-				{
-					"fieldname": "custom_uom_kind",
-					"fieldtype": "Select",
-					"label": "UOM Kind",
-					"options": "\n".join(UOM_KINDS),
-					"insert_after": "enabled",
-					"reqd": 0,
-				},
-			]
-		}
-	)
+			"fieldname": "custom_uom_kind",
+			"fieldtype": "Select",
+			"label": "UOM Kind",
+			"options": "\n".join(UOM_KINDS),
+			"insert_after": "enabled",
+			"reqd": 0,
+		},
+	]
+	insert_after = "custom_uom_kind"
+	for i, (_lang, fieldname, label) in enumerate(_UOM_ALIAS_FIELDS):
+		uom_fields.append(
+			{
+				"fieldname": fieldname,
+				"fieldtype": "Data",
+				"label": label,
+				"insert_after": insert_after if i == 0 else _UOM_ALIAS_FIELDS[i - 1][1],
+				"description": "Catalog / POS display label for this language.",
+				"translatable": 0,
+			}
+		)
+	create_custom_fields({"UOM": uom_fields})
 	_seed_builtin_uom_kinds()
+	_gift_builtin_uom_aliases()
+
+
+def _gift_builtin_uom_aliases() -> None:
+	"""Fill empty aliases on CAJA / Nos / WEIGHT only (never overwrite cashier edits)."""
+	import frappe
+
+	for name, gifts in _BUILTIN_UOM_ALIASES.items():
+		if not frappe.db.exists("UOM", name):
+			continue
+		for lang, fieldname, _label in _UOM_ALIAS_FIELDS:
+			if not frappe.db.has_column("UOM", fieldname):
+				continue
+			cur = cstr(frappe.db.get_value("UOM", name, fieldname) or "").strip()
+			want = cstr(gifts.get(lang) or "").strip()
+			if want and not cur:
+				frappe.db.set_value("UOM", name, fieldname, want, update_modified=False)
 
 
 def _seed_builtin_uom_kinds() -> None:
@@ -230,8 +270,56 @@ def _is_catalog_pickable_uom(name: str, stored_kind: str | None) -> bool:
 	return True
 
 
+def _uom_aliases_from_row(row: dict | None) -> dict:
+	out = {}
+	if not row:
+		return out
+	for lang, fieldname, _label in _UOM_ALIAS_FIELDS:
+		val = cstr(row.get(fieldname) or "").strip()
+		if val:
+			out[lang] = val
+	return out
+
+
+def set_uom_aliases(name: str, aliases: dict | None, overwrite: bool = False) -> dict:
+	"""Write es/en/zh aliases on a UOM. Empty values skipped unless overwrite."""
+	import frappe
+	import json
+
+	ensure_uom_kind_custom_field()
+	uom_name = _norm(name)
+	if not uom_name or not frappe.db.exists("UOM", uom_name):
+		frappe.throw(_("UOM not found"))
+	raw = aliases
+	if isinstance(raw, str):
+		try:
+			raw = json.loads(raw)
+		except Exception:
+			raw = {}
+	if not isinstance(raw, dict):
+		raw = {}
+	written = {}
+	for lang, fieldname, _label in _UOM_ALIAS_FIELDS:
+		if not frappe.db.has_column("UOM", fieldname):
+			continue
+		want = cstr(raw.get(lang) or "").strip()
+		if not want and not overwrite:
+			continue
+		cur = cstr(frappe.db.get_value("UOM", uom_name, fieldname) or "").strip()
+		if want == cur:
+			written[lang] = cur
+			continue
+		if cur and not overwrite and not want:
+			written[lang] = cur
+			continue
+		frappe.db.set_value("UOM", uom_name, fieldname, want or None, update_modified=False)
+		if want:
+			written[lang] = want
+	return written
+
+
 def list_uoms_with_kind(catalog_only=True) -> list[dict]:
-	"""Enabled UOMs as ``{name, kind}``.
+	"""Enabled UOMs as ``{name, kind, alias_es, alias_en, alias_zh, aliases}``.
 
 	``catalog_only`` (default True): classics + UOMs with ``custom_uom_kind`` set
 	(Create UDM). Pass falsy to get every enabled UOM (rare admin / migrate).
@@ -244,6 +332,9 @@ def list_uoms_with_kind(catalog_only=True) -> list[dict]:
 	fields = ["name"]
 	if has_kind:
 		fields.append("custom_uom_kind")
+	for _lang, fieldname, _label in _UOM_ALIAS_FIELDS:
+		if frappe.db.has_column("UOM", fieldname):
+			fields.append(fieldname)
 	try:
 		rows = frappe.get_all(
 			"UOM",
@@ -263,12 +354,26 @@ def list_uoms_with_kind(catalog_only=True) -> list[dict]:
 		hint = r.get("custom_uom_kind") if has_kind else None
 		if only_catalog and not _is_catalog_pickable_uom(name, hint):
 			continue
-		out.append({"name": name, "kind": uom_kind(name, hint)})
+		aliases = _uom_aliases_from_row(r)
+		out.append(
+			{
+				"name": name,
+				"kind": uom_kind(name, hint),
+				"alias_es": aliases.get("es") or None,
+				"alias_en": aliases.get("en") or None,
+				"alias_zh": aliases.get("zh") or None,
+				"aliases": aliases,
+			}
+		)
 	return out
 
 
-def ensure_uom_with_kind(name: str, kind: str | None = None) -> str | None:
-	"""Create or update a UOM; set kind when provided (built-ins keep locked kind)."""
+def ensure_uom_with_kind(
+	name: str,
+	kind: str | None = None,
+	aliases: dict | None = None,
+) -> str | None:
+	"""Create or update a UOM; set kind / aliases when provided (built-ins keep locked kind)."""
 	import frappe
 
 	ensure_uom_kind_custom_field()
@@ -299,6 +404,12 @@ def ensure_uom_with_kind(name: str, kind: str | None = None) -> str | None:
 			doc["must_be_whole_number"] = 1
 		if frappe.db.has_column("UOM", "custom_uom_kind"):
 			doc["custom_uom_kind"] = want_kind
+		# Seed aliases on create when provided.
+		if isinstance(aliases, dict):
+			for lang, fieldname, _label in _UOM_ALIAS_FIELDS:
+				val = cstr(aliases.get(lang) or "").strip()
+				if val and frappe.db.has_column("UOM", fieldname):
+					doc[fieldname] = val
 		frappe.get_doc(doc).insert(ignore_permissions=True)
 		return uom_name
 
@@ -318,6 +429,8 @@ def ensure_uom_with_kind(name: str, kind: str | None = None) -> str | None:
 				frappe.db.set_value("UOM", uom_name, "custom_uom_kind", want_kind, update_modified=False)
 			elif not cur:
 				frappe.db.set_value("UOM", uom_name, "custom_uom_kind", locked, update_modified=False)
+	if aliases:
+		set_uom_aliases(uom_name, aliases, overwrite=False)
 	return uom_name
 
 

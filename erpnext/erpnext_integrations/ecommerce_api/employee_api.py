@@ -1205,9 +1205,27 @@ def _serialize_employee(name: str) -> dict:
 
 @frappe.whitelist()
 def list_app_permissions():
-	"""Catalog of app permissions for Settings / employee group editors."""
+	"""Catalog of app permissions for Settings / employee group editors.
+
+	Permissions whose page is off in Empresa → Módulos are omitted (not grayed out);
+	``hidden_by_modules`` lists them so editors can say why.
+	"""
+	permissions = APP_PERMISSIONS
+	hidden: list[str] = []
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.business_modules import (
+			get_enabled_modules,
+			permission_enabled,
+		)
+
+		enabled = set(get_enabled_modules())
+		permissions = [p for p in APP_PERMISSIONS if permission_enabled(p["id"], enabled)]
+		hidden = [p["id"] for p in APP_PERMISSIONS if not permission_enabled(p["id"], enabled)]
+	except Exception:
+		frappe.log_error(title="list_app_permissions: module filter")
 	return {
-		"permissions": APP_PERMISSIONS,
+		"hidden_by_modules": hidden,
+		"permissions": permissions,
 		"groups": [
 			{"id": "operaciones", "label_en": "Operations", "label_es": "Operaciones", "label_zh": "运营"},
 			{"id": "logistica", "label_en": "Logistics", "label_es": "Logística", "label_zh": "物流"},
@@ -1281,6 +1299,16 @@ def get_user_app_permissions(username=None):
 	)
 	perms = _permission_ids_for_employee(emp)
 	if groups:
+		# Empresa → Módulos: a tick for a disabled page does nothing (kept in storage so
+		# turning the module back on restores it).
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.business_modules import (
+				filter_permission_ids,
+			)
+
+			perms = filter_permission_ids(perms)
+		except Exception:
+			frappe.log_error(title="get_user_app_permissions: module filter")
 		return {"permissions": perms, "groups": groups, "source": "groups"}
 	return {"permissions": [], "groups": [], "source": "roles"}
 

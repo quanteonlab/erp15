@@ -6374,6 +6374,107 @@ def _can_view_all_guest_preorders() -> bool:
 	return _can_app("tables.orders")
 
 
+def _park_new_catalog_client_in_review(
+	so,
+	*,
+	guest_name=None,
+	guest_phone=None,
+	guest_email=None,
+	pin=None,
+	e164=None,
+):
+	"""Crear cuenta: real Customer Pending in Revisar → Clientes + SO in Pedidos.
+
+	Guest catalog orders stay on Consumidor Final with the PIN on a Lead. Without
+	a Customer row marked Pending, Revisar only shows the Pedidos notification.
+	API-key sessions are often Administrator, so ``maybe_mark_*`` would skip —
+	force-mark instead.
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.client_access_api import (
+		_stamp_party,
+		ensure_client_access_custom_fields,
+	)
+	from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
+		mark_client_portal_order_for_review,
+		mark_party_creation_review_pending,
+	)
+
+	ensure_client_access_custom_fields()
+	pin = cstr(pin or "").strip()
+	e164 = cstr(e164 or guest_phone or "").strip()
+	so_name = cstr(getattr(so, "name", None) or "").strip()
+	if not pin or not so_name:
+		return None
+
+	cust = cstr(getattr(so, "customer", None) or "").strip()
+	if cust and _is_bucket_customer(cust):
+		cust = ""
+
+	# Prefer an existing non-bucket Customer already tied to this phone.
+	if not cust and e164 and frappe.db.has_column("Customer", "custom_client_phone_e164"):
+		tail = re.sub(r"\D", "", e164)[-10:]
+		if len(tail) >= 8:
+			for row in frappe.get_all(
+				"Customer",
+				filters={"disabled": 0},
+				or_filters=[
+					["custom_client_phone_e164", "like", f"%{tail}%"],
+					["mobile_no", "like", f"%{tail}%"],
+				],
+				fields=["name", "customer_name", "custom_client_phone_e164", "mobile_no"],
+				limit_page_length=8,
+				ignore_permissions=True,
+			):
+				if _is_bucket_customer(row.name, row.customer_name):
+					continue
+				cred = re.sub(
+					r"\D",
+					"",
+					cstr(getattr(row, "custom_client_phone_e164", None) or row.mobile_no or ""),
+				)
+				if not cred:
+					continue
+				if cred.endswith(tail) or tail.endswith(cred[-10:]):
+					cust = row.name
+					break
+
+	if not cust:
+		label = cstr(guest_name or "").strip() or e164 or cstr(guest_phone or "").strip()
+		if not label:
+			label = f"Cliente {so_name}"
+		if _is_bucket_customer(label, label):
+			label = f"{label} {e164 or pin}"
+		created = create_customer(
+			customer_name=label,
+			phone=cstr(guest_phone or e164 or "").strip() or None,
+			email=cstr(guest_email or "").strip() or None,
+			client_access_pin=pin,
+			client_phone_e164=e164 or None,
+		)
+		cust = cstr((created or {}).get("name") or "").strip()
+
+	if not cust:
+		return None
+
+	_stamp_party("Customer", cust, pin, e164)
+	mark_party_creation_review_pending("Customer", cust)
+
+	so_cust = cstr(getattr(so, "customer", None) or "").strip()
+	if not so_cust or _is_bucket_customer(so_cust):
+		try:
+			so.db_set("customer", cust, update_modified=False)
+			cname = frappe.db.get_value("Customer", cust, "customer_name") or cust
+			if frappe.db.has_column("Sales Order", "customer_name"):
+				so.db_set("customer_name", cname, update_modified=False)
+			so.customer = cust
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"relink SO customer for {so_name}")
+
+	mark_client_portal_order_for_review(so_name, cust)
+	frappe.db.commit()
+	return cust
+
+
 @frappe.whitelist(allow_guest=True)
 def create_guest_preorder(
 	items=None,
@@ -6409,9 +6510,13 @@ def create_guest_preorder(
 	pickup_window_start=None,
 	pickup_location=None,
 	requires_factura_a=None,
+	restaurant_table=None,
 ):
 	"""
 	Create a draft Sales Order to represent a guest preorder (no payment).
+
+	``restaurant_table`` = mesa QR token from ``/menu?m=<token>``: stamps mesa + piso
+	on the order (unknown / stale tokens are ignored, never an error).
 
 	This is intentionally implemented as a normal Sales Order left in Draft
 	docstatus so the owner can later confirm/prepare it.
@@ -6473,6 +6578,17 @@ def create_guest_preorder(
 		items = [items] if (items.get("item_code") or items.get("itemCode")) else []
 	if not isinstance(items, (list, tuple)):
 		items = []
+
+	# Mesa QR: the table also leads the guest note so Pedidos / kitchen see it everywhere.
+	if restaurant_table:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.menu_api import table_note_prefix
+
+			prefix = table_note_prefix(restaurant_table)
+			if prefix:
+				guest_notes = f"{prefix} · {guest_notes}" if cstr(guest_notes or "").strip() else prefix
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "restaurant table note prefix")
 
 	notes_only = (
 		bool(cstr(guest_notes or "").strip())
@@ -6981,6 +7097,30 @@ def create_guest_preorder(
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), "creation_review mark client portal order")
 
+	# Catalog “Crear cuenta” (new phone + PIN): park a real Customer in Revisar →
+	# Clientes and the SO in Revisar → Pedidos. API-key sessions are often
+	# Administrator so maybe_mark_* would skip — force-mark instead.
+	elif (
+		client_access
+		and client_access.get("ok")
+		and client_access.get("is_new_number")
+		and cstr(client_access.get("pin") or "").strip()
+	):
+		try:
+			_park_new_catalog_client_in_review(
+				so,
+				guest_name=guest_name,
+				guest_phone=guest_phone,
+				guest_email=guest_email,
+				pin=cstr(client_access.get("pin") or "").strip(),
+				e164=cstr(client_access.get("phone_e164") or guest_phone or "").strip(),
+			)
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"creation_review park new catalog client for {so.name}",
+			)
+
 	# Link the customer to the seller so Pedidos → Mis clientes lists it.
 	# PIN-client catalog Orden keeps existing salesman assignment.
 	if (want_orden or tag_slug == "orden") and so.customer and not portal_client:
@@ -7002,6 +7142,15 @@ def create_guest_preorder(
 					f"orden assign salesman for {so.customer}",
 				)
 
+	table_meta = None
+	if restaurant_table:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.menu_api import stamp_restaurant_table
+
+			table_meta = stamp_restaurant_table(so.name, restaurant_table)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"stamp restaurant table on {so.name}")
+
 	payload = {
 		"preorder_name": so.name,
 		"estimated_total": _guest_preorder_estimated_total(so),
@@ -7010,6 +7159,8 @@ def create_guest_preorder(
 		"advance_paid": flt(so.advance_paid) if paid > 0 else 0,
 		"side_effects_queued": True,
 	}
+	if table_meta:
+		payload["restaurant_table"] = table_meta
 	if coupon_applied:
 		payload["coupon"] = coupon_applied
 	if delivery_applied:
@@ -7046,6 +7197,15 @@ def create_guest_preorder(
 			access_out["pin"] = client_access.get("pin")
 		payload["client_access"] = access_out
 	if portal_client:
+		payload["creation_review"] = "Pending"
+		payload["review_reason"] = "client_portal"
+	elif (
+		client_access
+		and client_access.get("ok")
+		and client_access.get("is_new_number")
+		and cstr(client_access.get("pin") or "").strip()
+	):
+		# Crear cuenta parks Customer + SO via _park_new_catalog_client_in_review.
 		payload["creation_review"] = "Pending"
 		payload["review_reason"] = "client_portal"
 

@@ -682,7 +682,55 @@ def _normalize_bundle(data: dict | None) -> dict:
 		"printers": _normalize_printers(src.get("printers")),
 		"payments": _normalize_payments(src.get("payments")),
 		"taxes": _normalize_taxes(src.get("taxes")),
+		# Stored shape (enabled/known), never the resolved list: this bundle is also what
+		# gets persisted, and freezing the resolved list would hide future catalog pages.
+		"modules": _modules_stored(src.get("modules")),
 	}
+
+
+def _modules_stored(raw) -> dict:
+	from erpnext.erpnext_integrations.ecommerce_api import business_modules as bm
+
+	return bm.normalize_section(raw)
+
+
+def _modules_public(raw) -> dict:
+	"""Resolved Empresa → Módulos state for the browser (read-only here)."""
+	from erpnext.erpnext_integrations.ecommerce_api import business_modules as bm
+
+	section = bm.normalize_section(raw)
+	enabled = bm.resolve_enabled(section)
+	return {
+		"enabled": enabled,
+		"preset": bm.match_preset(enabled),
+		"qrMenuAllowOrder": bool(section.get("qrMenuAllowOrder", True)),
+		"menuKioskVideoUrl": section.get("menuKioskVideoUrl") or "",
+	}
+
+
+def save_modules_section(patch: dict | None) -> dict:
+	"""Persist Empresa → Módulos (only path that writes ``modules``)."""
+	from erpnext.erpnext_integrations.ecommerce_api import business_modules as bm
+
+	patch = patch if isinstance(patch, dict) else {}
+	current = _load_raw()
+	section = _modules_stored(current.get("modules"))
+	if "enabled" in patch:
+		enabled = bm.normalize_enabled(patch.get("enabled"))
+		if enabled is None:
+			# null / "null" / garbage → back to the Bazar default.
+			section.pop("enabled", None)
+			section.pop("known", None)
+		else:
+			section["enabled"] = enabled
+			section["known"] = list(bm.PAGE_IDS)
+	for key in ("qrMenuAllowOrder", "menuKioskVideoUrl"):
+		if key in patch:
+			section[key] = patch.get(key)
+	current["modules"] = bm.normalize_section(section)
+	_save_raw(current)
+	bm.clear_cache()
+	return _modules_public(current["modules"])
 
 
 def _can_manage_settings() -> bool:
@@ -725,6 +773,7 @@ def get_shop_ui_settings():
 		)
 		return {"ok": True, "settings": settings, "source": "default", "branding": _storefront_brand()}
 	settings = _normalize_bundle(raw)
+	settings["modules"] = _modules_public(settings.get("modules"))
 	cd = dict(settings.get("catalogDisplay") or {})
 	if not cd.get("defaultWarehouse"):
 		seeded = _company_custom_default_warehouse()
@@ -790,6 +839,9 @@ def save_shop_ui_settings(settings=None):
 			**(current.get("opsKiosk") or {}),
 			**(incoming.get("opsKiosk") or {}),
 		},
+		# Written only via save_company_settings (Empresa → Módulos); the browser echoes
+		# the resolved list back on every shop-UI save, which must not freeze it.
+		"modules": current.get("modules") or {},
 	}
 	_save_raw(merged)
 	# Keep Company depot in sync so TMS / remito defaults match catalog stock.

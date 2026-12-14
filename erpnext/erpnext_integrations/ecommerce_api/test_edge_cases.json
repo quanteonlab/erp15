@@ -2399,6 +2399,20 @@
       "expect": "ok"
     },
     {
+      "id": "create_guest_preorder_new_account_parks_customer_in_revisar",
+      "source": "regression",
+      "bug": "Crear cuenta (new phone) must create/mark Customer Pending for Revisar→Clientes, not only Pedidos notification — even when API session is Administrator",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_guest_preorder",
+      "args": {
+        "items": [],
+        "guest_notes": "edge park new catalog client revisar",
+        "guest_name": "Edge Revisar Cliente",
+        "guest_phone": "+5491177003344",
+        "send_client_pin": 1
+      },
+      "expect": "ok"
+    },
+    {
       "id": "create_guest_preorder_existing_phone_create_account_no_pin_leak",
       "source": "regression",
       "bug": "Crear cuenta with a phone that already has a PIN must not return that PIN (existing_account only)",
@@ -10755,6 +10769,28 @@
       "bug": "ensure_product_lookup uom name=\"\" must controlled fail — never blank UOM"
     },
     {
+      "id": "set_uom_aliases_name_null",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.set_uom_aliases",
+      "args": {
+        "name": null,
+        "aliases": "{\"es\":\"Caja\"}"
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "set_uom_aliases name=null must controlled fail — never TypeError"
+    },
+    {
+      "id": "set_uom_aliases_name_empty",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.set_uom_aliases",
+      "args": {
+        "name": "",
+        "aliases": "{\"zh\":\"箱\"}"
+      },
+      "expect": "fail",
+      "source": "regression",
+      "bug": "set_uom_aliases name=\"\" must controlled fail — never blank UOM write"
+    },
+    {
       "id": "get_armado_progress_missing_order_requested_qty",
       "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.get_armado_progress",
       "args": {
@@ -11467,6 +11503,87 @@
         "confirmed_available": "null"
       },
       "expect": "error"
+    },
+    {
+      "id": "save_company_settings_dirty_enabled_modules",
+      "source": "regression",
+      "bug": "Empresa → Módulos: enabled_modules / qr_menu_allow_order as \"null\" or garbage resets to Bazar default, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.save_company_settings",
+      "args": {
+        "settings": {
+          "enabled_modules": "null",
+          "qr_menu_allow_order": "null",
+          "menu_kiosk_video_url": null
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "save_company_settings_unknown_module_ids",
+      "source": "regression",
+      "bug": "enabled_modules with unknown ids / non-list strips unknowns (then reset to default), never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.save_company_settings",
+      "args": {
+        "settings": {
+          "enabled_modules": {"bogus": 1}
+        }
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "get_menu_context_null_table",
+      "source": "regression",
+      "bug": "Public /menu boot with m=null / garbage token answers enabled flag, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.menu_api.get_menu_context",
+      "args": {
+        "m": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "get_menu_board_dirty_limit",
+      "source": "regression",
+      "bug": "Public /kiosk/menu board with limit=null / price_list garbage never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.menu_api.get_menu_board",
+      "args": {
+        "limit": "null",
+        "price_list": "undefined"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "get_floors_dirty_kind",
+      "source": "regression",
+      "bug": "get_floors kind=null / unknown kind returns warehouse maps, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.product_manager.get_floors",
+      "args": {
+        "kind": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "pedidosya_webhook_no_key",
+      "source": "regression",
+      "bug": "PedidosYa webhook with null key / empty body answers ok=false (bad_token), never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.delivery_platforms_api.pedidosya_webhook",
+      "args": {
+        "key": null,
+        "products": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "save_pedidosya_settings_dirty",
+      "source": "regression",
+      "bug": "save_pedidosya_settings with null/\"null\" fields keeps stored values, never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.delivery_platforms_api.save_pedidosya_settings",
+      "args": {
+        "client_id": null,
+        "client_secret": "null",
+        "enabled": "undefined",
+        "environment": null
+      },
+      "expect": "ok"
     }
   ]
 }

@@ -606,11 +606,11 @@ def _ensure_item_group(name: str) -> str | None:
     return group_name
 
 
-def _ensure_uom(name: str, kind: str | None = None) -> str | None:
-    """Create/ensure UOM; optional kind (medida|contenedor|unidad). Retro: name aliases still work."""
+def _ensure_uom(name: str, kind: str | None = None, aliases=None) -> str | None:
+    """Create/ensure UOM; optional kind (medida|contenedor|unidad) + es/en/zh aliases."""
     from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import ensure_uom_with_kind
 
-    return ensure_uom_with_kind(name, kind)
+    return ensure_uom_with_kind(name, kind, aliases=aliases)
 
 
 # UI stock-UOM labels (products / receiving / buying) → ERPNext UOM master names.
@@ -639,10 +639,11 @@ def _normalize_stock_uom(name: str | None) -> str:
 
 
 @frappe.whitelist()
-def ensure_product_lookup(kind, name, uom_kind=None):
+def ensure_product_lookup(kind, name, uom_kind=None, aliases=None):
     """Create a Brand, Item Group, or UOM if it does not already exist.
 
     For UOM, pass ``uom_kind`` = medida | contenedor | unidad (p20).
+    Optional ``aliases`` JSON/dict ``{es,en,zh}`` for catalog display labels.
     """
     frappe.has_permission("Item", "write", throw=True)
     kind_key = (kind or "").strip().lower()
@@ -650,18 +651,40 @@ def ensure_product_lookup(kind, name, uom_kind=None):
     label = cstr(label).strip()
     if not label or label.lower() in ("null", "undefined"):
         frappe.throw(_("Name is required"))
+    alias_map = aliases
+    if isinstance(alias_map, str):
+        try:
+            alias_map = json.loads(alias_map) if alias_map.strip() else {}
+        except Exception:
+            alias_map = {}
+    if not isinstance(alias_map, dict):
+        alias_map = {}
     if kind_key == "brand":
         created = _ensure_brand(label)
     elif kind_key in ("category", "item_group"):
         created = _ensure_item_group(label)
     elif kind_key == "uom":
-        created = _ensure_uom(label, uom_kind)
+        created = _ensure_uom(label, uom_kind, aliases=alias_map or None)
         if not created:
             frappe.throw(_("Could not create UOM"))
     else:
         frappe.throw(_("Unsupported lookup type"))
     frappe.db.commit()
     return {"ok": True, "name": created, "kind": (uom_kind or None)}
+
+
+@frappe.whitelist()
+def set_uom_aliases(name=None, aliases=None, overwrite=0):
+    """Set es/en/zh display aliases on a UOM (Settings → UDM / Crear UDM)."""
+    frappe.has_permission("Item", "write", throw=True)
+    from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import set_uom_aliases as _set
+
+    label = cstr(name).strip() if name is not None else ""
+    if not label:
+        frappe.throw(_("Name is required"))
+    written = _set(label, aliases, overwrite=cint(overwrite))
+    frappe.db.commit()
+    return {"ok": True, "name": label, "aliases": written}
 
 
 def _generate_unique_item_code(exclude_codes=None) -> str:
@@ -4140,8 +4163,8 @@ def _floor_map_api_module():
 
 
 @frappe.whitelist()
-def get_floors(company=None):
-    return _floor_map_api_module().get_floors(company=company)
+def get_floors(company=None, kind=None):
+    return _floor_map_api_module().get_floors(company=company, kind=kind)
 
 
 @frappe.whitelist()
@@ -4184,7 +4207,7 @@ def assign_item_floor_location(
 
 
 @frappe.whitelist()
-def save_floor_map(location_name, floor_name, sections_data=None, notes_data=None, canvas_width=1400, canvas_height=900, company=None):
+def save_floor_map(location_name, floor_name, sections_data=None, notes_data=None, canvas_width=1400, canvas_height=900, company=None, map_kind=None):
     if isinstance(sections_data, list):
         sections_data = json.dumps(sections_data)
     if isinstance(notes_data, list):
@@ -4199,6 +4222,7 @@ def save_floor_map(location_name, floor_name, sections_data=None, notes_data=Non
         canvas_width,
         canvas_height,
         company=company,
+        map_kind=map_kind,
     )
 
 

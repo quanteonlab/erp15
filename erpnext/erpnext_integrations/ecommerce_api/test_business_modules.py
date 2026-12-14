@@ -1,0 +1,305 @@
+"""Empresa → Módulos smoke: presets, permission filtering, mesas QR, carta, kiosk, PedidosYa.
+
+Run: bench --site dev_site_a execute erpnext.erpnext_integrations.ecommerce_api.test_business_modules.run
+
+Every test restores the tenant's module choice and removes what it created.
+"""
+
+from __future__ import annotations
+
+import json
+
+import frappe
+from frappe.utils import cint
+
+from erpnext.erpnext_integrations.ecommerce_api import business_modules as bm
+
+PROBE_LOCATION = "SmokeModulesResto"
+PROBE_ORDER = "SMOKE-PY-1"
+
+
+def _modules_raw():
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import _load_raw
+
+	return (_load_raw() or {}).get("modules")
+
+
+def _restore_modules(raw):
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import _load_raw, _save_raw
+
+	data = _load_raw() or {}
+	if raw is None:
+		data.pop("modules", None)
+	else:
+		data["modules"] = raw
+	_save_raw(data)
+	bm.clear_cache()
+
+
+def _save(**settings):
+	from erpnext.erpnext_integrations.ecommerce_api.company_settings import save_company_settings
+
+	out = save_company_settings(settings=settings)
+	bm.clear_cache()
+	return out
+
+
+def _order_tags(so: str) -> str:
+	from erpnext.erpnext_integrations.ecommerce_api.api import _guest_preorder_tag_fieldname
+
+	return frappe.db.get_value("Sales Order", so, _guest_preorder_tag_fieldname() or "terms") or ""
+
+
+def _cleanup():
+	for name in frappe.get_all(
+		"ECommerce Floor Map", filters={"location_name": PROBE_LOCATION}, pluck="name", ignore_permissions=True
+	):
+		frappe.delete_doc("ECommerce Floor Map", name, ignore_permissions=True, force=True)
+	frappe.db.commit()
+
+
+def test_presets_round_trip_and_dirty():
+	r = _save(enabled_modules=bm.PRESETS["restaurant"], qr_menu_allow_order=0)
+	assert r["module_preset"] == "restaurant", r.get("module_preset")
+	assert r["qr_menu_allow_order"] is False
+	assert "armado" not in r["enabled_modules"] and "qr_menu" in r["enabled_modules"]
+	# Unknown ids stripped, comma strings accepted, garbage never 500s.
+	r = _save(enabled_modules='["pos","nope","crm"]')
+	assert r["enabled_modules"] == ["pos", "crm"], r["enabled_modules"]
+	r = _save(enabled_modules="pos,products")
+	assert r["enabled_modules"] == ["pos", "products"]
+	for dirty in (None, "null", "", {"x": 1}, 7):
+		r = _save(enabled_modules=dirty)
+		assert r["module_preset"] == "bazar", (dirty, r["module_preset"])
+	r = _save(enabled_modules=[])
+	assert r["enabled_modules"] == [] and r["module_preset"] == "custom"
+	r = _save(menu_kiosk_video_url="javascript:alert(1)")
+	assert r["menu_kiosk_video_url"] == ""
+
+
+def test_new_catalog_page_defaults_by_bazar_rule():
+	# Saved before a page existed → Store pages appear, Restaurant pages stay off.
+	section = {"enabled": ["pos", "crm"], "known": ["pos", "crm", "armado"]}
+	eff = bm.resolve_enabled(section)
+	assert "armado" not in eff, "known + unticked must stay off"
+	assert "receiving" in eff, "unknown Store page → Bazar default on"
+	assert "qr_menu" not in eff, "unknown Restaurant page → off"
+
+
+def test_other_settings_saves_keep_stored_module_shape():
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import (
+		_load_raw,
+		_normalize_bundle,
+		_save_raw,
+		get_shop_ui_settings,
+	)
+
+	_save(enabled_modules=None)
+	# Any other settings save re-persists the bundle — must stay "default", not freeze a list.
+	_save_raw(_normalize_bundle(_load_raw()))
+	stored = _load_raw().get("modules") or {}
+	assert "enabled" not in stored and "preset" not in stored, stored
+	_save(enabled_modules=bm.PRESETS["services"])
+	_save_raw(_normalize_bundle(_load_raw()))
+	stored = _load_raw().get("modules") or {}
+	assert stored.get("known") and "preset" not in stored, stored
+	assert get_shop_ui_settings()["settings"]["modules"]["preset"] == "services"
+	# Heal a blob already persisted in the public shape.
+	healed = bm.normalize_section({"enabled": list(bm.DEFAULT_ENABLED), "preset": "bazar"})
+	assert "enabled" not in healed
+
+
+def test_permissions_filtered_not_deleted():
+	_save(enabled_modules=bm.PRESETS["services"])
+	perms = ["ops.armado", "tables.lotes", "tables.products", "sales.see_all", "tables.orders.tag:caja", "log.sections"]
+	kept = bm.filter_permission_ids(perms)
+	assert "ops.armado" not in kept and "tables.lotes" not in kept and "log.sections" not in kept, kept
+	assert {"tables.products", "sales.see_all", "tables.orders.tag:caja"} <= set(kept), kept
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import list_app_permissions
+
+	cat = list_app_permissions()
+	ids = {p["id"] for p in cat["permissions"]}
+	assert "ops.armado" not in ids and "ops.armado" in cat["hidden_by_modules"]
+	assert "tools.settings" in ids and "ops.preventa" in ids
+	_save(enabled_modules=None)
+	cat = list_app_permissions()
+	assert "ops.armado" in {p["id"] for p in cat["permissions"]} and not cat["hidden_by_modules"]
+
+
+def _probe_floor():
+	from erpnext.erpnext_integrations.ecommerce_api.floor_map_api import save_floor_map
+
+	secs = [
+		{"id": "smk-t1", "name": "Mesa 1", "code": "M1", "x": 0, "y": 0, "width": 40, "height": 40, "color": "#111"},
+		{"id": "smk-t2", "name": "Mesa 2", "code": "M2", "x": 60, "y": 0, "width": 40, "height": 40, "color": "#111"},
+	]
+	res = save_floor_map(PROBE_LOCATION, "PB", json.dumps(secs), "[]", map_kind="restaurant")
+	stored = json.loads(frappe.db.get_value("ECommerce Floor Map", res["floor_id"], "sections_data"))
+	return res["floor_id"], stored
+
+
+def test_mesas_tokens_stable_and_scoped():
+	from erpnext.erpnext_integrations.ecommerce_api.floor_map_api import get_floors, save_floor_map
+
+	_save(enabled_modules=bm.PRESETS["restaurant"])
+	fid, stored = _probe_floor()
+	tokens = [s["qr_token"] for s in stored]
+	assert len(set(tokens)) == 2 and all(tokens)
+	# Rename + resave without tokens (editor never sends them) → same token.
+	save_floor_map(
+		PROBE_LOCATION,
+		"PB",
+		json.dumps([{"id": "smk-t1", "name": "Mesa Uno", "code": "M1", "x": 0, "y": 0, "width": 40, "height": 40, "color": "#111"}]),
+		"[]",
+		map_kind="restaurant",
+	)
+	again = json.loads(frappe.db.get_value("ECommerce Floor Map", fid, "sections_data"))
+	assert again[0]["qr_token"] == tokens[0]
+	assert fid not in {f["id"] for f in get_floors()["floors"]}, "mesas leaked into warehouse maps"
+	assert fid in {f["id"] for f in get_floors(kind="restaurant")["floors"]}
+
+
+def test_menu_context_order_toggle_and_table():
+	from erpnext.erpnext_integrations.ecommerce_api import menu_api
+
+	_save(enabled_modules=bm.PRESETS["restaurant"], qr_menu_allow_order=1)
+	fid, stored = _probe_floor()
+	tok = stored[0]["qr_token"]
+	ctx = menu_api.get_menu_context(m=tok)
+	assert ctx["enabled"] and ctx["allow_order"] and ctx["table"]["label"] == "Mesa 1", ctx
+	assert menu_api.get_menu_context(m="zz-bad")["table_token_invalid"] is True
+	assert menu_api.get_menu_context(m="null")["table_token_invalid"] is False
+	_save(qr_menu_allow_order=0)
+	assert menu_api.get_menu_context()["allow_order"] is False
+	_save(enabled_modules=bm.PRESETS["bazar"])
+	assert menu_api.get_menu_context(m=tok) == {"enabled": False}
+	assert menu_api.get_menu_board()["enabled"] is False
+
+
+def test_menu_board_and_print_source():
+	from erpnext.erpnext_integrations.ecommerce_api import menu_api
+	from erpnext.erpnext_integrations.ecommerce_api.print_templates_api import get_doctype_fields, get_print_data
+
+	_save(enabled_modules=bm.PRESETS["restaurant"])
+	board = menu_api.get_menu_board(limit="5")
+	assert board["enabled"] and len(board["items"]) <= 5
+	for it in board["items"]:
+		assert it["rate"] > 0 and it["item_code"]
+	assert menu_api.get_menu_board(limit="null")["enabled"]
+	f = get_doctype_fields("Menu")
+	assert f["childTableFieldname"] == "items" and any(c["fieldname"] == "price_display" for c in f["childTableFields"])
+	pd = get_print_data("Menu", "anything")
+	assert isinstance(pd["lineItems"], list) and "company_name" in pd["doc"]
+
+
+def test_pedidosya_webhook_creates_dedupes_and_guards():
+	from erpnext.erpnext_integrations.ecommerce_api import delivery_platforms_api as dp
+	from erpnext.erpnext_integrations.ecommerce_api import menu_api
+
+	saved = dp._load()
+	try:
+		_save(enabled_modules=bm.PRESETS["restaurant"])
+		dp.save_pedidosya_settings(client_id="cid", client_secret="sec", vendor_id="v1", enabled="true")
+		row = dp._pedidosya()
+		assert row["client_secret_enc"] != "sec", "secret must be encrypted at rest"
+		pub = dp.get_delivery_platforms()["channels"][0]["settings"]
+		assert pub["client_secret_set"] and "client_secret_enc" not in pub
+		key = row["webhook_token"]
+		items = menu_api.menu_items(limit=1)["items"]
+		code = items[0]["item_code"] if items else "NOPE"
+		payload = {
+			"orderId": PROBE_ORDER,
+			"token": "platform-token-field",
+			"products": [
+				{"integrationCode": code, "name": "Plato", "quantity": 2, "unitPrice": 10},
+				{"integrationCode": "NOT-A-SKU", "name": "Misterio", "quantity": 1, "comment": "sin sal"},
+			],
+			"customer": {"firstName": "Ana", "lastName": "Smoke", "mobilePhone": ""},
+		}
+		assert dp.pedidosya_webhook(key="wrong", **payload)["ok"] is False
+		frappe.local.response["http_status_code"] = 200
+		res = dp.pedidosya_webhook(key=key, **payload)
+		assert res["ok"] and res["preorder_name"], res
+		so = res["preorder_name"]
+		remarks = _order_tags(so)
+		assert "PedidosYa #" in remarks and "order_tag:pedidosya" in remarks, remarks
+		assert dp.pedidosya_webhook(key=key, **payload).get("duplicate") is True
+		assert dp.pedidosya_webhook(key=key, products="null")["ok"] is False  # no order id
+		frappe.delete_doc("Sales Order", so, ignore_permissions=True, force=True)
+		_save(enabled_modules=bm.PRESETS["bazar"])
+		assert dp.pedidosya_webhook(key=key, **payload)["reason"] == "disabled"
+	finally:
+		dp._save(saved)
+
+
+def test_guest_order_from_table_qr_stamps_mesa():
+	from erpnext.erpnext_integrations.ecommerce_api import menu_api
+	from erpnext.erpnext_integrations.ecommerce_api.api import create_guest_preorder
+
+	_save(enabled_modules=bm.PRESETS["restaurant"])
+	fid, stored = _probe_floor()
+	items = menu_api.menu_items(limit=1)["items"]
+	if not items:
+		return
+	res = create_guest_preorder(
+		items=[{"item_code": items[0]["item_code"], "qty": 1}],
+		guest_name="Smoke Mesa",
+		send_client_pin=0,
+		restaurant_table=stored[1]["qr_token"],
+	)
+	so = res["preorder_name"]
+	try:
+		assert (res.get("restaurant_table") or {}).get("label") == "Mesa 2", res.get("restaurant_table")
+		assert frappe.db.get_value("Sales Order", so, "custom_restaurant_table") == "Mesa 2"
+		assert "Mesa 2" in _order_tags(so)
+		# Stale token → order still created, no mesa.
+		res2 = create_guest_preorder(
+			items=[{"item_code": items[0]["item_code"], "qty": 1}],
+			guest_name="Smoke Mesa",
+			send_client_pin=0,
+			restaurant_table="stale",
+		)
+		assert not res2.get("restaurant_table")
+		frappe.delete_doc("Sales Order", res2["preorder_name"], ignore_permissions=True, force=True)
+	finally:
+		frappe.delete_doc("Sales Order", so, ignore_permissions=True, force=True)
+
+
+def run():
+	tests = [
+		test_presets_round_trip_and_dirty,
+		test_new_catalog_page_defaults_by_bazar_rule,
+		test_other_settings_saves_keep_stored_module_shape,
+		test_permissions_filtered_not_deleted,
+		test_mesas_tokens_stable_and_scoped,
+		test_menu_context_order_toggle_and_table,
+		test_menu_board_and_print_source,
+		test_pedidosya_webhook_creates_dedupes_and_guards,
+		test_guest_order_from_table_qr_stamps_mesa,
+	]
+	original = _modules_raw()
+	failed = []
+	try:
+		for fn in tests:
+			_cleanup()
+			try:
+				fn()
+				print(f"PASS  {fn.__name__}")
+			except Exception as e:
+				frappe.db.rollback()
+				failed.append((fn.__name__, repr(e)))
+				print(f"FAIL  {fn.__name__}: {e!r}")
+			finally:
+				_restore_modules(original)
+				_cleanup()
+	finally:
+		_restore_modules(original)
+		frappe.db.commit()
+	print(f"\n{len(tests) - len(failed)}/{len(tests)} passed")
+	return {
+		"passed": len(tests) - len(failed),
+		"failed": len(failed),
+		"failures": failed,
+		"total": len(tests),
+		"ok": cint(not failed),
+	}

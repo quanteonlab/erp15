@@ -27,7 +27,30 @@ _SOURCE_DOCTYPE_CHILD_TABLE = {
 	"Staff Cred.": None,
 	# Synthetic — armado de pedido / picking list bound from a Sales Order (+ floor map).
 	"Delivery Checklist": "items",
+	# Synthetic — restaurant carta (Empresa → Módulos → Diseñador de menú): one row per
+	# priced item from the menu price list (menu_api.menu_print_data).
+	"Menu": "items",
 }
+
+_MENU_FIELDS = [
+	{"fieldname": "company_name", "label": "Company Name", "fieldtype": "Data"},
+	{"fieldname": "company_logo", "label": "Company Logo", "fieldtype": "Attach Image"},
+	{"fieldname": "title", "label": "Title (Carta)", "fieldtype": "Data"},
+	{"fieldname": "subtitle", "label": "Subtitle", "fieldtype": "Data"},
+	{"fieldname": "date", "label": "Date", "fieldtype": "Data"},
+	{"fieldname": "price_list", "label": "Price List", "fieldtype": "Data"},
+]
+
+_MENU_CHILD_FIELDS = [
+	{"fieldname": "item_name", "label": "Item Name", "fieldtype": "Data"},
+	{"fieldname": "description", "label": "Description", "fieldtype": "Small Text"},
+	{"fieldname": "price_display", "label": "Price", "fieldtype": "Data"},
+	{"fieldname": "rate", "label": "Rate", "fieldtype": "Currency"},
+	{"fieldname": "item_group", "label": "Category", "fieldtype": "Data"},
+	{"fieldname": "group_heading", "label": "Category (first row only)", "fieldtype": "Data"},
+	{"fieldname": "item_code", "label": "Item Code", "fieldtype": "Data"},
+	{"fieldname": "image", "label": "Image", "fieldtype": "Attach Image"},
+]
 
 # Field list for the synthetic "Catalog Header" source doctype (see above).
 _CATALOG_HEADER_FIELDS = [
@@ -849,6 +872,7 @@ _SOURCE_DOCTYPE_SELECT_OPTIONS = "\n".join(
 		"Item",
 		"Catalog Header",
 		"Staff Cred.",
+		"Menu",
 	]
 )
 
@@ -1139,6 +1163,12 @@ def get_doctype_fields(source_doctype, paper_kind=None):
 		return {"fields": list(_CATALOG_HEADER_FIELDS), "childTableFieldname": None, "childTableFields": []}
 	if source_doctype == "Staff Cred.":
 		return {"fields": list(_STAFF_CRED_FIELDS), "childTableFieldname": None, "childTableFields": []}
+	if source_doctype == "Menu":
+		return {
+			"fields": list(_MENU_FIELDS),
+			"childTableFieldname": "items",
+			"childTableFields": list(_MENU_CHILD_FIELDS),
+		}
 	if source_doctype == "Delivery Checklist":
 		return {
 			"fields": list(_DELIVERY_CHECKLIST_FIELDS),
@@ -2176,6 +2206,12 @@ def _mat_ref_for_delivery_note(dn_name) -> str:
 def get_print_data(source_doctype, docname, warehouse=None, floor_id=None):
 	if source_doctype == "Staff Cred.":
 		return _staff_cred_print_data(docname)
+
+	if source_doctype == "Menu":
+		# docname is ignored (one carta per site); optional price list override.
+		from erpnext.erpnext_integrations.ecommerce_api.menu_api import menu_print_data
+
+		return menu_print_data()
 
 	if source_doctype == "Delivery Checklist":
 		return _delivery_checklist_print_data(docname, warehouse=warehouse, floor_id=floor_id)
@@ -5741,6 +5777,37 @@ _STARTER_TEMPLATES = [
 			{"id": "starter-sc-join-label", "kind": "text", "x": 28, "y": 34, "width": 14, "height": 5, "staticText": "Joined:", "fontSize": 7, "bold": True, "align": "left"},
 			{"id": "starter-sc-join", "kind": "field", "x": 42, "y": 34, "width": 41, "height": 5, "fieldPath": "date_of_joining", "label": "Date of Joining", "fontSize": 7, "align": "left"},
 			{"id": "starter-sc-barcode", "kind": "barcode", "x": 3, "y": 42, "width": 80, "height": 10, "fieldPath": "barcode"},
+		],
+	},
+	# ── Menu · carta simple (restaurant; Empresa → Módulos → Diseñador de menú) ──
+	{
+		"template_name": "Carta simple (A4)",
+		"source_doctype": "Menu",
+		"paper_kind": "A4",
+		"is_default": False,
+		"skip_locale_expand": True,
+		"margin_mm": [12, 12, 12, 12],
+		"elements": [
+			{"id": "starter-menu-company", "kind": "field", "x": 15, "y": 14, "width": 180, "height": 12, "fieldPath": "company_name", "label": "Company Name", "fontSize": 22, "bold": True, "align": "center", "textColor": "#111827"},
+			{"id": "starter-menu-title", "kind": "field", "x": 15, "y": 27, "width": 180, "height": 7, "fieldPath": "title", "label": "Title", "fontSize": 11, "align": "center", "textColor": "#6b7280"},
+			{"id": "starter-menu-rule", "kind": "shape", "x": 85, "y": 37, "width": 40, "height": 0.8, "shapeType": "rect", "color": "#111827", "filled": True, "bgColor": "#111827"},
+			{
+				"id": "starter-menu-items",
+				"kind": "line-items",
+				"x": 15,
+				"y": 44,
+				"width": 180,
+				"height": 240,
+				"childTableFieldname": "items",
+				"fontSize": 10,
+				"headerBg": "#ffffff",
+				"headerColor": "#6b7280",
+				"columns": [
+					{"fieldPath": "group_heading", "label": "", "width": 22},
+					{"fieldPath": "item_name", "label": "", "width": 50},
+					{"fieldPath": "price_display", "label": "", "width": 18},
+				],
+			},
 		],
 	},
 	# ── Catalog Card (retail / ABIN-style product card) ─────────────────

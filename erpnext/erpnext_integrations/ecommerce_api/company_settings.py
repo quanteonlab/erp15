@@ -214,9 +214,20 @@ def get_company_settings(company=None):
 		"transfer_alias": transfer.get("transferAlias") or "",
 		"transfer_info": transfer.get("transferInfo") or "",
 		"transfer_qr_payload": transfer.get("transferQrPayload") or "",
+		**_modules_state(),
 		"currencies": currencies or [],
 		"countries": countries or [],
 	}
+
+
+def _modules_state() -> dict:
+	from erpnext.erpnext_integrations.ecommerce_api.business_modules import public_state
+
+	try:
+		return public_state()
+	except Exception:
+		frappe.log_error(title="company_settings: modules state")
+		return {}
 
 
 def _clean_str(val, max_len: int = 140) -> str:
@@ -460,6 +471,23 @@ def save_company_settings(company=None, settings=None):
 		)
 
 		save_shop_ui_settings(locale_patch)
+
+	# Empresa → Módulos (pages / kiosks per business type). Dirty values never 500:
+	# null / "null" resets to the Bazar default, unknown ids are dropped.
+	modules_patch = {}
+	if "enabled_modules" in incoming:
+		modules_patch["enabled"] = incoming.get("enabled_modules")
+	if "qr_menu_allow_order" in incoming:
+		# normalize_section coerces "0" / "false" / null.
+		modules_patch["qrMenuAllowOrder"] = incoming.get("qr_menu_allow_order")
+	if "menu_kiosk_video_url" in incoming:
+		modules_patch["menuKioskVideoUrl"] = _clean_str(incoming.get("menu_kiosk_video_url"), 500)
+	if modules_patch:
+		from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import (
+			save_modules_section,
+		)
+
+		save_modules_section(modules_patch)
 
 	# Per-company transfer / alias defaults for cobro (copy + QR).
 	transfer_keys = ("transfer_alias", "transfer_info", "transfer_qr_payload")
