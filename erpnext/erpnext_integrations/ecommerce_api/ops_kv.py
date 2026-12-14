@@ -133,3 +133,44 @@ def idempotent_request(fn):
 	except AttributeError:
 		pass
 	return wrapper
+
+
+def serialize_by(arg_name: str):
+	"""Run calls that share the same client key (``arg_name``) one after the other.
+
+	On a bad connection the client gives up and retries while the first request is
+	still running here; both would pass an "already exists?" check and post twice.
+	Put it *under* ``@frappe.whitelist``. Short / missing keys are not serialized.
+	"""
+	import functools
+	import inspect
+	import zlib
+
+	def decorator(fn):
+		signature = inspect.signature(fn)
+		params = signature.parameters
+
+		@functools.wraps(fn)
+		def wrapper(*args, **kwargs):
+			from frappe.utils.synchronization import filelock
+
+			# Same filtering Frappe would have applied to the original function.
+			kwargs = {k: v for k, v in kwargs.items() if k in params}
+			key = signature.bind_partial(*args, **kwargs).arguments.get(arg_name)
+			key = str(key or "").strip()
+			if len(key) < 20:
+				return fn(*args, **kwargs)
+			# Fixed buckets: lock files are never deleted, so don't create one per sale.
+			bucket = zlib.crc32(key.encode()) % 64
+			with filelock(f"ops_{fn.__name__}_{bucket}", timeout=60):
+				# New transaction, so the checks see what the previous holder committed.
+				# Internal callers may be mid-transaction: never commit their writes.
+				if not frappe.db.transaction_writes:
+					frappe.db.commit()
+				return fn(*args, **kwargs)
+
+		# See idempotent_request: keep signature-based validation on the wrapper.
+		del wrapper.__wrapped__
+		return wrapper
+
+	return decorator

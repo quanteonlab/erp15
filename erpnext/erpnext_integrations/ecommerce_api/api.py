@@ -28,7 +28,7 @@ from frappe.utils import (
 )
 from erpnext.stock.get_item_details import get_item_details as get_item_details_base
 from erpnext.accounts.doctype.pricing_rule.pricing_rule import apply_pricing_rule
-from erpnext.erpnext_integrations.ecommerce_api.ops_kv import idempotent_request
+from erpnext.erpnext_integrations.ecommerce_api.ops_kv import idempotent_request, serialize_by
 from erpnext.erpnext_integrations.ecommerce_api.weight_policy import (
 	billable_qty as _weight_billable_qty,
 	is_weight_sell_uom as _is_weight_sell_uom,
@@ -16197,6 +16197,7 @@ def _submit_stock_entry_allowing_negative(stock_entry):
 
 
 @frappe.whitelist()
+@serialize_by("offline_order_uuid")
 def create_pos_sale(
 	offline_order_uuid,
 	receipt_number,
@@ -16908,7 +16909,41 @@ def _line_measured_kg(line):
 
 
 @frappe.whitelist(allow_guest=True)
+@serialize_by("session_id")
 def commit_receiving_session(
+	session_id,
+	reference,
+	supplier,
+	warehouse,
+	lines,
+	draft_items,
+	purchase_order=None,
+	create_purchase_order=None,
+	is_return=None,
+):
+	"""Commit a reception once per client ``session_id`` (safe to replay).
+
+	A client that lost the response retries with the same id and gets the first
+	result back (``already_exists: 1``) instead of receiving the stock twice.
+	"""
+	sid = cstr(session_id or "").strip()
+	return _commit_receiving_session(
+		session_id=session_id,
+		reference=reference,
+		supplier=supplier,
+		warehouse=warehouse,
+		lines=lines,
+		draft_items=draft_items,
+		purchase_order=purchase_order,
+		create_purchase_order=create_purchase_order,
+		is_return=is_return,
+		# Only real client uuids — not blanks or short hand-typed ids.
+		client_request_id=sid if len(sid) >= 20 else None,
+	)
+
+
+@idempotent_request
+def _commit_receiving_session(
 	session_id,
 	reference,
 	supplier,

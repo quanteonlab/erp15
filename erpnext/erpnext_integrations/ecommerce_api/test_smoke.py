@@ -846,6 +846,23 @@ def suite_5_7_receiving():
         assert frappe.db.exists("Stock Entry", se_name), \
             f"Stock Entry '{se_name}' does not exist in DB"
         _tag_record("Stock Entry", se_name)
+        # Bad connection: the client lost the response and sends the same session again.
+        replay = api.commit_receiving_session(
+            session_id=session_id,
+            reference=f"I014-RECV-{session_id[:8].upper()}",
+            supplier=payload.get("supplier") or "",
+            warehouse=payload["warehouse"],
+            lines=payload["lines"],
+            draft_items=payload.get("draft_items") or [],
+        )
+        assert replay.get("stock_entry_id") == se_name and replay.get("already_exists"), \
+            f"replayed reception received stock twice: {replay}"
+        entries = frappe.get_all(
+            "Stock Entry",
+            filters={"remarks": ("like", f"%{session_id}%"), "docstatus": 1},
+            ignore_permissions=True,
+        )
+        assert len(entries) == 1, f"expected 1 Stock Entry for the session, got {entries}"
 
     def check_lot_timeline_cumulative_petition():
         """i062: future compra (petition) stack must accumulate across days."""
@@ -4953,13 +4970,13 @@ def suite_5_12_modules_read():
         assert abs(flt(weighed.get("total_weight")) - 13.43) < 1e-9, weighed
         assert weighed.get("units_qty") == "4", weighed
         assert weighed.get("um_display") == "Kil", weighed
-        assert weighed.get("peso_display") == "13.43", weighed
+        assert weighed.get("peso_display") == "13.430", weighed
         # Remito Uni/Cantidad: never English WEIGHT — Spanish Peso; qty is number-only.
         assert weighed.get("uom") == "Peso", weighed
         assert "WEIGHT" not in cstr(weighed.get("qty_display") or "").upper(), weighed
         assert cstr(weighed.get("qty_display") or "") == "4", weighed
         assert pta._uom_print_label("WEIGHT") == "Peso"
-        assert pta._qty_display_for_print(1.5, "WEIGHT") == "1.5"
+        assert pta._qty_display_for_print(1.5, "WEIGHT") == "1.500"
         # Catalog WEIGHT without measured kg → blank (do not print unit count as kg).
         units_only = pta._enrich_print_line_item(
             {"item_code": "SMOKE-WT", "qty": 4, "uom": "WEIGHT", "total_weight": 0, "amount": 1}
@@ -5000,7 +5017,7 @@ def suite_5_12_modules_read():
         )
         assert abs(flt(mass.get("weight")) - 2.04) < 1e-9, mass
         assert mass.get("um_display") == "Kil", mass
-        assert mass.get("peso_display") == "2.04", mass
+        assert mass.get("peso_display") == "2.040", mass
         assert mass.get("units_qty") == "20", mass
         # Nos / Uni lines: Peso is '-', UM is Uni (never NOS).
         nos = pta._enrich_print_line_item(

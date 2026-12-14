@@ -281,8 +281,25 @@ def _line_needs_measured_weight(row: dict, so_it=None) -> bool:
 	return False
 
 
+def _format_print_decimals(value, places: int = 3) -> str:
+	"""Print a number. Integers stay bare; any fraction shows at least 3 decimals.
+
+	13 → ``13``, 2.5 → ``2.500``, 1.038 → ``1.038``.
+	"""
+	try:
+		n = float(value)
+	except (TypeError, ValueError):
+		return ""
+	if n != n or n in (float("inf"), float("-inf")):
+		return ""
+	n = round(n, max(places, 3))
+	if abs(n - round(n)) < 1e-9:
+		return str(int(round(n)))
+	return f"{n:.3f}"
+
+
 def _format_units_qty(raw) -> str:
-	"""Whole packs as integers; keep decimals when needed."""
+	"""Whole packs as integers; fractional packs keep 3 decimals."""
 	if raw in (None, ""):
 		return ""
 	try:
@@ -291,22 +308,14 @@ def _format_units_qty(raw) -> str:
 		return ""
 	if not (v > 0) or not (v < 1e9):
 		return ""
-	if abs(v - round(v)) < 1e-6:
-		return str(int(round(v)))
-	return f"{v:.3f}".rstrip("0").rstrip(".")
+	return _format_print_decimals(v)
 
 
 def _qty_display_for_print(qty, uom=None) -> str:
 	"""Cantidad cell: number only — Uni/Peso column carries the label (never ``2 Unidad``)."""
 	if qty is None:
 		return ""
-	try:
-		n = float(qty)
-	except (TypeError, ValueError):
-		return ""
-	if abs(n - round(n)) < 1e-6:
-		return str(int(round(n)))
-	return f"{n:.2f}".rstrip("0").rstrip(".")
+	return _format_print_decimals(qty)
 
 
 def _round_print_number(value, places: int):
@@ -329,11 +338,11 @@ def _round_print_number(value, places: int):
 
 
 def _format_kg_text(value) -> str:
-	"""Short kg text: 10, 2.5, 1.038. Empty when the value is not a positive number."""
+	"""Kg text: 10, 2.500, 1.038. Empty when the value is not a positive number."""
 	tw = _positive_float(value)
 	if tw is None:
 		return ""
-	return f"{tw:.3f}".rstrip("0").rstrip(".")
+	return _format_print_decimals(tw)
 
 
 def _format_peso_display(total_w, *, tx_uom) -> str:
