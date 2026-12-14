@@ -75,7 +75,7 @@ def ensure_client_access_custom_fields():
 		{
 			"fieldname": "custom_client_login_email",
 			"fieldtype": "Data",
-			"label": "Client Login Email",
+			"label": "Client Portal User",
 			"insert_after": "custom_client_phone_e164",
 			"read_only": 1,
 		},
@@ -678,6 +678,26 @@ def _normalize_login_email(value) -> str:
 	return cstr(value or "").strip().lower()
 
 
+def _normalize_login_id(value) -> str:
+	"""Normalize an email or username used as a client portal login handle."""
+	return cstr(value or "").strip().lower()
+
+
+def _validate_login_id(value) -> str:
+	"""Validate and normalize a portal user: email or arbitrary username."""
+	login_id = _normalize_login_id(value)
+	if not login_id:
+		return ""
+	if len(login_id) > 190:
+		frappe.throw(_("Portal user is too long"), frappe.ValidationError)
+	if re.search(r"[\r\n\t\x00-\x1f\x7f]", login_id):
+		frappe.throw(_("Portal user contains invalid characters"), frappe.ValidationError)
+	if "@" in login_id:
+		if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", login_id):
+			frappe.throw(_("Enter a valid email or username"), frappe.ValidationError)
+	return login_id
+
+
 def _hash_client_password(password: str, salt: bytes | None = None) -> str:
 	"""Store as pbkdf2_sha256$rounds$salt_hex$dk_hex (never plaintext)."""
 	raw = cstr(password or "")
@@ -913,6 +933,20 @@ def _login_email_taken(email: str, customer=None, lead=None) -> bool:
 	return True
 
 
+def _login_id_taken(login_id: str, customer=None, lead=None) -> bool:
+	login_id = _normalize_login_id(login_id)
+	if not login_id:
+		return False
+	doctype, name = _find_party_by_login_id(login_id)
+	if not name:
+		return False
+	if doctype == "Customer" and customer and name == customer:
+		return False
+	if doctype == "Lead" and lead and name == lead:
+		return False
+	return True
+
+
 @frappe.whitelist(allow_guest=True)
 def resolve_client_access_password(email=None, password=None):
 	"""Resolve portal identity by email **or username** + password.
@@ -922,7 +956,7 @@ def resolve_client_access_password(email=None, password=None):
 	returns the existing PIN so IndexedDB sessions keep working.
 	"""
 	ensure_client_access_custom_fields()
-	login_id = cstr(email or "").strip()
+	login_id = _validate_login_id(email)
 	password = cstr(password or "")
 	if not login_id or not password:
 		return {"ok": False, "reason": "invalid", "kind": None}
@@ -1025,18 +1059,16 @@ def set_client_access_password(
 	if not name:
 		frappe.throw(_("No client account found"), frappe.ValidationError)
 
-	login_email = _normalize_login_email(email)
-	if login_email and "@" not in login_email:
-		frappe.throw(_("Enter a valid email"), frappe.ValidationError)
+	login_email = _validate_login_id(email)
 
 	if cint(clear):
 		updates = {"custom_client_password_hash": None}
 		if login_email:
-			if _login_email_taken(login_email, customer=customer, lead=lead):
-				frappe.throw(_("That email is already used by another account"), frappe.ValidationError)
+			if _login_id_taken(login_email, customer=customer, lead=lead):
+				frappe.throw(_("That username or email is already used by another account"), frappe.ValidationError)
 			updates["custom_client_login_email"] = login_email
 		frappe.db.set_value(doctype, name, updates, update_modified=True)
-		if login_email and doctype == "Customer" and frappe.db.has_column("Customer", "email_id"):
+		if login_email and "@" in login_email and doctype == "Customer" and frappe.db.has_column("Customer", "email_id"):
 			# Keep contact email in sync when clearing password but setting login email.
 			if not frappe.db.get_value("Customer", name, "email_id"):
 				frappe.db.set_value("Customer", name, "email_id", login_email, update_modified=False)
@@ -1059,16 +1091,17 @@ def set_client_access_password(
 			frappe.ValidationError,
 		)
 	if not login_email:
-		# Prefer existing login email, else Customer/Lead email_id.
-		login_email = _normalize_login_email(
+		# Prefer the existing login username/email, else Customer/Lead email_id.
+		login_email = _normalize_login_id(
 			frappe.db.get_value(doctype, name, "custom_client_login_email")
 		)
 		if not login_email:
 			login_email = _normalize_login_email(frappe.db.get_value(doctype, name, "email_id"))
-	if not login_email or "@" not in login_email:
-		frappe.throw(_("Email is required to set a password"), frappe.ValidationError)
-	if _login_email_taken(login_email, customer=customer, lead=lead):
-		frappe.throw(_("That email is already used by another account"), frappe.ValidationError)
+	if not login_email:
+		frappe.throw(_("Portal User is required to set a password"), frappe.ValidationError)
+	login_email = _validate_login_id(login_email)
+	if _login_id_taken(login_email, customer=customer, lead=lead):
+		frappe.throw(_("That username or email is already used by another account"), frappe.ValidationError)
 
 	pw_hash = _hash_client_password(password)
 	frappe.db.set_value(
@@ -1419,7 +1452,7 @@ def _account_payload(auth: dict) -> dict:
 		out.update(
 			{
 				"customer_name": cstr(row.get("customer_name") or ""),
-				# Portal "Email" = Email portal (login email), not a blank email_id.
+				# Portal user may be an email or username, not necessarily email_id.
 				"email": login_email or cstr(row.get("email_id") or ""),
 				"mobile_no": cstr(row.get("mobile_no") or ""),
 				"client_phone_e164": cstr(
@@ -1993,16 +2026,14 @@ def set_client_access_password_staff(
 	doctype = "Customer" if customer else "Lead"
 	name = customer or lead
 
-	login_email = _normalize_login_email(email)
-	if login_email and "@" not in login_email:
-		frappe.throw(_("Enter a valid email"), frappe.ValidationError)
+	login_email = _validate_login_id(email)
 
 	if cint(clear):
 		updates = {"custom_client_password_hash": None}
 		if login_email:
-			if _login_email_taken(login_email, customer=customer, lead=lead):
+			if _login_id_taken(login_email, customer=customer, lead=lead):
 				frappe.throw(
-					_("That email is already used by another account"), frappe.ValidationError
+					_("That username or email is already used by another account"), frappe.ValidationError
 				)
 			updates["custom_client_login_email"] = login_email
 		frappe.db.set_value(doctype, name, updates, update_modified=True)
@@ -2033,15 +2064,16 @@ def set_client_access_password_staff(
 		)
 
 	if not login_email:
-		login_email = _normalize_login_email(
+		login_email = _normalize_login_id(
 			frappe.db.get_value(doctype, name, "custom_client_login_email")
 		)
 		if not login_email:
 			login_email = _normalize_login_email(frappe.db.get_value(doctype, name, "email_id"))
-	if not login_email or "@" not in login_email:
-		frappe.throw(_("Email is required to set a password"), frappe.ValidationError)
-	if _login_email_taken(login_email, customer=customer, lead=lead):
-		frappe.throw(_("That email is already used by another account"), frappe.ValidationError)
+	if not login_email:
+		frappe.throw(_("Portal User is required to set a password"), frappe.ValidationError)
+	login_email = _validate_login_id(login_email)
+	if _login_id_taken(login_email, customer=customer, lead=lead):
+		frappe.throw(_("That username or email is already used by another account"), frappe.ValidationError)
 
 	pw_hash = _hash_client_password(chosen)
 	frappe.db.set_value(

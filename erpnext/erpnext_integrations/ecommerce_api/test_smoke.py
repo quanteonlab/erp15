@@ -3480,6 +3480,18 @@ def suite_5_11_pos_session():
             assert good.get("ok") is True, good
             assert cstr(good.get("pin") or "").strip() == pin, good
             assert good.get("customer") == cust_name, good
+
+            username = f"smoke-user-{frappe.generate_hash(length=6).lower()}"
+            set_user = caa.set_client_access_password(
+                phone=phone,
+                pin=pin,
+                email=username,
+                password=password,
+            )
+            assert set_user.get("ok") and set_user.get("login_email") == username, set_user
+            good_user = caa.resolve_client_access_password(email=username, password=password)
+            assert good_user.get("ok") is True, good_user
+            assert cstr(good_user.get("pin") or "").strip() == pin, good_user
         finally:
             if cust_name and frappe.db.exists("Customer", cust_name):
                 frappe.delete_doc("Customer", cust_name, ignore_permissions=True, force=True)
