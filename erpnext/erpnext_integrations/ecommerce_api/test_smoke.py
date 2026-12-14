@@ -4969,8 +4969,8 @@ def suite_5_12_modules_read():
         assert units_only.get("units_qty") == "4", units_only
         assert units_only.get("uom") == "Peso", units_only
         assert cstr(units_only.get("qty_display") or "") == "4", units_only
-        # Peso promedio × qty must not print as a weighed Peso unless the shop
-        # setting says the client already declared the kg.
+        # Peso promedio × qty must not print as a weighed Peso (no "~10") unless
+        # the shop setting says the client already declared the kg.
         estimated = pta._enrich_print_line_item(
             {
                 "item_code": "SMOKE-WT",
@@ -4984,9 +4984,10 @@ def suite_5_12_modules_read():
         if pta._order_print_client_knows_weight():
             assert abs(flt(estimated.get("weight")) - 10) < 1e-6, estimated
         else:
-            assert str(estimated.get("weight")) == "~10", estimated
+            assert estimated.get("weight") in ("", None, 0, "0"), estimated
             assert estimated.get("total_weight") in ("", None, 0), estimated
-            assert estimated.get("peso_display") == "~10", estimated
+            assert estimated.get("peso_display") == "-", estimated
+            assert "~" not in str(estimated.get("peso_display") or ""), estimated
         # Real mass UOM: qty is the weight; Unid from weight_per_unit when known.
         mass = pta._enrich_print_line_item(
             {
@@ -7862,6 +7863,12 @@ def suite_5_15_creation_review():
             assert out.get("review_reason") == cr.REASON_CLIENT_PORTAL, out
             assert frappe.db.get_value("Sales Order", so_name, cr.FIELDNAME) == cr.STATUS_PENDING
             assert frappe.db.get_value("Sales Order", so_name, "customer") == cust_name
+            detail_portal = api.get_guest_preorder(so_name)
+            assert detail_portal.get("review_reason") == cr.REASON_CLIENT_PORTAL, detail_portal
+            # Must not stamp assigned salesman as review_actor (banner said “creado por admin”).
+            assert cstr(detail_portal.get("review_actor") or "").strip().lower() == "cliente", (
+                detail_portal
+            )
 
             frappe.set_user(staff_a)
             listed_a = api.list_creation_reviews(kind="order", status="Pending", limit=200)

@@ -10459,7 +10459,7 @@ def _apply_item_changes(so, items, additional_discount_amount):
 		# Measured pack weight (gondolas → kg after scale). Keep qty as units.
 		# Never invent total_weight from peso promedio × qty (that is estimate-only).
 		# Do not rewrite weight_per_unit from the scale reading — that field is the
-		# catalog promedio used for the "~" hint.
+		# catalog promedio, not a measured kg.
 		if "total_weight" in override and override.get("total_weight") is not None:
 			row.total_weight = flt(override.get("total_weight"))
 		elif "weight_per_unit" in override and override.get("weight_per_unit") is not None:
@@ -16272,6 +16272,11 @@ def create_pos_sale(
 	# ── Idempotency check ────────────────────────────────────────────────────
 	# We store offline_order_uuid in the `remarks` field so we can look it up
 	# without requiring a schema migration.
+	# Empty / null / "null" UUID must never LIKE-match unrelated invoices.
+	uuid = cstr(offline_order_uuid or "").strip()
+	if not uuid or uuid.lower() in ("null", "undefined", "none"):
+		frappe.throw(_("offline_order_uuid is required"), frappe.ValidationError)
+	offline_order_uuid = uuid
 	existing = frappe.db.get_value(
 		"Sales Invoice",
 		{"remarks": ("like", f"%offline_order_uuid:{offline_order_uuid}%"), "docstatus": 1},

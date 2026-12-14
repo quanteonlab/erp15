@@ -378,8 +378,9 @@ def _line_units_requested(row: dict, *, line_wpu: float, total_w) -> str:
 def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) -> dict:
 	"""Add weight fields; optionally blank amount for unweighed weight-based lines.
 
-	Remito ``Peso`` maps to ``weight`` and must show measured/estimated line kg
-	(same as Pedidos PESO), never mayorista unit count.
+	Remito ``Peso`` maps to ``weight`` and must show measured line kg
+	(same as Pedidos PESO), never mayorista unit count and never a catalog
+	estimate (``~3.05``). Unweighed lines stay blank / ``-``.
 
 	``blank_unknown_weight_amount``: True for armado/picking sheets; False for
 	Delivery Note / Sales Invoice remitos that must show Importe.
@@ -411,8 +412,8 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 			existing_tw = _positive_float(out.get("actual_weight"))
 
 	tx_uom = out.get("uom") or stock_uom or line_wuom
-	# Catalog promedio is an estimate. Print it with "~" unless the shop setting
-	# says the client already declared that kg (then it is the real Peso).
+	# Catalog promedio × qty is not a weighed Peso. Print it only when the shop
+	# setting says the client already declared that kg. Otherwise leave Peso blank.
 	client_knows_weight = _order_print_client_knows_weight()
 	estimate_w = None
 	if (
@@ -440,8 +441,6 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 
 	if total_w not in (None, 0):
 		out["weight"] = total_w
-	elif estimate_w and not client_knows_weight:
-		out["weight"] = f"~{_format_kg_text(estimate_w)}"
 	else:
 		out["weight"] = ""
 	out["weight_uom"] = line_wuom or (stock_uom if weight_based else "") or ""
@@ -464,8 +463,6 @@ def _enrich_print_line_item(row, *, blank_unknown_weight_amount: bool = True) ->
 		out["confirm_uni"] = uom_label
 	out["units_qty"] = _line_units_requested(out, line_wpu=line_wpu, total_w=total_w)
 	out["peso_display"] = _format_peso_display(total_w, tx_uom=tx_uom)
-	if isinstance(out.get("weight"), str) and str(out.get("weight")).startswith("~"):
-		out["peso_display"] = out["weight"]
 	# Refresh qty_display without appending WEIGHT.
 	if out.get("qty") is not None:
 		out["qty_display"] = _qty_display_for_print(out.get("qty"), tx_uom)

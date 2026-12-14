@@ -268,7 +268,9 @@ def mark_client_portal_order_for_review(name: str, customer: str | None = None) 
 	"""Park a PIN-client catalog Orden in Revisar (even if the API session is Administrator).
 
 	Yellow Pedidos badge + Revisar queue — same chrome as seller suggestions.
-	``review_actor`` is the assigned salesman when one exists.
+	``review_actor`` is always ``cliente`` (the shopper placed the order). Visibility
+	for Confirm/Reject still uses assigned salesman / review-admin scope — do not
+	stamp the salesman here or the banner says “creado por admin”.
 	"""
 	name = cstr(name or "").strip()
 	if not name:
@@ -279,19 +281,10 @@ def mark_client_portal_order_for_review(name: str, customer: str | None = None) 
 	if not frappe.db.exists("Sales Order", name):
 		return False
 	frappe.db.set_value("Sales Order", name, FIELDNAME, STATUS_PENDING, update_modified=False)
-	cust = cstr(customer or frappe.db.get_value("Sales Order", name, "customer") or "").strip()
-	actor = ""
-	if cust:
-		try:
-			from erpnext.erpnext_integrations.ecommerce_api.employee_api import customer_salesmen
-
-			users = [cstr(u).strip() for u in (customer_salesmen(cust) or []) if cstr(u).strip()]
-			if users:
-				actor = users[0]
-		except Exception:
-			actor = ""
-	if not actor:
-		actor = "cliente"
+	# Prefer explicit customer; Confirm/list scope still uses SO.customer + salesmen.
+	if not cstr(customer or "").strip():
+		customer = frappe.db.get_value("Sales Order", name, "customer")
+	actor = "cliente"
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.api import (
 			_guest_preorder_tag_fieldname,

@@ -8,7 +8,7 @@ import secrets
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, now_datetime, nowdate, nowtime
+from frappe.utils import cint, cstr, flt, now_datetime, nowdate, nowtime
 
 from erpnext.erpnext_integrations.ecommerce_api.cash_register_api import (
 	_items_for_invoices,
@@ -220,8 +220,12 @@ def _append_audit(doc, event: str, extra: dict | None = None) -> None:
 
 
 def _is_cash_mop(name: str | None) -> bool:
+	"""True only for a single cash Mode of Payment — not composite labels like ``Cash + Card``."""
 	s = (name or "").strip().lower()
-	return any(h in s for h in CASH_MOP_HINTS)
+	if not s or "+" in s or " + " in f" {s} ":
+		return False
+	# Exact / prefix match so "Cash" and "Cash ARS" count; "Cash + Card" already rejected.
+	return any(s == h or s.startswith(f"{h} ") or s.endswith(f" {h}") for h in CASH_MOP_HINTS)
 
 
 def _sale_cash_in_and_change(sale: dict) -> tuple[float, float]:
@@ -935,7 +939,7 @@ def amend_pos_sale(invoice_name, action="cancel", pin=None, note=None, items=Non
 		trace["warehouse"] = ses.warehouse
 		trace["opening_cash"] = flt(ses.opening_cash)
 
-	# Capture original qtys before cancel (for return side-effects).
+	# Capture original qtys + real PE splits before cancel (for return / recreate).
 	orig_before = frappe.get_all(
 		"Sales Invoice Item",
 		filters={"parent": invoice_name},
@@ -943,6 +947,8 @@ def amend_pos_sale(invoice_name, action="cancel", pin=None, note=None, items=Non
 		ignore_permissions=True,
 	)
 	old_qty_by = {r.item_code: flt(r.qty) for r in orig_before}
+	prior_pays = _payments_for_invoices([invoice_name]).get(invoice_name) or []
+	old_grand = abs(flt(inv.grand_total))
 
 	_cancel_invoice_and_payments(invoice_name)
 
@@ -974,6 +980,24 @@ def amend_pos_sale(invoice_name, action="cancel", pin=None, note=None, items=Non
 					}
 				)
 			total = sum(flt(p["amount"]) for p in payload)
+			# Rebuild split payments from real PE rows — never the composite label
+			# ("Cash + Card"), which _submit_pos_payments would collapse to Cash.
+			rebuild_pays = []
+			for p in prior_pays:
+				mop = cstr(p.get("mode_of_payment") or "").strip()
+				amt = flt(p.get("amount") or 0)
+				if not mop or amt <= 0:
+					continue
+				if old_grand > 0 and abs(total - old_grand) > 0.0001:
+					amt = round(amt * (total / old_grand), 2)
+				rebuild_pays.append({"method": mop, "amount": amt})
+			if not rebuild_pays:
+				label = cstr(meta.get("payments_label") or "").strip()
+				# Single MoP only — composite labels are not Modes of Payment.
+				if label and "+" not in label:
+					rebuild_pays = [{"method": label, "amount": total}]
+				else:
+					rebuild_pays = [{"method": "Cash", "amount": total}]
 			uuid = f"amend-{invoice_name}-{secrets.token_hex(4)}"
 			receipt = f"{meta.get('receipt') or invoice_name}-REV"
 			recreated = create_pos_sale(
@@ -981,12 +1005,14 @@ def amend_pos_sale(invoice_name, action="cancel", pin=None, note=None, items=Non
 				receipt_number=receipt,
 				items=payload,
 				total_amount=total,
-				payment_method=meta.get("payments_label") or "Cash",
+				payment_method=rebuild_pays[0]["method"] if len(rebuild_pays) == 1 else "Cash",
+				payments=rebuild_pays,
 				cashier_id=cashier,
 				device_id=meta.get("device"),
 				branch_id=meta.get("branch"),
 				sale_mode=meta.get("sale_mode") or "WHITE",
 				pos_session_id=session_id,
+				cash_received=flt(meta.get("cash_received") or 0) or None,
 			)
 
 	if action == "return_items":

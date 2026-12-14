@@ -215,6 +215,34 @@
       "source": "seed"
     },
     {
+      "id": "create_pos_sale_empty_uuid_safe",
+      "source": "regression",
+      "bug": "create_pos_sale with null/empty offline_order_uuid must not LIKE-match unrelated invoices as already_exists",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_pos_sale",
+      "args": {
+        "offline_order_uuid": null,
+        "receipt_number": "EDGE-NO-UUID",
+        "items": [{"item_code": "x", "qty": 1, "rate": 1}],
+        "total_amount": 1,
+        "payment_method": "Cash"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "create_pos_sale_blank_uuid_safe",
+      "source": "regression",
+      "bug": "create_pos_sale with \"\" / \"null\" offline_order_uuid must be controlled ValidationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_pos_sale",
+      "args": {
+        "offline_order_uuid": "null",
+        "receipt_number": "EDGE-NULL-UUID",
+        "items": [{"item_code": "x", "qty": 1, "rate": 1}],
+        "total_amount": 1,
+        "payment_method": "Cash"
+      },
+      "expect": "fail"
+    },
+    {
       "id": "create_pos_sale_null_is_return",
       "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_pos_sale",
       "args": {

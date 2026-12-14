@@ -4859,7 +4859,12 @@ def start_pos_cash_session(pos_profile, cashier_user=None, opening_cash=0, pin=N
 
 
 @frappe.whitelist()
-def ensure_pos_cash_session(pos_profile=None, cashier_user=None, pin=None, opening_cash=0):
+def ensure_pos_cash_session(pos_profile=None, cashier_user=None, pin=None, opening_cash=None):
+    """``opening_cash=None`` → server uses settings.default_opening_cash (not 0).
+
+    Frappe fills missing whitelist args from the Python default. Defaulting to
+    ``0`` forced every autostart session to open with $0 cash in drawer.
+    """
     from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
         ensure_pos_cash_session as _impl,
     )
