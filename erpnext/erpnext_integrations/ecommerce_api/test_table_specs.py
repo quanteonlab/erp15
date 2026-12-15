@@ -59,6 +59,12 @@ def t_describe():
 	_refused(lambda: get_table("nope"), "unknown table")
 
 
+def _any_warehouse() -> str:
+	wh = frappe.db.get_value("Warehouse", {"is_group": 0, "disabled": 0}, "name")
+	assert wh, "no warehouse on this site"
+	return wh
+
+
 def _any_item() -> str:
 	code = frappe.db.get_value("Item", {"disabled": 0, "has_variants": 0, "is_stock_item": 1}, "name")
 	assert code, "no stock item on this site"
@@ -202,6 +208,53 @@ def t_coupon_and_delivery():
 		frappe.db.commit()
 
 
+def t_review_fixes_values_and_context():
+	"""Bug review 2026-12-15: values / context the engine used to accept."""
+	t = get_table("rentability")
+	code = _any_item()
+	for bad in ("nan", "inf", "-inf"):
+		_refused(lambda bad=bad: t.plan(code, {"cost": bad}, {}), "not a number")
+	_refused(lambda: t.plan(code, {"title": "x"}, {"warehouse": "NO-SUCH-WH-XYZ"}), "warehouse")
+	_refused(lambda: t.plan(code, {"title": "x"}, {"price_list": "NO-SUCH-PL-XYZ"}), "price list")
+	_refused(lambda: t.plan(code, {"title": "x", " title": "y"}, {}), "twice")
+	p = get_table("promotions")
+	_make_rule()
+	try:
+		key = f"rule:{FIX_RULE}"
+		_refused(lambda: p.plan(key, {"valid_upto": "2026-13-45"}, {}), "real date")
+		_refused(lambda: p.plan(key, {"value": 150}, {}), "100")
+		_refused(lambda: p.plan(key, {"valid_from": "2026-12-31", "valid_upto": "2026-01-01"}, {}), "after")
+		_refused(lambda: p.plan(key, {"targets": "NO-SUCH-ITEM-XYZ"}, {}), "not found")
+		_refused(lambda: p.plan(key, {"apply": "Brand"}, {}), "same edit")
+		assert p.plan(key, {"apply": "Transaction"}, {})["changes"]["apply"] == "Transaction"
+	finally:
+		frappe.delete_doc("Pricing Rule", FIX_RULE, ignore_permissions=True, force=1)
+		frappe.db.commit()
+
+
+def t_review_fixes_rentability_atomic():
+	"""A failing step of a row save rolls the whole row back (was: title kept, price lost)."""
+	from erpnext.erpnext_integrations.ecommerce_api import product_manager
+
+	t = get_table("rentability")
+	code = _any_item()
+	pl = next(c["id"] for c in t.all_columns({}) if c["id"].startswith("pl:"))
+	before = frappe.db.get_value("Item", code, "item_name")
+	real = product_manager._save_product_row_impl
+
+	def flaky(item_code, changes, **kw):
+		if "list_price" in changes:
+			frappe.throw("simulated price failure", frappe.ValidationError)
+		return real(item_code, changes, **kw)
+
+	product_manager._save_product_row_impl = flaky
+	try:
+		_refused(lambda: t.edit_row(code, {"title": f"{before} ·ATOMIC", pl: 123}, {}), "simulated")
+	finally:
+		product_manager._save_product_row_impl = real
+	assert frappe.db.get_value("Item", code, "item_name") == before, "title must roll back with the failed price"
+
+
 def t_mcp_gateway():
 	"""MCP tools on the same engine: matrix locks, preview_id enforcement, apply."""
 	from erpnext.erpnext_integrations.ecommerce_api import mcp_api
@@ -225,7 +278,7 @@ def t_mcp_gateway():
 		assert any(r["row_key"] == f"rule:{FIX_RULE}" for r in rows), rows
 
 		code = _any_item()
-		res = mcp_api.mcp_table_edit("x", "rentability", [{"row_key": code, "changes": {"stock": 3}}], {"warehouse": "x"})
+		res = mcp_api.mcp_table_edit("x", "rentability", [{"row_key": code, "changes": {"stock": 3}}], {"warehouse": _any_warehouse()})
 		assert res["issues"] and "view-only" in res["issues"][0]["error"].lower(), res
 
 		edits = [{"row_key": f"rule:{FIX_RULE}", "changes": {"title": "Via MCP"}}]
@@ -261,6 +314,8 @@ def run():
 	_check("promotions/rule: edits keep fields the grid doesn't show", t_rule_edits_keep_unshown_fields)
 	_check("promotions/coupon + delivery: kind-specific columns and locks", t_coupon_and_delivery)
 	_check("mcp: matrix locks, preview_id enforced, apply", t_mcp_gateway)
+	_check("review: NaN / fake dates / bad context / % > 100 / unknown targets refused", t_review_fixes_values_and_context)
+	_check("review: rentability row save is one transaction", t_review_fixes_rentability_atomic)
 	failed = [r for r in _results if not r[1]]
 	print(f"\n{len(_results) - len(failed)}/{len(_results)} passed")
 	if failed:

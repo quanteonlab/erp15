@@ -21,23 +21,45 @@ _RO_COMPUTED = {
 }
 
 
+def _memo(key: str, fn):
+	"""Per-request cache: the spec reads these once per column / row otherwise."""
+	store = getattr(frappe.local, "_table_spec_memo", None)
+	if store is None:
+		store = {}
+		frappe.local._table_spec_memo = store
+	if key not in store:
+		store[key] = fn()
+	return store[key]
+
+
 def _price_lists() -> list[str]:
-	return frappe.get_all(
-		"Price List",
-		filters={"selling": 1},  # same set get_pm_context gives the page
-		pluck="name",
-		order_by="name asc",
-		ignore_permissions=True,
+	return _memo(
+		"rent_price_lists",
+		lambda: frappe.get_all(
+			"Price List",
+			filters={"selling": 1},  # same set get_pm_context gives the page
+			pluck="name",
+			order_by="name asc",
+			ignore_permissions=True,
+		),
 	)
 
 
 def _tax_catalog() -> list[dict]:
 	from erpnext.erpnext_integrations.ecommerce_api.tax_api import list_taxes
 
-	try:
-		return list_taxes().get("taxes") or []
-	except Exception:
-		return []
+	def load():
+		try:
+			return list_taxes().get("taxes") or []
+		except Exception:
+			return []
+
+	return _memo("rent_tax_catalog", load)
+
+
+def _forget_memo() -> None:
+	"""After a save: prices / brands / taxes may have changed."""
+	frappe.local._table_spec_memo = None
 
 
 class RentabilityTable(BaseTable):
@@ -243,6 +265,17 @@ class RentabilityTable(BaseTable):
 			return [{"value": t["title"], "label": t["title"]} for t in _tax_catalog() if t.get("kind") != "other"]
 		return []
 
+	def check_context(self, ctx: dict) -> None:
+		wh = ctx.get("warehouse")
+		if wh and not frappe.db.exists("Warehouse", wh):
+			frappe.throw(_("Warehouse {0} not found").format(wh), frappe.ValidationError)
+		pl = ctx.get("price_list")
+		if pl and pl not in _price_lists():
+			frappe.throw(
+				_("{0} is not a selling price list ({1})").format(pl, ", ".join(_price_lists())),
+				frappe.ValidationError,
+			)
+
 	# ---- rows -------------------------------------------------------------
 	def _price_list(self, ctx: dict) -> str:
 		from erpnext.erpnext_integrations.ecommerce_api.product_manager import _default_price_list
@@ -335,7 +368,6 @@ class RentabilityTable(BaseTable):
 
 	# ---- save -------------------------------------------------------------
 	def save(self, row: dict, changes: dict, ctx: dict) -> dict:
-		from erpnext.erpnext_integrations.ecommerce_api.extra_fields import save_extra_row
 		from erpnext.erpnext_integrations.ecommerce_api.product_manager import _save_product_row_impl
 
 		code = row["client_sku"]
@@ -357,12 +389,24 @@ class RentabilityTable(BaseTable):
 			kinds = {t["title"]: t.get("kind") for t in _tax_catalog()}
 			others = [n for n in (row.get("tax_names") or []) if kinds.get(n) == "other"]
 			product["taxes"] = [*others, changes["tax"]] if changes["tax"] else others
-		if product:
-			_save_product_row_impl(code, product, price_list=pl, warehouse=wh)
+		# One transaction for the whole row edit: a failing price list must not leave
+		# the title / cost half-saved (each impl call commits by default).
+		try:
+			if product:
+				_save_product_row_impl(code, product, price_list=pl, commit=False, warehouse=wh)
+			for col_id, value in changes.items():
+				if col_id.startswith("pl:"):
+					_save_product_row_impl(code, {"list_price": value}, price_list=col_id[3:], commit=False, warehouse=wh)
+			self._save_extras(code, changes, ctx)
+		except Exception:
+			frappe.db.rollback()
+			raise
+		frappe.db.commit()
+		_forget_memo()
+		return self.load_row(code, ctx)
 
-		for col_id, value in changes.items():
-			if col_id.startswith("pl:"):
-				_save_product_row_impl(code, {"list_price": value}, price_list=col_id[3:], warehouse=wh)
+	def _save_extras(self, code: str, changes: dict, ctx: dict) -> None:
+		from erpnext.erpnext_integrations.ecommerce_api.extra_fields import save_extra_row
 
 		extras = {}
 		for col_id, value in changes.items():
@@ -377,9 +421,6 @@ class RentabilityTable(BaseTable):
 				extras[col_id[6:]] = value
 		if extras:
 			save_extra_row(EXTRA_SCOPE, code, extras)
-			frappe.db.commit()
-
-		return self.load_row(code, ctx)
 
 
 TABLE = RentabilityTable()

@@ -25,7 +25,7 @@ import time
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt
+from frappe.utils import cint, cstr, flt
 
 from erpnext.erpnext_integrations.ecommerce_api.item_pricing import effective_item_price, effective_item_rates
 
@@ -3003,7 +3003,8 @@ def mcp_list_table_rows(mcp_token=None, table=None, search=None, limit=20, conte
 		frappe.local._mcp_ctx = ctx
 		t, _matrix_unused = _table_for_mcp(table, write=False)
 		tctx = parse_context(context)
-		n = max(1, min(int(flt(limit) or 20), MAX_TABLE_ROWS))
+		n = max(1, min(cint(limit) or 20, MAX_TABLE_ROWS))
+		t.check_context(tctx)
 		rows = t.list_rows(tctx, cstr(search).strip(), n)
 		return _sanitize_output(_json_safe({"table": t.id, "rows": [t.cells(r, tctx, "en") for r in rows]}))
 
@@ -3024,6 +3025,16 @@ def _table_edits_arg(edits) -> list[dict]:
 			frappe.throw(_("Each edit needs row_key and changes: {column: value}"))
 		out.append({"row_key": cstr(e["row_key"]).strip(), "changes": e["changes"]})
 	return out
+
+
+def _mcp_table_plan(t, matrix: dict, edit: dict, tctx: dict) -> dict:
+	"""Spec plan for one row + the key's matrix edit right on every changed column."""
+	plan = t.plan(edit["row_key"], edit["changes"], tctx)
+	for d in plan["diff"]:
+		lock = _mcp_column_lock(matrix, t.doctype_for(t.column(d["column"], tctx), plan["facts"]))
+		if lock:
+			frappe.throw(lock, frappe.PermissionError)
+	return plan
 
 
 @frappe.whitelist()
@@ -3047,11 +3058,7 @@ def mcp_table_edit(mcp_token=None, table=None, edits=None, context=None, confirm
 			preview, issues = [], []
 			for e in rows:
 				try:
-					plan = t.plan(e["row_key"], e["changes"], tctx)
-					for d in plan["diff"]:
-						lock = _mcp_column_lock(matrix, t.doctype_for(t.column(d["column"], tctx), plan["facts"]))
-						if lock:
-							frappe.throw(lock, frappe.PermissionError)
+					plan = _mcp_table_plan(t, matrix, e, tctx)
 					preview.append({"row_key": plan["row_key"], "changes": plan["diff"]})
 				except Exception as ex:
 					if not isinstance(ex, (frappe.ValidationError, frappe.PermissionError, frappe.DoesNotExistError)):
@@ -3080,6 +3087,8 @@ def mcp_table_edit(mcp_token=None, table=None, edits=None, context=None, confirm
 		results = []
 		for e in rows:
 			try:
+				# Matrix may have changed since the preview: check the columns again.
+				_mcp_table_plan(t, matrix, e, tctx)
 				out = t.edit_row(e["row_key"], e["changes"], tctx)
 				results.append({"row_key": e["row_key"], "ok": True, "applied": out["applied"], "changes": out["diff"]})
 			except Exception as ex:

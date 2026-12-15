@@ -30,11 +30,12 @@ Predicates: ``{"fact": f, "eq": v}``, ``{"fact": f, "in": [...]}``,
 
 from __future__ import annotations
 
+import math
 import re
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt
+from frappe.utils import cstr, flt, getdate
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MAX_ROW_CHANGES = 20
@@ -137,6 +138,14 @@ class BaseTable:
 	def cell_value(self, row: dict, col_id: str, ctx: dict):
 		return None
 
+	def validate(self, row: dict, changes: dict, facts: dict, ctx: dict) -> None:
+		"""Cross-column / domain checks on the normalized ``changes`` (raise ValidationError).
+
+		Runs in ``plan``, so a preview (MCP, dry_run) reports what the save would refuse."""
+
+	def check_context(self, ctx: dict) -> None:
+		"""Reject context values that name records that don't exist."""
+
 	def save(self, row: dict, changes: dict, ctx: dict) -> dict:
 		"""Write normalized ``changes`` ({col: value}) in one domain save; return the reloaded row."""
 		raise NotImplementedError
@@ -222,12 +231,20 @@ class BaseTable:
 				n = float(text.replace(",", "."))
 			except ValueError:
 				frappe.throw(_("{0}: {1} is not a number").format(label, text), frappe.ValidationError)
+			if not math.isfinite(n):
+				frappe.throw(_("{0}: {1} is not a number").format(label, text), frappe.ValidationError)
 			if col.get("min") is not None and n < flt(col["min"]):
 				frappe.throw(_("{0} cannot be below {1}").format(label, col["min"]), frappe.ValidationError)
 			return n
 		if ctype == "date":
-			if text and not DATE_RE.match(text[:10]):
+			if not text:
+				return ""
+			if not DATE_RE.match(text[:10]):
 				frappe.throw(_("{0}: use YYYY-MM-DD").format(label), frappe.ValidationError)
+			try:
+				getdate(text[:10])
+			except Exception:
+				frappe.throw(_("{0}: {1} is not a real date (YYYY-MM-DD)").format(label, text[:10]), frappe.ValidationError)
 			return text[:10]
 		if ctype == "select":
 			opts = self.col_options(col, facts, ctx) or []
@@ -261,12 +278,15 @@ class BaseTable:
 		key = cstr(row_key).strip()
 		if not key:
 			frappe.throw(_("row_key is required"), frappe.ValidationError)
+		self.check_context(ctx)
 		row = self.load_row(key, ctx)
 		facts = self.facts(row, ctx)
 		normalized: dict = {}
 		diff: list[dict] = []
 		for col_id, raw in changes.items():
 			col = self.column(col_id, ctx)
+			if col["id"] in normalized:
+				frappe.throw(_("Column {0} is given twice").format(col["id"]), frappe.ValidationError)
 			reason = self.lock_reason(col, facts)
 			if reason:
 				frappe.throw(
@@ -285,6 +305,7 @@ class BaseTable:
 					"changed": _differs(before, value),
 				}
 			)
+		self.validate(row, normalized, facts, ctx)
 		return {"row_key": key, "row": row, "facts": facts, "changes": normalized, "diff": diff}
 
 	def edit_row(self, row_key, changes, ctx: dict, *, dry_run: bool = False) -> dict:

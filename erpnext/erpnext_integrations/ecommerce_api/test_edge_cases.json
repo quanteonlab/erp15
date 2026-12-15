@@ -11793,6 +11793,45 @@
         "context": null
       },
       "expect": "ok"
+    },
+    {
+      "id": "table_cell_edit_numeric_key_column",
+      "source": "regression",
+      "bug": "row_key / column sent as numbers crashed with AttributeError (.strip on int); now a controlled refusal",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.table_cell_edit",
+      "args": {
+        "table": "rentability",
+        "row_key": 12345,
+        "column": 7,
+        "value": "1",
+        "dry_run": 1
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "get_table_row_numeric_key",
+      "source": "regression",
+      "bug": "get_table_row with an int row_key crashed (.strip on int)",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.get_table_row",
+      "args": {
+        "table": "rentability",
+        "row_key": 12345
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "get_table_rows_unknown_warehouse",
+      "source": "regression",
+      "bug": "context warehouse was not checked; a typo reached the stock save",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.get_table_rows",
+      "args": {
+        "table": "rentability",
+        "limit": 1,
+        "context": {
+          "warehouse": "NO-SUCH-WH-XYZ"
+        }
+      },
+      "expect": "fail"
     }
   ]
 }

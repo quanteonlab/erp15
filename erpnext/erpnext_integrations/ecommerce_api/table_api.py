@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import frappe
 from frappe import _
-from frappe.utils import cint
+from frappe.utils import cint, cstr
 
 from erpnext.erpnext_integrations.ecommerce_api.table_specs import get_table, parse_context, table_ids
 
@@ -50,6 +50,7 @@ def get_table_rows(table=None, search=None, limit=50, context=None):
 	t = get_table(table)
 	gate(t, write=False)
 	ctx = parse_context(context)
+	t.check_context(ctx)
 	limit = max(1, min(cint(limit) or 50, MAX_ROWS))
 	rows = t.list_rows(ctx, (search or "").strip(), limit)
 	return {"table": t.id, "rows": [t.cells(r, ctx) for r in rows]}
@@ -60,9 +61,11 @@ def get_table_row(table=None, row_key=None, context=None):
 	t = get_table(table)
 	gate(t, write=False)
 	ctx = parse_context(context)
-	if not (row_key or "").strip():
+	key = cstr(row_key).strip()
+	if not key:
 		frappe.throw(_("row_key is required"), frappe.ValidationError)
-	return t.cells(t.load_row(row_key.strip(), ctx), ctx)
+	t.check_context(ctx)
+	return t.cells(t.load_row(key, ctx), ctx)
 
 
 @frappe.whitelist(allow_guest=True)
@@ -76,6 +79,7 @@ def table_row_edit(table=None, row_key=None, changes=None, context=None, dry_run
 @frappe.whitelist(allow_guest=True)
 def table_cell_edit(table=None, row_key=None, column=None, value=None, context=None, dry_run=0):
 	"""One grid cell: the grid's save path for spec tables."""
-	if not (column or "").strip():
+	col = cstr(column).strip()
+	if not col:
 		frappe.throw(_("column is required"), frappe.ValidationError)
-	return table_row_edit(table, row_key, {column.strip(): value}, context, dry_run)
+	return table_row_edit(table, row_key, {col: value}, context, dry_run)

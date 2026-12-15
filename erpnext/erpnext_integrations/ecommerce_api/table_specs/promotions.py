@@ -341,6 +341,67 @@ class PromotionsTable(BaseTable):
 			return _day(doc.get(col_id))
 		return None
 
+	# ---- checks (run in plan: a preview reports what the save would refuse) ----
+	def _rule_target_key(self, apply_on) -> str | None:
+		return {"Item Code": "applicable_items", "Item Group": "applicable_groups", "Brand": "applicable_brands"}.get(apply_on)
+
+	def validate(self, row: dict, changes: dict, facts: dict, ctx: dict) -> None:
+		kind, doc = row["kind"], row["doc"]
+
+		def after(col):
+			return changes[col] if col in changes else self.cell_value(row, col, ctx)
+
+		vf, vu = after("valid_from"), after("valid_upto")
+		if vf and vu and cstr(vf) > cstr(vu):
+			frappe.throw(_("From ({0}) is after Until ({1})").format(vf, vu), frappe.ValidationError)
+
+		if "value" in changes and changes["value"] is not None:
+			v = flt(changes["value"])
+			percent = (kind == "rule" and (doc.get("rate_or_discount") or "Discount Percentage") == "Discount Percentage") or (
+				kind == "coupon" and doc.get("kind") == "percent"
+			) or (kind == "delivery" and doc.get("kind") == "percent_off")
+			if percent and v > 100:
+				frappe.throw(_("A percentage cannot exceed 100 (got {0})").format(v), frappe.ValidationError)
+			if kind in ("coupon", "delivery") and v <= 0 and not (kind == "delivery" and after("apply") == "free_over"):
+				frappe.throw(_("Value must be greater than 0"), frappe.ValidationError)
+			if kind == "bundle" and v <= 0:
+				frappe.throw(_("Combo price must be greater than 0"), frappe.ValidationError)
+
+		if kind == "delivery" and "apply" in changes and changes["apply"] == "percent_off":
+			if flt(after("value")) > 100:
+				frappe.throw(_("A percentage cannot exceed 100 (got {0})").format(after("value")), frappe.ValidationError)
+
+		if kind == "rule" and ("targets" in changes or "apply" in changes):
+			apply_on = after("apply")
+			if "targets" in changes:
+				tokens = [t.strip() for t in cstr(changes["targets"]).split(",") if t.strip()]
+			else:
+				# apply changed alone: the old targets were for the old apply_on.
+				tokens = [] if apply_on == "Transaction" else None
+				if tokens is None:
+					frappe.throw(
+						_("Changing Applies to needs the new Targets in the same edit (the old ones were for {0}) — or change it in the detail panel").format(
+							doc.get("apply_on")
+						),
+						frappe.ValidationError,
+					)
+			if tokens and any(t.upper() in _ALL_MARKERS for t in tokens):
+				return
+			key = self._rule_target_key(apply_on)
+			if not key:
+				if tokens:
+					frappe.throw(
+						_("This rule applies to the whole order: set Applies to (Item Code / Item Group / Brand) in the same edit to target specific products"),
+						frappe.ValidationError,
+					)
+				return
+			if not tokens:
+				frappe.throw(_("Targets: add at least one {0}, or * for the whole order").format(apply_on), frappe.ValidationError)
+			doctype = {"applicable_items": "Item", "applicable_groups": "Item Group", "applicable_brands": "Brand"}[key]
+			missing = [t for t in tokens if not frappe.db.exists(doctype, t)]
+			if missing:
+				frappe.throw(_("Targets: {0} not found: {1}").format(doctype, ", ".join(missing[:10])), frappe.ValidationError)
+
 	def client_row(self, row: dict) -> dict:
 		return {"kind": row["kind"], "name": row["name"], "doc": row["doc"]}
 
