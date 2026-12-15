@@ -17259,6 +17259,13 @@ def _commit_receiving_session(
 	if not resolved_lines:
 		frappe.throw("No valid lines to receive")
 
+	# Receiving is what turns stock control on: new draft items are created with
+	# is_stock_item=0, and a Material Receipt rejects them ("… is not a stock Item").
+	from erpnext.erpnext_integrations.ecommerce_api.product_manager import _ensure_item_tracks_stock
+
+	for row in resolved_lines:
+		_ensure_item_tracks_stock(row["item_code"])
+
 	# Compra from this recepción when nothing is linked.
 	# Returns are registered as-is (no OC). Older callers omit the flag → still auto-create.
 	po_created = False

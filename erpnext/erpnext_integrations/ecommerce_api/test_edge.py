@@ -130,7 +130,39 @@ def _call(method: str, args: dict):
 	return fn(**(args or {}))
 
 
+# Doctypes a case may clean up after itself. Kept narrow: these are fixtures the
+# kit creates, never business documents.
+_CLEANUP_DOCTYPES = {"Pricing Rule"}
+
+
+def _cleanup_case(case: dict) -> None:
+	"""Delete what a write case created: `"cleanup": [{"doctype": …, "filters": {…}}]`.
+
+	Without it, every edge run left e.g. one more active 10 % Transaction Pricing Rule
+	on the site, which then discounted every later cart (and broke the smoke kit)."""
+	for spec in case.get("cleanup") or []:
+		doctype = cstr((spec or {}).get("doctype"))
+		filters = (spec or {}).get("filters")
+		if doctype not in _CLEANUP_DOCTYPES or not isinstance(filters, dict) or not filters:
+			print(f"  {_SKIP}  cleanup ignored for {case.get('id')}: {spec!r}")
+			continue
+		try:
+			for name in frappe.get_all(doctype, filters=filters, pluck="name", ignore_permissions=True):
+				frappe.delete_doc(doctype, name, ignore_permissions=True, force=True)
+			frappe.db.commit()
+		except Exception as exc:
+			frappe.db.rollback()
+			print(f"  {_SKIP}  cleanup failed for {case.get('id')}: {type(exc).__name__}: {exc}")
+
+
 def _run_one(case: dict) -> None:
+	try:
+		_run_one_inner(case)
+	finally:
+		_cleanup_case(case)
+
+
+def _run_one_inner(case: dict) -> None:
 	case_id = case.get("id") or "unnamed"
 	method = case.get("method")
 	raw_expect = case.get("expect")

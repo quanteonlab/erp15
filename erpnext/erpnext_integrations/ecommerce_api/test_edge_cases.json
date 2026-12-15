@@ -544,6 +544,39 @@
       "expect": "error"
     },
     {
+      "id": "get_order_print_bundles_empty",
+      "source": "regression",
+      "bug": "bulk print with no orders must be a controlled error, not IndexError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.print_templates_api.get_order_print_bundles",
+      "args": {
+        "sales_orders": null
+      },
+      "expect": "error"
+    },
+    {
+      "id": "get_order_print_bundles_dirty_list",
+      "source": "regression",
+      "bug": "bulk print with junk names / 'undefined' floor must report per-order errors, not crash the batch",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.print_templates_api.get_order_print_bundles",
+      "args": {
+        "sales_orders": "[\"__missing__\", \"\", null, 42]",
+        "warehouse": "undefined",
+        "floor_id": "null",
+        "source_doctype": "Delivery Note"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "get_order_print_bundles_not_list",
+      "source": "regression",
+      "bug": "bulk print with a non-list payload must be a controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.print_templates_api.get_order_print_bundles",
+      "args": {
+        "sales_orders": "{\"a\": 1}"
+      },
+      "expect": "error"
+    },
+    {
       "id": "delivery_checklist_fields_ok",
       "source": "regression",
       "bug": "Delivery Checklist is synthetic — get_doctype_fields must not call get_meta",
@@ -5039,7 +5072,15 @@
           "applicable_items": []
         }
       },
-      "expect": "ok"
+      "expect": "ok",
+      "cleanup": [
+        {
+          "doctype": "Pricing Rule",
+          "filters": {
+            "title": "Edge pay methods null"
+          }
+        }
+      ]
     },
     {
       "id": "update_preorder_payment_null_name",

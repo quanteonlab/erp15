@@ -4555,6 +4555,9 @@ def _ensure_trip_published_for_driving(trip):
 				frappe.db.set_value("Delivery Trip", name, "status", "In Transit")
 				frappe.db.commit()
 				trip.status = "In Transit"
+				# set_value bumps `modified`; keep the returned doc in step or the
+				# caller's trip.save() fails with TimestampMismatchError.
+				trip.modified = frappe.db.get_value("Delivery Trip", name, "modified")
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "_ensure_trip_published_for_driving")
 

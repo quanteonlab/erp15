@@ -49,7 +49,18 @@ def _fx():
 		"trip_any": g("Delivery Trip", {}, "name", order_by="modified desc"),
 		"driver": g("Driver", {}, "name"),
 		"vehicle": g("Vehicle", {}, "name"),
-		"customer": g("Customer", {"disabled": 0, "name": ["not like", "EDGE%"]}, "name"),
+		# Not the shared walk-in buckets (Consumidor Final / Uncategorized): those are
+		# read-only by design, so an edit refused there is not a requirement gap.
+		"customer": g(
+			"Customer",
+			{
+				"disabled": 0,
+				"name": ["not in", ["Consumidor Final", "Uncategorized"]],
+				"customer_name": ["not like", "EDGE%"],
+			},
+			"name",
+			order_by="modified desc",
+		),
 		"supplier": g("Supplier", {"name": ["!=", "Uncategorized"]}, "name"),
 		"po_sub": (
 			frappe.db.sql(
@@ -69,7 +80,20 @@ def _fx():
 			or [[None]]
 		)[0][0],
 		"pe_pay": g("Payment Entry", {"docstatus": 1, "payment_type": "Pay"}, "name", order_by="modified desc"),
-		"lead": g("Lead", {"status": ["not in", ["Converted"]]}, "name", order_by="modified desc"),
+		# Convert needs the lead's map address (conversion checklist), which the
+		# Preventa card collects before the button is enabled.
+		"lead": g(
+			"Lead",
+			{
+				"status": ["not in", ["Converted"]],
+				"custom_address_line1": ["is", "set"],
+				"city": ["is", "set"],
+			},
+			"name",
+			order_by="modified desc",
+		)
+		if frappe.db.has_column("Lead", "custom_address_line1")
+		else g("Lead", {"status": ["not in", ["Converted"]]}, "name", order_by="modified desc"),
 		"employee": g("Employee", {"status": "Active"}, "name"),
 		"pricing_rule": g("Pricing Rule", {}, "name"),
 		"bundle": g("Product Bundle", {}, "name"),
@@ -177,6 +201,11 @@ def _driver_user_for_trip(trip_name):
 	return user or None
 
 
+def _is_setting_off(exc) -> bool:
+	msg = str(exc).lower()
+	return type(exc).__name__ == "ValidationError" and "disabled in" in msg and "settings" in msg
+
+
 def _classify(exc) -> str:
 	name = type(exc).__name__
 	msg = str(exc)
@@ -223,6 +252,10 @@ def run(verbose=0):
 				fn(**kwargs)
 				results.append((label, "OK", ""))
 			except Exception as exc:  # noqa: BLE001 — classify everything
+				if _is_setting_off(exc):
+					# Feature turned off in tenant settings: a deliberate refusal, not a gap.
+					results.append((label, "SKIP", f"disabled by settings: {str(exc).strip()[:120]}"))
+					continue
 				detail = str(exc).strip().splitlines()[0][:220] if str(exc).strip() else type(exc).__name__
 				if cint_verbose(verbose):
 					detail += "\n" + traceback.format_exc()[-900:]

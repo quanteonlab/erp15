@@ -70,17 +70,36 @@ def _uid():
 
 # ── Test data helpers ─────────────────────────────────────────────────────────
 
+def _random_phone(prefix: str = "+54911") -> str:
+    """Fresh 8-digit AR mobile per run. Fixed test numbers collide with customers /
+    portal accounts left by earlier runs (phone match turns ambiguous, PIN is "existing")."""
+    import random
+
+    return prefix + "".join(random.choices("0123456789", k=8))
+
+
 def _get_test_item():
-    """Return a suitable active stock item for sale tests."""
+    """Return a suitable active stock item for sale tests.
+
+    Unit-priced only: a weight-sold line has no amount until it is weighed, so a
+    WEIGHT item makes every order total 0. Skip SMOKE-* items left behind by an
+    interrupted catalog-import check (mostly WEIGHT) for the same reason.
+    """
+    from erpnext.erpnext_integrations.ecommerce_api.weight_policy import is_weight_sell_uom
+
     items = frappe.get_all(
         "Item",
-        filters={"disabled": 0, "is_stock_item": 1},
+        filters={"disabled": 0, "is_stock_item": 1, "item_code": ["not like", "SMOKE-%"]},
         fields=["item_code", "item_name", "stock_uom"],
-        limit=1,
+        order_by="creation asc",
+        limit=200,
     )
+    for item in items:
+        if not is_weight_sell_uom(item.stock_uom):
+            return item
     if not items:
         raise RuntimeError("No active stock items found. Run seed scripts first.")
-    return items[0]
+    raise RuntimeError("No unit-priced (non-weight) stock item found. Run seed scripts first.")
 
 
 def _get_defaults():
@@ -870,6 +889,17 @@ def suite_5_7_receiving():
 
         if not frappe.db.exists("Item", "LOT-DEMO-SHORT"):
             return  # optional demo seed; skip when absent
+        # The demo seed dates its compras relative to the seed day; once they are
+        # all past due there is no future petition to stack — nothing to check.
+        future_po = frappe.db.sql(
+            """select 1 from `tabPurchase Order Item` poi
+            join `tabPurchase Order` po on po.name = poi.parent
+            where poi.item_code = 'LOT-DEMO-SHORT' and po.docstatus = 1
+              and poi.schedule_date >= %s and poi.received_qty < poi.qty limit 1""",
+            (nowdate(),),
+        )
+        if not future_po:
+            return
         res = lots_api.get_item_lot_timeline(
             item_code="LOT-DEMO-SHORT", grain="day", include_forecast=1
         )
@@ -1029,7 +1059,7 @@ def suite_5_9_master_data():
 
     def check_consulta_phone_match():
         """Non-empty phone on a known Customer auto-links the consulta (empty phones never match)."""
-        phone = "5491100112233"
+        phone = _random_phone("54911")
         cust = None
         so_name = None
         try:
@@ -1635,8 +1665,16 @@ def suite_5_9_master_data():
             )
             assert not flt(db_tw or 0), db_tw
         finally:
+            # Orden submits the SO: cancel before delete (cleanup must not mask the check).
             if so_name and frappe.db.exists("Sales Order", so_name):
-                frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+                try:
+                    if cint(frappe.db.get_value("Sales Order", so_name, "docstatus")) == 1:
+                        so = frappe.get_doc("Sales Order", so_name)
+                        so.flags.ignore_permissions = True
+                        so.cancel()
+                    frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+                except Exception:
+                    pass
             frappe.db.commit()
 
     def check_weight_line_importe_zero_until_measured():
@@ -1748,11 +1786,7 @@ def suite_5_9_master_data():
         PIN must resolve immediately (Lead stamped in-request, not only via side effects).
         """
         so_name = None
-        phone = f"+54911{frappe.generate_hash(length=8)}"
-        # Keep E.164-ish length; digits only after country.
-        phone = "+54911" + "".join(ch for ch in frappe.generate_hash(length=8) if ch.isdigit())[:8]
-        if len(phone) < 12:
-            phone = "+5491188001122"
+        phone = _random_phone()
         item_code = frappe.db.get_value(
             "Item",
             {"disabled": 0, "is_stock_item": 1, "name": ["like", "POSNET%"]},
@@ -1794,9 +1828,7 @@ def suite_5_9_master_data():
         Consulta still creates; client_access flags existing_account without pin.
         """
         so1 = so2 = None
-        phone = "+54911" + "".join(ch for ch in frappe.generate_hash(length=8) if ch.isdigit())[:8]
-        if len(phone) < 12:
-            phone = "+5491188003344"
+        phone = _random_phone()
         item_code = frappe.db.get_value(
             "Item",
             {"disabled": 0, "is_stock_item": 1, "name": ["like", "POSNET%"]},
@@ -2123,7 +2155,7 @@ def suite_5_9_master_data():
             get_tags_list,
         )
 
-        so_name = None
+        so_name = completed_so = None
         item_code = frappe.db.get_value(
             "Item",
             {"disabled": 0, "is_stock_item": 1},
@@ -2143,7 +2175,22 @@ def suite_5_9_master_data():
             # Orden/Preparado → Completado is allowed (skip Delivery).
             done = api.set_guest_preorder_status(so_name, "Completado")
             assert api._pipeline_base_status(done.get("display_status")) == "Completado", done
-            # Back to Preparado for Delivery MAT checks.
+            # Completado is final: stepping back must be refused.
+            try:
+                api.set_guest_preorder_status(so_name, "Preparado")
+                raise AssertionError("Completado must not go back to Preparado")
+            except frappe.ValidationError as e:
+                assert "Completado" in str(e), e
+            # Fresh order for the Delivery MAT checks.
+            completed_so = so_name
+            out = api.create_guest_preorder(
+                items=[{"item_code": item_code, "qty": 1, "rate": 18}],
+                guest_notes="smoke delivery mat gate",
+                guest_name="Smoke Delivery Gate",
+                guest_address="Quintino Bocayuca 141",
+            )
+            so_name = out.get("preorder_name") or out.get("name")
+            api.set_guest_preorder_status(so_name, "Orden")
             api.set_guest_preorder_status(so_name, "Preparado")
             # Manual Delivery without MAT must fail controlled.
             blocked = False
@@ -2228,13 +2275,15 @@ def suite_5_9_master_data():
                 assert cint(frappe.db.get_value("Sales Order", so_name, "docstatus")) == 2
                 so_name = None
         finally:
-            if so_name and frappe.db.exists("Sales Order", so_name):
+            for name in (completed_so, so_name):
+                if not name or not frappe.db.exists("Sales Order", name):
+                    continue
                 try:
-                    api.cancel_guest_preorder(so_name)
+                    api.cancel_guest_preorder(name)
                 except Exception:
                     pass
                 try:
-                    frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+                    frappe.delete_doc("Sales Order", name, ignore_permissions=True, force=True)
                 except Exception:
                     pass
             frappe.db.commit()
@@ -2246,6 +2295,8 @@ def suite_5_9_master_data():
         so_name = None
         try:
             api.ensure_guest_preorder_fulfillment_fields()
+            # Armado lists Orden-stage orders only (never Consulta drafts), so the
+            # staff «viene a retirar» order is created as Orden.
             out = api.create_guest_preorder(
                 items=[],
                 guest_notes="smoke staff pickup window",
@@ -2254,6 +2305,7 @@ def suite_5_9_master_data():
                 pickup_window_start="14:30",
                 pickup_eta=None,
                 delivery_date=None,
+                initial_status="Orden",
             )
             so_name = out.get("preorder_name") or out.get("name")
             assert so_name, out
@@ -2293,6 +2345,10 @@ def suite_5_9_master_data():
             assert threw, "pickup without window must fail"
         finally:
             if so_name and frappe.db.exists("Sales Order", so_name):
+                try:
+                    api.cancel_guest_preorder(so_name)
+                except Exception:
+                    pass
                 try:
                     frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
                 except Exception:
@@ -4636,6 +4692,10 @@ def suite_5_12_modules_read():
         conv = frappe.new_doc("Lead")
         conv.lead_name = "Smoke Convert Lead"
         conv.lead_owner = frappe.session.user
+        # Default conversion checklist requires a map address (delivery clients).
+        if frappe.db.has_column("Lead", "custom_address_line1"):
+            conv.custom_address_line1 = "Av. Smoke 123"
+        conv.city = "CABA"
         conv.flags.ignore_permissions = True
         conv.insert(ignore_permissions=True)
         frappe.db.commit()
@@ -4988,6 +5048,30 @@ def suite_5_12_modules_read():
         assert "WEIGHT" not in cstr(weighed.get("qty_display") or "").upper(), weighed
         assert cstr(weighed.get("qty_display") or "") == "4", weighed
         assert pta._uom_print_label("WEIGHT") == "Peso"
+
+        import json
+
+        # Bulk print: one batch call == the single-order bundles; a missing order is
+        # reported in errors without breaking the others.
+        so_names = [
+            r.name
+            for r in frappe.get_all(
+                "Sales Order",
+                filters={"docstatus": ["<", 2]},
+                fields=["name"],
+                order_by="modified desc",
+                limit_page_length=3,
+                ignore_permissions=True,
+            )
+        ]
+        if so_names:
+            batch = pta.get_order_print_bundles(so_names + ["SMOKE-NO-SUCH-SO"])
+            assert set(batch["bundles"]) == set(so_names), batch.get("errors")
+            assert list(batch["errors"]) == ["SMOKE-NO-SUCH-SO"], batch["errors"]
+            single = pta.get_order_print_bundle(so_names[0])
+            assert json.dumps(batch["bundles"][so_names[0]], sort_keys=True, default=str) == json.dumps(
+                single, sort_keys=True, default=str
+            ), "batch bundle differs from get_order_print_bundle"
         assert pta._qty_display_for_print(1.5, "WEIGHT") == "1.500"
         # Catalog WEIGHT without measured kg → blank (do not print unit count as kg).
         units_only = pta._enrich_print_line_item(
@@ -6126,10 +6210,30 @@ def suite_5_12_modules_read():
             )
             if name:
                 frappe.delete_doc("Item Price", name, ignore_permissions=True, force=1)
-        if frappe.db.exists("Item", sku):
-            frappe.delete_doc("Item", sku, ignore_permissions=True, force=1)
-        if frappe.db.exists("Brand", "SmokeBrand"):
-            frappe.delete_doc("Brand", "SmokeBrand", ignore_permissions=True, force=1)
+        # Every SKU this check imported (they all carry SmokeBrand), then the brand —
+        # only once nothing links to it. Force-deleting it under live items left
+        # dangling links: later checks that touched those items failed with
+        # "Brand SmokeBrand not found".
+        for code in (sku, sku_force, sku_promo, sku_caja, sku_pack_tot):
+            if not frappe.db.exists("Item", code):
+                continue
+            for rule in frappe.get_all(
+                "Pricing Rule", filters={"name": f"AT-{code}"}, pluck="name", ignore_permissions=True
+            ):
+                frappe.delete_doc("Pricing Rule", rule, ignore_permissions=True, force=1)
+            for price in frappe.get_all(
+                "Item Price", filters={"item_code": code}, pluck="name", ignore_permissions=True
+            ):
+                frappe.delete_doc("Item Price", price, ignore_permissions=True, force=1)
+            try:
+                frappe.delete_doc("Item", code, ignore_permissions=True, force=1)
+            except Exception:
+                # Used in a transaction: keep it, disabled, so it is never picked again.
+                frappe.db.set_value("Item", code, "disabled", 1)
+        if frappe.db.exists("Brand", "SmokeBrand") and not frappe.db.exists(
+            "Item", {"brand": "SmokeBrand"}
+        ):
+            frappe.delete_doc("Brand", "SmokeBrand", ignore_permissions=True)
         for g in (leaf_g, parent_g, f"{parent_g} › Otros"):
             if frappe.db.exists("Item Group", g):
                 try:
@@ -7694,20 +7798,31 @@ def suite_5_15_creation_review():
             frappe.db.commit()
 
             frappe.set_user(staff)
-            # Live status change must be blocked for sellers without tables.orders.
-            blocked = False
-            try:
-                api.set_guest_preorder_status(so_name, "Orden")
-            except Exception:
-                blocked = True
-            assert blocked, "seller must not live-mutate pipeline"
+            # A real seller: Employee Group grants create-order rights only (no
+            # tables.orders). Without an acting user (bench execute has no request)
+            # _can_app trusts the caller, so pin the seller's group permissions.
+            from unittest.mock import patch
 
-            sug = api.suggest_guest_preorder_change(
-                preorder_name=so_name,
-                change={"details": {"guest_notes": "suggested note from seller"}},
-            )
-            assert sug.get("ok"), sug
-            assert sug.get("review_status") == cr.STATUS_PENDING
+            from erpnext.erpnext_integrations.ecommerce_api import employee_api as ea
+
+            seller_perms = {"source": "groups", "groups": ["Vendedores"], "permissions": ["ops.orden"]}
+            with patch.object(ea, "_acting_username", return_value=staff), patch.object(
+                ea, "_acting_perm_info", return_value=seller_perms
+            ):
+                # Live status change must be blocked for sellers without tables.orders.
+                blocked = False
+                try:
+                    api.set_guest_preorder_status(so_name, "Orden")
+                except Exception:
+                    blocked = True
+                assert blocked, "seller must not live-mutate pipeline"
+
+                sug = api.suggest_guest_preorder_change(
+                    preorder_name=so_name,
+                    change={"details": {"guest_notes": "suggested note from seller"}},
+                )
+                assert sug.get("ok"), sug
+                assert sug.get("review_status") == cr.STATUS_PENDING
             frappe.set_user(prev)
 
             # Live SO body unchanged until confirm.

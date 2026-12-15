@@ -1246,8 +1246,47 @@ def _default_warehouse_name(company=None) -> str:
 	return wh or ""
 
 
+# (site, company, floor_id) → (stamp, result). Per worker; the stamp is the floor maps'
+# newest `modified`, so a saved floor map is picked up on the next print.
+_FLOOR_LOC_CACHE: dict = {}
+_FLOOR_LOC_CACHE_MAX = 32
+
+
 def _floor_sku_locations(floor_id=None, company=None):
-	"""Map item_code → {location, location_path, section_id, sort_key} from floor map racks."""
+	"""Cached `_floor_sku_locations_uncached`: the containment index is rebuilt only when
+	a floor map changes, not on every print bundle (it dominated get_order_print_bundle)."""
+	where = []
+	params = {}
+	try:
+		if company and frappe.db.has_column("ECommerce Floor Map", "company"):
+			where.append("company = %(company)s")
+			params["company"] = company
+	except Exception:
+		pass
+	if floor_id:
+		where.append("name = %(floor_id)s")
+		params["floor_id"] = floor_id
+	row = frappe.db.sql(
+		"select count(*), max(modified) from `tabECommerce Floor Map`"
+		+ (" where " + " and ".join(where) if where else ""),
+		params,
+	)
+	stamp = (row[0][0], str(row[0][1] or "")) if row else (0, "")
+	key = (getattr(frappe.local, "site", ""), company or "", floor_id or "")
+	hit = _FLOOR_LOC_CACHE.get(key)
+	if hit and hit[0] == stamp:
+		return hit[1]
+	result = _floor_sku_locations_uncached(floor_id=floor_id, company=company)
+	if len(_FLOOR_LOC_CACHE) >= _FLOOR_LOC_CACHE_MAX:
+		_FLOOR_LOC_CACHE.pop(next(iter(_FLOOR_LOC_CACHE)))
+	_FLOOR_LOC_CACHE[key] = (stamp, result)
+	return result
+
+
+def _floor_sku_locations_uncached(floor_id=None, company=None):
+	"""Map item_code → {location, location_path, section_id, sort_key} from floor map racks.
+
+	The result is cached and shared: callers must not mutate it."""
 	from erpnext.erpnext_integrations.ecommerce_api.floor_map_containment import (
 		build_containment_index,
 		load_sections_json,
@@ -2307,10 +2346,23 @@ def get_print_data(source_doctype, docname, warehouse=None, floor_id=None):
 @frappe.whitelist(allow_guest=True)
 def get_order_print_bundle(sales_order, warehouse=None, floor_id=None):
 	"""Resolve linked commercial docs + Delivery Checklist data for the orders print modal."""
+	return _order_print_bundle(sales_order, warehouse=warehouse, floor_id=floor_id)
+
+
+def _clean_print_arg(value):
+	"""Browser leftovers ("undefined", "null") mean "not set"."""
+	text = cstr(value).strip()
+	return "" if text in ("undefined", "null", "None") else text
+
+
+def _order_print_bundle(sales_order, warehouse=None, floor_id=None, shared=None):
+	"""One order's print bundle. `shared` memoizes the per-company pick lists in a batch."""
 	if not sales_order:
 		frappe.throw(_("sales_order is required"))
 	if not frappe.db.exists("Sales Order", sales_order):
 		frappe.throw(_("Sales Order {0} not found").format(sales_order), frappe.DoesNotExistError)
+	warehouse = _clean_print_arg(warehouse) or None
+	floor_id = _clean_print_arg(floor_id) or None
 
 	frappe.flags.ignore_permissions = True
 	so = frappe.get_doc("Sales Order", sales_order)
@@ -2335,23 +2387,33 @@ def get_order_print_bundle(sales_order, warehouse=None, floor_id=None):
 	grand = float(so.grand_total or 0)
 	paid = advance >= grand - 0.01 if grand else advance > 0
 
-	wh = warehouse or _default_warehouse_name(so.company)
-	warehouses = frappe.get_all(
-		"Warehouse",
-		filters={"is_group": 0, "company": so.company} if so.company else {"is_group": 0},
-		fields=["name"],
-		order_by="name asc",
-		limit_page_length=200,
-		ignore_permissions=True,
-	)
-
-	floors_raw = frappe.get_all(
-		"ECommerce Floor Map",
-		fields=["name", "location_name", "floor_name"],
-		order_by="modified desc",
-		ignore_permissions=True,
-		limit_page_length=50,
-	)
+	shared = shared if shared is not None else {}
+	company_key = so.company or ""
+	if company_key not in shared:
+		warehouses = frappe.get_all(
+			"Warehouse",
+			filters={"is_group": 0, "company": so.company} if so.company else {"is_group": 0},
+			fields=["name"],
+			order_by="name asc",
+			limit_page_length=200,
+			ignore_permissions=True,
+		)
+		floors_raw = frappe.get_all(
+			"ECommerce Floor Map",
+			fields=["name", "location_name", "floor_name"],
+			order_by="modified desc",
+			ignore_permissions=True,
+			limit_page_length=50,
+		)
+		shared[company_key] = {
+			"default_warehouse": _default_warehouse_name(so.company),
+			"warehouses": [w.name for w in warehouses],
+			"floors": [
+				{"id": f.name, "title": f"{f.location_name} / {f.floor_name}"} for f in floors_raw
+			],
+		}
+	lists = shared[company_key]
+	wh = warehouse or lists["default_warehouse"]
 
 	checklist = _delivery_checklist_print_data(sales_order, warehouse=wh, floor_id=floor_id)
 
@@ -2363,10 +2425,8 @@ def get_order_print_bundle(sales_order, warehouse=None, floor_id=None):
 		"paid": paid,
 		"currency": so.currency,
 		"default_warehouse": wh,
-		"warehouses": [w.name for w in warehouses],
-		"floors": [
-			{"id": f.name, "title": f"{f.location_name} / {f.floor_name}"} for f in floors_raw
-		],
+		"warehouses": list(lists["warehouses"]),
+		"floors": [dict(f) for f in lists["floors"]],
 		"links": {
 			"sales_invoice": si,
 			"delivery_note": dn,
@@ -2375,6 +2435,76 @@ def get_order_print_bundle(sales_order, warehouse=None, floor_id=None):
 		"checklist": checklist,
 		"item_codes": [it.item_code for it in (so.items or []) if it.item_code],
 	}
+
+
+_ORDER_BUNDLE_BATCH_MAX = 200
+_BATCH_LINKED_DOC = {"Delivery Note": "delivery_note", "Sales Invoice": "sales_invoice"}
+
+
+def _parse_name_list(value) -> list:
+	if value is None:
+		return []
+	if isinstance(value, str):
+		text = value.strip()
+		if not text:
+			return []
+		if text.startswith("{"):
+			frappe.throw(_("sales_orders must be a list"))
+		if text.startswith("["):
+			try:
+				value = json.loads(text)
+			except ValueError:
+				frappe.throw(_("sales_orders must be a JSON list or comma-separated names"))
+		else:
+			value = text.split(",")
+	if not isinstance(value, (list, tuple)):
+		frappe.throw(_("sales_orders must be a list"))
+	out = []
+	for item in value:
+		name = cstr(item).strip() if item is not None else ""
+		if name and name not in out:
+			out.append(name)
+	return out
+
+
+@frappe.whitelist(allow_guest=True)
+def get_order_print_bundles(sales_orders=None, warehouse=None, floor_id=None, source_doctype=None):
+	"""Print bundles for many orders in one round trip (bulk print from Pedidos).
+
+	`source_doctype` Delivery Note / Sales Invoice also returns `print_data` for the
+	linked document, so the modal needs no per-order `get_print_data` call.
+	A missing or broken order lands in `errors`; the others still print.
+	"""
+	names = _parse_name_list(sales_orders)
+	if not names:
+		frappe.throw(_("sales_orders is required"))
+	if len(names) > _ORDER_BUNDLE_BATCH_MAX:
+		frappe.throw(_("At most {0} orders per request").format(_ORDER_BUNDLE_BATCH_MAX))
+	source_doctype = _clean_print_arg(source_doctype)
+	link_key = _BATCH_LINKED_DOC.get(source_doctype)
+
+	shared = {}
+	bundles = {}
+	errors = {}
+	for name in names:
+		log_len = len(getattr(frappe.local, "message_log", []) or [])
+		try:
+			bundle = _order_print_bundle(name, warehouse=warehouse, floor_id=floor_id, shared=shared)
+			linked = bundle["links"].get(link_key) if link_key else None
+			if linked:
+				bundle["print_data"] = get_print_data(
+					source_doctype,
+					linked,
+					warehouse=_clean_print_arg(warehouse) or None,
+					floor_id=_clean_print_arg(floor_id) or None,
+				)
+			bundles[name] = bundle
+		except Exception as exc:
+			# Keep this order's frappe.throw out of the batch's _server_messages.
+			if getattr(frappe.local, "message_log", None) is not None:
+				del frappe.local.message_log[log_len:]
+			errors[name] = cstr(exc) or exc.__class__.__name__
+	return {"bundles": bundles, "errors": errors}
 
 
 def _purchase_order_as_receipt_preview(po_name: str, warehouse=None) -> dict:
