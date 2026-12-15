@@ -194,11 +194,21 @@ def test_menu_board_and_print_source():
 
 def test_menu_pdf_keeps_address_when_replaced():
 	import base64
+	import io
+
+	from pypdf import PdfWriter
 
 	from erpnext.erpnext_integrations.ecommerce_api import menu_api, shop_ui_settings
 
 	def b64(tag):
-		return "data:application/pdf;base64," + base64.b64encode(f"%PDF-1.4 {tag}".encode()).decode()
+		# A real PDF: Frappe parses every PDF it stores.
+		out, pdf = io.BytesIO(), PdfWriter()
+		pdf.add_blank_page(width=72, height=72)
+		pdf.add_metadata({"/Title": tag})
+		pdf.write(out)
+		return "data:application/pdf;base64," + base64.b64encode(out.getvalue()).decode()
+
+	damaged = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4 cut short").decode()
 
 	def fails(**kw):
 		try:
@@ -214,7 +224,7 @@ def test_menu_pdf_keeps_address_when_replaced():
 	assert fails(title="x", filedata=b64("anon")), "upload must need a signed-in staff user"
 	shop_ui_settings._require_settings_staff = lambda: None
 	try:
-		for dirty in (None, "", "null", 7, "bm90IGEgcGRm"):
+		for dirty in (None, "", "null", 7, "bm90IGEgcGRm", damaged):
 			assert fails(title="x", filedata=dirty), dirty
 		assert fails(pdf_id="nope", filedata=b64("x"))
 		pid = menu_api.save_menu_pdf(title="Almuerzo", filedata=b64(frappe.generate_hash()))["id"]

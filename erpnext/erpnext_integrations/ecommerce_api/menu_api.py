@@ -351,7 +351,7 @@ def menu_print_data(price_list=None) -> dict:
 # so printed QRs stay valid.
 
 MAX_MENU_PDFS = 20
-MAX_MENU_PDF_BYTES = 15 * 1024 * 1024
+MAX_MENU_PDF_BYTES = 10 * 1024 * 1024  # Frappe refuses larger files anyway
 
 
 def _menu_pdfs() -> list[dict]:
@@ -378,9 +378,18 @@ def _decode_pdf(filedata) -> bytes:
 	except Exception:
 		frappe.throw(_("Invalid file data"), frappe.ValidationError)
 	if len(content) > MAX_MENU_PDF_BYTES:
-		frappe.throw(_("The PDF is too large (max 15 MB)"), frappe.ValidationError)
+		frappe.throw(_("The PDF is too large (max 10 MB)"), frappe.ValidationError)
 	if not content.startswith(b"%PDF-"):
 		frappe.throw(_("That file is not a PDF"), frappe.ValidationError)
+	from io import BytesIO
+
+	from pypdf import PdfReader
+
+	try:
+		# Frappe opens every stored PDF this way; fail here with a clear message instead.
+		PdfReader(BytesIO(content))
+	except Exception:
+		frappe.throw(_("That PDF is damaged. Export it again and retry"), frappe.ValidationError)
 	return content
 
 
