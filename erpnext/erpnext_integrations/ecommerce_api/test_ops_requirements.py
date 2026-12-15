@@ -184,6 +184,9 @@ def _cases(fx):
 		("driver stop details", "tms_api.driver_update_stop_details", {"trip_name": fx["trip_draft"], "stop_idx": 1, "comments": "probe"}, ["trip_draft"]),
 		("driver settle payment", "tms_api.driver_settle_payment", {"trip_name": fx["trip_any"], "stop_idx": 1, "amount_collected": 1, "payment_method": "Cash"}, ["trip_any"]),
 		("admin stop outcome", "tms_api.admin_record_stop_outcome", {"trip_name": fx["trip_any"], "stop_idx": 1, "outcome": "Delivered"}, ["trip_any"]),
+		# Regression: on a draft trip (older data; new MATs publish on create) the
+		# publish step bumped `modified` behind the loaded doc → TimestampMismatchError.
+		("admin stop outcome on draft trip", "tms_api.admin_record_stop_outcome", {"trip_name": fx["trip_draft"], "stop_idx": 1, "outcome": "Delivered"}, ["trip_draft", "stop_dn"]),
 	]
 
 

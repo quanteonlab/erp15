@@ -8420,7 +8420,16 @@ def suite_5_18_archivo():
         """i051: Enqueue Bulk → queue (hidden from Documentos) → classify (draft) → confirm."""
         import base64
 
-        pdf = base64.b64encode(b"%PDF-1.4 SMOKE i051").decode()
+        import io
+
+        from pypdf import PdfWriter
+
+        # A real one-page PDF: Frappe's File validation parses uploaded PDFs.
+        writer = PdfWriter()
+        writer.add_blank_page(width=72, height=72)
+        buf = io.BytesIO()
+        writer.write(buf)
+        pdf = base64.b64encode(buf.getvalue()).decode()
         out = aa.enqueue_archivo_bulk(
             files=[
                 {"file_name": "SMOKE factura luz.pdf", "content_b64": pdf},
