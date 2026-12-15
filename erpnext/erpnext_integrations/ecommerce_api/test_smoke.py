@@ -70,6 +70,19 @@ def _uid():
 
 # ── Test data helpers ─────────────────────────────────────────────────────────
 
+def _tiny_pdf_bytes() -> bytes:
+    """A real one-page PDF: uploaded PDFs are parsed on save, fake bytes are rejected."""
+    import io
+
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
 def _random_phone(prefix: str = "+54911") -> str:
     """Fresh 8-digit AR mobile per run. Fixed test numbers collide with customers /
     portal accounts left by earlier runs (phone match turns ambiguous, PIN is "existing")."""
@@ -2204,7 +2217,13 @@ def suite_5_9_master_data():
             # Ops may proceed without MAT when allow_no_mat=1.
             no_mat = api.set_guest_preorder_status(so_name, "Delivery", allow_no_mat=1)
             assert api._pipeline_base_status(no_mat.get("display_status")) == "Delivery", no_mat
-            api.set_guest_preorder_status(so_name, "Preparado")
+            # Pedidos cannot step back from Delivery; Armado may (rework).
+            try:
+                api.set_guest_preorder_status(so_name, "Preparado")
+                raise AssertionError("Pedidos must not move Delivery → Preparado")
+            except frappe.ValidationError as e:
+                assert "Delivery" in str(e), e
+            api.set_guest_preorder_status(so_name, "Preparado", source="armado")
             # Customer pickup replaces MAT — facet Delivery (Wh10…), out of pending plan.
             api.ensure_guest_preorder_fulfillment_fields()
             wh = frappe.db.get_value("Warehouse", {"disabled": 0}, "name")
@@ -2227,7 +2246,7 @@ def suite_5_9_master_data():
                 for r in (pending.get("deliveries") or [])
             }
             assert so_name not in pending_names, "pickup SO must not appear on Rutas plan"
-            api.set_guest_preorder_status(so_name, "Preparado")
+            api.set_guest_preorder_status(so_name, "Preparado", source="armado")
             api.update_guest_preorder_logistics(so_name, fulfillment_mode="route")
             # PoD path (source=tms_pod) may set Delivery without trip check.
             pod = api.set_guest_preorder_status(so_name, "Delivery", source="tms_pod")
@@ -6983,7 +7002,7 @@ def suite_5_12_modules_read():
             assert float(after or 0) == rate, f"buying rate not updated: before={before} after={after}"
             # i057 — attach invoice + set ref on the draft PO
             import base64 as _b64
-            tiny = _b64.b64encode(b"%PDF-1.1\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n").decode()
+            tiny = _b64.b64encode(_tiny_pdf_bytes()).decode()
             attached = ba.attach_po_file(
                 name=created["name"],
                 file_name="smoke-factura.pdf",
@@ -8420,16 +8439,7 @@ def suite_5_18_archivo():
         """i051: Enqueue Bulk → queue (hidden from Documentos) → classify (draft) → confirm."""
         import base64
 
-        import io
-
-        from pypdf import PdfWriter
-
-        # A real one-page PDF: Frappe's File validation parses uploaded PDFs.
-        writer = PdfWriter()
-        writer.add_blank_page(width=72, height=72)
-        buf = io.BytesIO()
-        writer.write(buf)
-        pdf = base64.b64encode(buf.getvalue()).decode()
+        pdf = base64.b64encode(_tiny_pdf_bytes()).decode()
         out = aa.enqueue_archivo_bulk(
             files=[
                 {"file_name": "SMOKE factura luz.pdf", "content_b64": pdf},

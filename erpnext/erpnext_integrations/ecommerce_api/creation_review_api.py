@@ -640,11 +640,17 @@ def suggest_guest_preorder_change(preorder_name=None, change=None):
 		frappe.throw(_("Suggestion change is empty"), frappe.ValidationError)
 
 	actor = _acting_or_session_user()
-	# Merge with any existing pending suggestion (latest keys win).
+	# Merge with any existing pending suggestion (latest keys win). details /
+	# logistics merge per field — a second suggestion (e.g. address) must not
+	# drop the first (e.g. notes). items is a full list: latest replaces it.
 	prev = get_pending_suggestion(name) or {}
 	prev_change = prev.get("change") if isinstance(prev.get("change"), dict) else {}
 	merged = dict(prev_change)
-	merged.update(norm)
+	for key, val in norm.items():
+		if key in ("details", "logistics") and isinstance(val, dict) and isinstance(merged.get(key), dict):
+			merged[key] = {**merged[key], **val}
+		else:
+			merged[key] = val
 
 	from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_set
 
