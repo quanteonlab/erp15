@@ -521,6 +521,161 @@ def run():
 
 		check("documents: inbox → triage (PDF text) → classify stays draft; generic edit refused", document_triage)
 
+		def sync_promotions_and_reception():
+			import base64
+
+			from erpnext.erpnext_integrations.ecommerce_api.api import _upsert_airtable_oferta_promotion
+			from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import resolve_default_warehouse
+
+			other = f"{PROBE_TAG}-PROMO-{uuid.uuid4().hex[:6]}"
+			group = frappe.db.get_value("Item Group", {"is_group": 0}, "name") or "All Item Groups"
+			frappe.get_doc(
+				{
+					"doctype": "Item",
+					"item_code": other,
+					"item_name": f"{PROBE_TAG} Promo Other",
+					"item_group": group,
+					"stock_uom": "Nos",
+					"is_stock_item": 0,
+				}
+			).insert(ignore_permissions=True)
+			created.append(("Item", other))
+			_upsert_airtable_oferta_promotion(item_code, f"{PROBE_TAG} keep", 100, "x2")
+			_upsert_airtable_oferta_promotion(other, f"{PROBE_TAG} drop", 50, "x1")
+			keep_rule, drop_rule = f"AT-{item_code}"[:140], f"AT-{other}"[:140]
+			created.append(("Pricing Rule", keep_rule))
+			created.append(("Pricing Rule", drop_rule))
+			manual = frappe.get_doc(
+				{
+					"doctype": "Pricing Rule",
+					"title": f"{PROBE_TAG} manual",
+					"selling": 1,
+					"apply_on": "Item Code",
+					"price_or_product_discount": "Price",
+					"rate_or_discount": "Rate",
+					"rate": 10,
+					"min_qty": 1,
+					"items": [{"item_code": item_code}],
+				}
+			)
+			manual.insert(ignore_permissions=True)
+			created.append(("Pricing Rule", manual.name))
+			frappe.db.set_value("Pricing Rule", keep_rule, "coupon_code_based", 0, update_modified=False)
+			# A coupon-shaped AT- rule must survive a replace, even if it shares the prefix.
+			coupon_rule = f"AT-{PROBE_TAG}-COUPON-{uuid.uuid4().hex[:4]}"
+			coupon = frappe.get_doc(
+				{
+					"doctype": "Pricing Rule",
+					"name": coupon_rule,
+					"title": f"{PROBE_TAG} coupon",
+					"selling": 1,
+					"coupon_code_based": 1,
+					"apply_on": "Item Code",
+					"price_or_product_discount": "Price",
+					"rate_or_discount": "Rate",
+					"rate": 9,
+					"min_qty": 1,
+					"items": [{"item_code": other}],
+				}
+			)
+			coupon.insert(ignore_permissions=True, set_name=coupon_rule)
+			created.append(("Pricing Rule", coupon.name))
+			frappe.db.commit()
+
+			empty = mcp_api.mcp_run_workflow(token, "sync_promotions", {"rows": []}, 0)
+			assert empty["issues"] and not empty.get("preview_id"), empty
+			no_offers = mcp_api.mcp_run_workflow(
+				token, "sync_promotions", {"rows": [{"item_code": item_code, "offer_rate": 0}]}, 0
+			)
+			assert no_offers["issues"] and not no_offers.get("preview_id"), no_offers
+			unknown = mcp_api.mcp_run_workflow(
+				token,
+				"sync_promotions",
+				{"rows": [{"item_code": item_code + "-NOPE", "offer_rate": 80}, {"item_code": item_code, "offer_rate": 100}]},
+				0,
+			)
+			assert unknown["issues"] and not unknown.get("preview_id"), unknown
+
+			args = {
+				"csv_text": f"TAG,Producto,Oferta,Cantidad\n{item_code},Keep,100,x2\n",
+				"replace": 1,
+			}
+			pv = mcp_api.mcp_run_workflow(token, "sync_promotions", args, 0)
+			assert pv.get("preview_id") and not pv.get("issues"), pv
+			assert pv["details"]["screen"] == "Tablas → Promociones"
+			off_names = set(pv["details"]["turn_off_names"])
+			assert drop_rule in off_names, pv["details"]["summary"]
+			assert keep_rule not in off_names
+			assert manual.name in off_names
+			assert coupon.name not in off_names
+			assert pv["details"]["kept_count"] == 1, pv["details"]
+			assert frappe.db.get_value("Pricing Rule", drop_rule, "disable") == 0, "preview wrote"
+			# replace turns off every Promociones row the sheet does not write — put the site back afterwards.
+			from frappe.utils import cint
+
+			before_disable = {r["name"]: cint(r.get("disable")) for r in mcp_api._promotions_screen_rules()}
+			try:
+				applied = mcp_api.mcp_run_workflow(token, "sync_promotions", args, 1, preview_id=pv["preview_id"])["result"]
+				assert drop_rule in applied["turned_off"], applied
+				assert manual.name in applied["turned_off"], applied
+				assert frappe.db.get_value("Pricing Rule", drop_rule, "disable") == 1
+				assert frappe.db.get_value("Pricing Rule", manual.name, "disable") == 1
+				assert frappe.db.get_value("Pricing Rule", keep_rule, "disable") == 0
+				assert flt(frappe.db.get_value("Pricing Rule", keep_rule, "rate")) == 100
+				assert frappe.db.get_value("Pricing Rule", coupon.name, "disable") == 0
+			finally:
+				for rule_name, was in before_disable.items():
+					if frappe.db.exists("Pricing Rule", rule_name):
+						frappe.db.set_value("Pricing Rule", rule_name, "disable", was, update_modified=False)
+				frappe.db.commit()
+
+			bad_recv = mcp_api.mcp_run_workflow(
+				token,
+				"create_reception",
+				{"supplier": "Nope", "reference": f"{PROBE_TAG}-R", "lines": [{"name": "zz-no-such-product", "qty": 1}]},
+				0,
+			)
+			assert bad_recv["issues"] and not bad_recv.get("preview_id"), bad_recv
+
+			supplier = frappe.get_all("Supplier", pluck="name", limit=1, ignore_permissions=True)
+			supplier = supplier[0] if supplier else None
+			warehouse = resolve_default_warehouse(None) or frappe.db.get_value(
+				"Warehouse", {"is_group": 0, "disabled": 0}, "name"
+			)
+			if not supplier or not warehouse:
+				print("  - skip reception apply (no supplier or warehouse)")
+				return
+			png = base64.b64encode(
+				bytes.fromhex(
+					"89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+					"890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082"
+				)
+			).decode()
+			recv_args = {
+				"supplier": supplier,
+				"reference": f"{PROBE_TAG}-{uuid.uuid4().hex[:8]}",
+				"warehouse": warehouse,
+				"lines": [{"item_code": item_code, "qty": 2, "unit_cost": 10}],
+				"files": [{"file_name": f"{PROBE_TAG}.png", "content_b64": png}],
+			}
+			rpv = mcp_api.mcp_run_workflow(token, "create_reception", recv_args, 0)
+			assert rpv.get("preview_id") and rpv["details"]["lines"][0]["item_code"] == item_code, rpv
+			assert rpv["details"]["warehouse"] == warehouse
+			assert frappe.db.get_value("Item", item_code, "is_stock_item") == 0, "preview received stock"
+			got = mcp_api.mcp_run_workflow(token, "create_reception", recv_args, 1, preview_id=rpv["preview_id"])["result"]
+			assert got.get("stock_entry"), got
+			created.append(("Stock Entry", got["stock_entry"]))
+			if got.get("purchase_order"):
+				created.append(("Purchase Order", got["purchase_order"]))
+			for lot in got.get("lot_names") or []:
+				created.append(("Stock Lot", lot))
+			assert flt(frappe.db.get_value("Stock Entry Detail", {"parent": got["stock_entry"], "item_code": item_code}, "qty")) == 2
+			replay_pv = mcp_api.mcp_run_workflow(token, "create_reception", recv_args, 0)
+			replay = mcp_api.mcp_run_workflow(token, "create_reception", recv_args, 1, preview_id=replay_pv["preview_id"])["result"]
+			assert replay.get("already_exists") == 1 and replay.get("stock_entry") == got["stock_entry"], replay
+
+		check("promotions: sheet turns off the rest; delivery photo posts one reception", sync_promotions_and_reception)
+
 		def rotate_revokes():
 			fresh = keys.rotate_mcp_link()
 			key_ids.add(fresh["key_id"])
@@ -541,7 +696,18 @@ def run():
 	finally:
 		for doctype, name in reversed(created):
 			try:
-				if doctype == "Sales Order" and frappe.db.get_value(doctype, name, "docstatus") == 1:
+				if not frappe.db.exists(doctype, name):
+					continue
+				if doctype == "Purchase Order":
+					for fname in frappe.get_all(
+						"File",
+						filters={"attached_to_doctype": "Purchase Order", "attached_to_name": name},
+						pluck="name",
+						ignore_permissions=True,
+					):
+						frappe.delete_doc("File", fname, ignore_permissions=True, force=True)
+				docstatus = frappe.db.get_value(doctype, name, "docstatus") if frappe.db.has_column(doctype, "docstatus") else 0
+				if doctype in ("Sales Order", "Stock Entry", "Purchase Order") and docstatus == 1:
 					frappe.get_doc(doctype, name).cancel()
 				if doctype == "Item":
 					for price in frappe.get_all("Item Price", filters={"item_code": name}, pluck="name", ignore_permissions=True):

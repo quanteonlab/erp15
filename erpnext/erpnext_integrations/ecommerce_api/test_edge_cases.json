@@ -11712,6 +11712,87 @@
         "environment": null
       },
       "expect": "ok"
+    },
+    {
+      "id": "table_cell_edit_all_null",
+      "source": "seed",
+      "bug": "table_cell_edit with every arg null refuses cleanly (unknown table), never 500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.table_cell_edit",
+      "args": {
+        "table": null,
+        "row_key": null,
+        "column": null,
+        "value": null,
+        "context": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "table_cell_edit_unknown_column",
+      "source": "seed",
+      "bug": "unknown column / missing item is a controlled refusal",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.table_cell_edit",
+      "args": {
+        "table": "rentability",
+        "row_key": "NO-SUCH-ITEM-XYZ",
+        "column": "bogus",
+        "value": "1",
+        "dry_run": 1
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "table_row_edit_changes_null_string",
+      "source": "seed",
+      "bug": "changes='null' / 'undefined' from a dirty client is refused, never TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.table_row_edit",
+      "args": {
+        "table": "promotions",
+        "row_key": "rule:X",
+        "changes": "null",
+        "context": "undefined",
+        "dry_run": 1
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "table_row_edit_bad_promo_key",
+      "source": "seed",
+      "bug": "promotions row_key without kind prefix is refused with the expected format",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.table_row_edit",
+      "args": {
+        "table": "promotions",
+        "row_key": "rule",
+        "changes": {
+          "title": "x"
+        },
+        "dry_run": 1
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "get_table_spec_dirty_context",
+      "source": "seed",
+      "bug": "get_table_spec with context='null' still returns the spec",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.get_table_spec",
+      "args": {
+        "table": "rentability",
+        "context": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "get_table_rows_dirty_limit",
+      "source": "seed",
+      "bug": "get_table_rows with limit='abc' / search=null falls back to defaults",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.table_api.get_table_rows",
+      "args": {
+        "table": "promotions",
+        "search": null,
+        "limit": "abc",
+        "context": null
+      },
+      "expect": "ok"
     }
   ]
 }

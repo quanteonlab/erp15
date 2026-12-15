@@ -582,6 +582,7 @@ def mcp_get_capabilities(mcp_token=None):
 			"acting_user": ctx["actor"],
 			"doctypes": rows,
 			"workflows": _workflow_catalog(),
+			"tables": _table_catalog(),
 		}
 
 	return _impl(mcp_token)
@@ -1386,8 +1387,575 @@ _CLASSIFY_SCHEMA = {
 }
 
 
+_PROMO_CODE_HEADERS = {"itemcode", "tag", "codigo", "sku", "code", "cod", "barcode"}
+_PROMO_NAME_HEADERS = {"itemname", "producto", "product", "nombre", "descripcion", "description"}
+_PROMO_OFFER_HEADERS = {"offerrate", "oferta", "promo", "promocion", "preciooferta", "preciopromo"}
+_PROMO_QTY_HEADERS = {"offerqty", "cantidad", "minqty", "desde"}
+_PROMO_ROW_CAP = 2000
+_PROMO_PREVIEW_CAP = 40
+_RECEPTION_FILE_CAP = 5
+_RECEPTION_FILE_BYTES = 8 * 1024 * 1024
+
+
+def _fold_header(value) -> str:
+	import re
+	import unicodedata
+
+	text = unicodedata.normalize("NFKD", cstr(value or "")).encode("ascii", "ignore").decode()
+	return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _sheet_money(raw) -> float:
+	"""15200, 15.200 (AR thousands) and 15200,50 → a float. Empty → 0."""
+	s = cstr(raw).strip().replace("$", "").replace(" ", "")
+	if not s or s.lower() in ("null", "none", "undefined", "-"):
+		return 0.0
+	if "," in s and "." in s:
+		if s.rfind(",") > s.rfind("."):
+			s = s.replace(".", "").replace(",", ".")
+		else:
+			s = s.replace(",", "")
+	elif "," in s:
+		left, right = s.split(",", 1)
+		s = (left + right) if right.isdigit() and len(right) == 3 else s.replace(",", ".")
+	elif s.count(".") > 1:
+		s = s.replace(".", "")
+	elif s.count(".") == 1:
+		left, right = s.split(".", 1)
+		if right.isdigit() and len(right) == 3 and left.replace("-", "").isdigit():
+			s = left + right
+	return flt(s)
+
+
+def _sheet_flag(val, default=True) -> bool:
+	if val in (None, ""):
+		return default
+	s = cstr(val).strip().lower()
+	if s in ("0", "false", "no", "off"):
+		return False
+	if s in ("1", "true", "yes", "on"):
+		return True
+	return default
+
+
+def _parse_promo_csv(text: str) -> list[dict]:
+	import csv
+	import io
+
+	text = cstr(text).lstrip("\ufeff").strip()
+	if not text:
+		return []
+	first = text.splitlines()[0]
+	if first.count("\t") > first.count(",") and first.count("\t") > first.count(";"):
+		delim = "\t"
+	elif first.count(";") > first.count(","):
+		delim = ";"
+	else:
+		delim = ","
+	reader = csv.DictReader(io.StringIO(text), delimiter=delim)
+	headers = list(reader.fieldnames or [])
+	folded = {_fold_header(h): h for h in headers if h}
+	known = set(folded) & (_PROMO_CODE_HEADERS | _PROMO_NAME_HEADERS | _PROMO_OFFER_HEADERS | _PROMO_QTY_HEADERS)
+	if not known:
+		rows = []
+		for cells in csv.reader(io.StringIO(text), delimiter=delim):
+			cells = [c.strip() for c in cells]
+			if not any(cells):
+				continue
+			rows.append(
+				{
+					"item_code": cells[0] if cells else "",
+					"offer_rate": cells[1] if len(cells) > 1 else "",
+					"offer_qty": cells[2] if len(cells) > 2 else "",
+				}
+			)
+		return rows
+
+	def _pick(keys):
+		for key in keys:
+			if key in folded:
+				return folded[key]
+		return None
+
+	code_h, name_h = _pick(_PROMO_CODE_HEADERS), _pick(_PROMO_NAME_HEADERS)
+	offer_h, qty_h = _pick(_PROMO_OFFER_HEADERS), _pick(_PROMO_QTY_HEADERS)
+	out = []
+	for raw in reader:
+		if not isinstance(raw, dict):
+			continue
+		out.append(
+			{
+				"item_code": raw.get(code_h) if code_h else "",
+				"name": raw.get(name_h) if name_h else "",
+				"offer_rate": raw.get(offer_h) if offer_h else "",
+				"offer_qty": raw.get(qty_h) if qty_h else "",
+			}
+		)
+	return out
+
+
+def _promo_sheet_rows(args: dict) -> list[dict]:
+	csv_text = cstr(args.get("csv_text") or "").strip()
+	if csv_text:
+		return _parse_promo_csv(csv_text)
+	rows = _parse_json(args.get("rows"), args.get("rows"))
+	if rows is None:
+		rows = _parse_json(args.get("promotions"), args.get("promotions"))
+	if not isinstance(rows, list):
+		return []
+	clean = []
+	for row in rows:
+		if not isinstance(row, dict):
+			continue
+		clean.append(
+			{
+				"item_code": row.get("item_code") or row.get("code") or row.get("tag") or row.get("barcode") or "",
+				"barcode": row.get("barcode") or "",
+				"name": row.get("name") or row.get("item_name") or row.get("producto") or row.get("description") or "",
+				"offer_rate": row.get("offer_rate", row.get("oferta", row.get("promo", row.get("rate")))),
+				"offer_qty": row.get("offer_qty", row.get("cantidad", row.get("min_qty", row.get("qty")))),
+			}
+		)
+	return clean
+
+
+def _promotions_screen_rules() -> list[dict]:
+	"""Rows Tablas → Promociones shows (selling rules, coupons excluded)."""
+	from erpnext.erpnext_integrations.ecommerce_api.api import list_pricing_rules
+
+	payload = list_pricing_rules(include_disabled=1) or {}
+	out = []
+	for rule in payload.get("rules") or []:
+		out.append(
+			{
+				"name": rule.get("name"),
+				"title": rule.get("title"),
+				"disable": rule.get("disable"),
+				"apply_on": rule.get("apply_on"),
+				"item_codes": list(rule.get("applicable_items") or []),
+				"rate": rule.get("rate"),
+				"min_qty": rule.get("min_qty"),
+			}
+		)
+	return out
+
+
+def _sync_promotions_plan(args: dict) -> tuple[list[str], dict]:
+	"""(issues, details). Nothing is written.
+
+	replace=1 turns off every row on Tablas → Promociones that this sheet does not
+	keep. The kept row is the Oferta rule the sheet writes (AT-<item>). Coupons
+	are a different list and stay.
+	"""
+	rows = _promo_sheet_rows(args)
+	replace = _sheet_flag(args.get("replace"), True)
+	allow_empty = _sheet_flag(args.get("allow_empty"), False)
+	issues = []
+	if not rows:
+		return ["The sheet is empty — pass rows or csv_text. Nothing was turned off."], {}
+	if len(rows) > _PROMO_ROW_CAP:
+		return [f"At most {_PROMO_ROW_CAP} rows per call ({len(rows)} given)."], {}
+
+	keep_codes = set()
+	on_sheet = []
+	for idx, row in enumerate(rows, start=1):
+		offer = _sheet_money(row.get("offer_rate"))
+		qty_label = cstr(row.get("offer_qty") or "").strip()
+		ident = cstr(row.get("item_code") or row.get("barcode") or row.get("name") or "").strip()
+		if not ident and offer <= 0:
+			continue
+		res = _resolve_line(
+			{
+				"item_code": row.get("item_code"),
+				"barcode": row.get("barcode"),
+				"name": row.get("name"),
+			}
+		)
+		match = res.get("match")
+		confident = bool(match) and not (res.get("needs_review") and res.get("matched_by") == "name")
+		if offer > 0 and not confident:
+			alts = ", ".join(a["item_code"] for a in (res.get("alternatives") or [])[:3])
+			hint = f" (close: {alts})" if alts else ""
+			issues.append(f"Row {idx}: '{ident or '?'}' is not a single product{hint} — fix it before anything is turned off")
+			continue
+		if not match:
+			continue
+		code = match["item_code"]
+		entry = {
+			"row": idx,
+			"item_code": code,
+			"item_name": match.get("item_name"),
+			"offer_rate": offer,
+			"offer_qty": qty_label or None,
+		}
+		if offer > 0:
+			keep_codes.add(code)
+			entry["action"] = "keep"
+		else:
+			entry["action"] = "not_a_promotion"
+		on_sheet.append(entry)
+
+	if issues:
+		return issues, {}
+	if replace and not keep_codes and not allow_empty:
+		return [
+			"The sheet has no Oferta / offer price, so nothing would be kept. "
+			"Refusing to turn every promotion off. Add the promotions to keep, or pass allow_empty=1 to clear them all."
+		], {}
+
+	from erpnext.erpnext_integrations.ecommerce_api.api import _airtable_oferta_rule_name
+
+	keep_names = {_airtable_oferta_rule_name(code) for code in keep_codes}
+	turn_off = []
+	already_off = 0
+	if replace:
+		for rule in _promotions_screen_rules():
+			if rule.get("name") in keep_names:
+				continue
+			if cint_rule_off(rule):
+				already_off += 1
+				continue
+			codes = rule.get("item_codes") or []
+			turn_off.append(
+				{
+					"name": rule["name"],
+					"title": rule.get("title"),
+					"apply_on": rule.get("apply_on"),
+					"item_code": codes[0] if codes else None,
+					"rate": flt(rule.get("rate")),
+					"min_qty": flt(rule.get("min_qty")),
+				}
+			)
+
+	kept = [r for r in on_sheet if r["action"] == "keep"]
+	summary = (
+		f"Keep {len(kept)} promotion(s) from the sheet. "
+		f"Turn off {len(turn_off)} on Tablas → Promociones that are not on it."
+		if replace
+		else f"Update {len(kept)} promotion(s) from the sheet. Other promotions stay."
+	)
+	return [], {
+		"replace": replace,
+		"screen": "Tablas → Promociones",
+		"summary": summary,
+		"kept": kept[:_PROMO_PREVIEW_CAP],
+		"kept_count": len(kept),
+		"turn_off": turn_off[:_PROMO_PREVIEW_CAP],
+		"turn_off_count": len(turn_off),
+		"turn_off_names": [row["name"] for row in turn_off],
+		"turn_off_item_codes": [row.get("item_code") for row in turn_off],
+		"already_off": already_off,
+		"untouched": "Coupons stay (separate list). Every other Promociones row not written by this sheet is turned off.",
+	}
+
+
+def cint_rule_off(rule) -> bool:
+	from frappe.utils import cint
+
+	return bool(cint((rule or {}).get("disable")))
+
+
+def _apply_sync_promotions(args: dict) -> dict:
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_airtable_oferta_rule_name,
+		_upsert_airtable_oferta_promotion,
+		set_pricing_rule_disabled,
+	)
+
+	issues, details = _sync_promotions_plan(args)
+	if issues:
+		frappe.throw("; ".join(issues))
+	rows = _promo_sheet_rows(args)
+	created = updated = disabled_on_sheet = 0
+	keep_codes = set()
+	for row in rows:
+		offer = _sheet_money(row.get("offer_rate"))
+		res = _resolve_line(
+			{"item_code": row.get("item_code"), "barcode": row.get("barcode"), "name": row.get("name")}
+		)
+		match = res.get("match")
+		if not match or (res.get("needs_review") and res.get("matched_by") == "name"):
+			continue
+		code = match["item_code"]
+		if offer <= 0:
+			continue
+		keep_codes.add(code)
+		action = _upsert_airtable_oferta_promotion(
+			code,
+			match.get("item_name"),
+			offer,
+			row.get("offer_qty"),
+			promo_style="threshold",
+		)
+		if action == "created":
+			created += 1
+		elif action == "updated":
+			updated += 1
+		elif action == "disabled":
+			disabled_on_sheet += 1
+
+	turned_off = []
+	if details.get("replace"):
+		keep_names = {_airtable_oferta_rule_name(code) for code in keep_codes}
+		for rule in _promotions_screen_rules():
+			if rule.get("name") in keep_names or cint_rule_off(rule):
+				continue
+			set_pricing_rule_disabled(rule["name"], 1)
+			turned_off.append(rule["name"])
+	frappe.db.commit()
+	return {
+		"created": created,
+		"updated": updated,
+		"disabled_on_sheet": disabled_on_sheet,
+		"turned_off": turned_off,
+		"turned_off_count": len(turned_off),
+		"kept_item_codes": sorted(keep_codes),
+	}
+
+
+def _match_supplier(label: str) -> tuple[str | None, str, list[str]]:
+	"""(supplier name | None, action match|create|missing, candidate names)."""
+	import re
+	import unicodedata
+
+	label = " ".join(cstr(label or "").split())
+	if not label:
+		return None, "missing", []
+	exact = frappe.db.sql(
+		"""
+		SELECT name FROM `tabSupplier`
+		WHERE LOWER(TRIM(supplier_name)) = %s OR LOWER(TRIM(name)) = %s
+		LIMIT 1
+		""",
+		(label.lower(), label.lower()),
+	)
+	if exact:
+		return exact[0][0], "match", []
+
+	folded = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode().lower()
+	words = [
+		w
+		for w in re.sub(r"[^a-z0-9]+", " ", folded).split()
+		if len(w) >= 4 and w not in {"srl", "sa", "sas", "sociedad", "limitada"}
+	]
+	if not words:
+		return None, "missing", []
+	or_filters = [["supplier_name", "like", f"%{w}%"] for w in words[:4]]
+	hits = frappe.get_all(
+		"Supplier",
+		or_filters=or_filters,
+		fields=["name", "supplier_name"],
+		limit_page_length=8,
+		ignore_permissions=True,
+	)
+	names = []
+	for hit in hits:
+		shown = cstr(hit.supplier_name or hit.name).strip()
+		if shown not in names:
+			names.append(shown)
+	if len(names) == 1:
+		return hits[0].name, "match", []
+	return None, "missing", names
+
+
+def _reception_files(args: dict) -> tuple[list[dict], list[str]]:
+	from erpnext.erpnext_integrations.ecommerce_api.buying_api import _decode_upload_b64
+
+	raw = _parse_json(args.get("files"), args.get("files"))
+	if raw in (None, ""):
+		return [], []
+	if isinstance(raw, dict):
+		raw = [raw]
+	if not isinstance(raw, list):
+		return [], ["files must be a list of {file_name, content_b64}"]
+	if len(raw) > _RECEPTION_FILE_CAP:
+		return [], [f"At most {_RECEPTION_FILE_CAP} photos per reception"]
+	files, issues = [], []
+	for idx, row in enumerate(raw, start=1):
+		if not isinstance(row, dict):
+			issues.append(f"File {idx} must be an object")
+			continue
+		name = cstr(row.get("file_name") or "").strip() or f"entrega-{idx}.jpg"
+		try:
+			blob = _decode_upload_b64(row.get("content_b64"))
+		except Exception:
+			issues.append(f"File {idx} ({name}) is not valid base64")
+			continue
+		if not blob:
+			issues.append(f"File {idx} ({name}) is empty")
+			continue
+		if len(blob) > _RECEPTION_FILE_BYTES:
+			issues.append(f"File {idx} ({name}) is over 8 MB")
+			continue
+		files.append({"file_name": name, "content_b64": row.get("content_b64"), "bytes": len(blob)})
+	return files, issues
+
+
+def _reception_plan(args: dict) -> tuple[list[str], dict]:
+	"""(issues, details) for a goods reception read off a delivery photo. Writes nothing."""
+	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import resolve_default_warehouse
+
+	issues = []
+	supplier_label = cstr(args.get("supplier") or "").strip()
+	supplier, action, candidates = _match_supplier(supplier_label)
+	create_supplier = _sheet_flag(args.get("create_supplier"), False)
+	if not supplier_label:
+		issues.append("supplier is required — read it from the delivery note")
+	elif not supplier and create_supplier:
+		action = "create"
+	elif not supplier:
+		extra = f" Close matches: {', '.join(candidates)}." if candidates else ""
+		issues.append(
+			f"Supplier '{supplier_label}' was not found.{extra} Confirm the name or pass create_supplier=1."
+		)
+
+	reference = cstr(args.get("reference") or args.get("remito") or "").strip()
+	if not reference:
+		issues.append("reference is required (remito or factura number on the photo) so the same delivery is not received twice")
+
+	warehouse = resolve_default_warehouse(args.get("warehouse"))
+	if not warehouse:
+		issues.append("No warehouse — pass warehouse=<depósito name>")
+
+	lines_in = _parse_json(args.get("lines"), args.get("lines"))
+	if lines_in is None:
+		lines_in = _parse_json(args.get("items"), args.get("items"))
+	if not isinstance(lines_in, list) or not lines_in:
+		issues.append("lines must be a non-empty list of {item_code|barcode|name, qty, unit_cost?}")
+		lines_in = []
+	elif len(lines_in) > MAX_RESOLVE_LINES:
+		issues.append(f"At most {MAX_RESOLVE_LINES} lines per reception")
+		lines_in = []
+
+	resolved = []
+	for idx, row in enumerate(lines_in, start=1):
+		if not isinstance(row, dict):
+			issues.append(f"Line {idx} must be an object")
+			continue
+		qty = flt(row.get("qty") if row.get("qty") not in (None, "") else row.get("cantidad"))
+		if qty <= 0:
+			issues.append(f"Line {idx}: qty must be > 0")
+			continue
+		res = _resolve_line(
+			{
+				"item_code": row.get("item_code") or row.get("code"),
+				"barcode": row.get("barcode"),
+				"name": row.get("name") or row.get("item_name") or row.get("description"),
+			}
+		)
+		match = res.get("match")
+		name_guess = res.get("needs_review") and res.get("matched_by") == "name"
+		if not match or name_guess or (res.get("needs_review") and res.get("matched_by") not in ("item_code", "barcode")):
+			ident = cstr(row.get("item_code") or row.get("name") or row.get("barcode") or "?").strip()
+			alts = ", ".join(a["item_code"] for a in (res.get("alternatives") or [])[:3])
+			hint = f" (close: {alts})" if alts else ""
+			issues.append(f"Line {idx}: '{ident}' is not a single product{hint}")
+			continue
+		cost_raw = row.get("unit_cost", row.get("cost", row.get("rate")))
+		resolved.append(
+			{
+				"line": idx,
+				"item_code": match["item_code"],
+				"item_name": match.get("item_name"),
+				"qty": qty,
+				"unit_cost": _sheet_money(cost_raw) if cost_raw not in (None, "") else 0.0,
+				"stock_uom": match.get("stock_uom"),
+			}
+		)
+
+	files, file_issues = _reception_files(args)
+	issues.extend(file_issues)
+	if issues:
+		return issues, {}
+	summary = (
+		f"Receive {len(resolved)} line(s) from {supplier or supplier_label} "
+		f"into {warehouse}, ref {reference}."
+	)
+	return [], {
+		"summary": summary,
+		"supplier": supplier or supplier_label,
+		"supplier_action": action,
+		"reference": reference,
+		"warehouse": warehouse,
+		"lines": resolved,
+		"files": [{"file_name": f["file_name"], "bytes": f["bytes"]} for f in files],
+		"posts": "Material receipt (stock in) and a Compra. Photos are attached to that Compra.",
+	}
+
+
+def _apply_create_reception(args: dict) -> dict:
+	from erpnext.erpnext_integrations.ecommerce_api.api import commit_receiving_session
+	from erpnext.erpnext_integrations.ecommerce_api.buying_api import attach_po_file
+
+	issues, details = _reception_plan(args)
+	if issues:
+		frappe.throw("; ".join(issues))
+	supplier = details["supplier"]
+	if details.get("supplier_action") == "create":
+		from erpnext.erpnext_integrations.ecommerce_api.api import _get_or_create_named_supplier
+
+		supplier = _get_or_create_named_supplier(supplier)
+	canonical = {
+		"supplier": supplier,
+		"reference": details["reference"],
+		"warehouse": details["warehouse"],
+		"lines": [
+			{"item_code": line["item_code"], "qty": line["qty"], "unit_cost": line["unit_cost"]}
+			for line in details["lines"]
+		],
+	}
+	session_id = "mcp-recv-" + hashlib.sha256(
+		json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
+	).hexdigest()
+	result = commit_receiving_session(
+		session_id=session_id,
+		reference=details["reference"],
+		supplier=supplier,
+		warehouse=details["warehouse"],
+		lines=canonical["lines"],
+		draft_items=[],
+		create_purchase_order=1,
+	)
+	result = result or {}
+	attached = []
+	po_name = cstr(result.get("purchase_order") or "").strip()
+	files, _file_issues = _reception_files(args)
+	if po_name and files and not result.get("already_exists"):
+		for file_row in files:
+			try:
+				saved = attach_po_file(
+					name=po_name,
+					file_name=file_row["file_name"],
+					content_b64=file_row["content_b64"],
+					is_private=1,
+					create_documentos=1,
+				)
+				attached.append({"file_name": saved.get("file_name"), "file_url": saved.get("file_url")})
+			except Exception:
+				frappe.log_error(frappe.get_traceback(), "mcp reception attach photo")
+	return {
+		"stock_entry": result.get("stock_entry_id"),
+		"purchase_order": po_name or None,
+		"lot_names": result.get("lot_names") or [],
+		"already_exists": 1 if result.get("already_exists") else 0,
+		"supplier": supplier,
+		"warehouse": details["warehouse"],
+		"reference": details["reference"],
+		"lines": canonical["lines"],
+		"files": attached,
+	}
+
+
 def _workflow_catalog() -> list[dict]:
-	return [
+	"""Actions the tables and ops screens already run.
+
+	A workflow is that screen's button, calling the same Python function.
+	Opening the underlying DocType for a generic patch is a different, narrower
+	path (simple field edits). Money and stock documents stay closed there;
+	their screens are workflows. A new screen is added by a row in
+	``_SCREEN_ACTIONS`` plus a runner — not by a new MCP protocol.
+	"""
+	rows = [
 		{
 			"name": "classify_document",
 			"doctype": ARCHIVE_DOCTYPE,
@@ -1593,7 +2161,93 @@ def _workflow_catalog() -> list[dict]:
 				"required": ["trip_name", "stop_idx", "outcome"],
 			},
 		},
+		{
+			"name": "sync_promotions",
+			"doctype": "Pricing Rule",
+			"description": (
+				"Same list as Tablas → Promociones. Pass rows "
+				"[{item_code|barcode|name, offer_rate, offer_qty}] or csv_text (Excel saved as CSV; "
+				"columns Oferta / Cantidad / TAG or Producto). replace=1 (default) turns OFF every "
+				"promotion on that screen that this sheet does not write. The sheet writes the Oferta "
+				"rule (AT-<item>) through the same upsert the catalog uses, and turns the others off "
+				"with set_pricing_rule_disabled — the screen's own toggle. Coupons stay (separate list). "
+				"A sheet with no Oferta prices is refused unless allow_empty=1."
+			),
+			"args_schema": {
+				"type": "object",
+				"properties": {
+					"rows": {"type": "array", "description": "Promotions to keep"},
+					"csv_text": {"type": "string", "description": "Whole CSV/TSV. Used instead of rows when set."},
+					"replace": {
+						"type": "boolean",
+						"description": "1 (default): turn off catalog Oferta rules that are not on the sheet",
+					},
+					"allow_empty": {
+						"type": "boolean",
+						"description": "1: allow a sheet with zero offers to turn every catalog promotion off",
+					},
+				},
+				"required": [],
+			},
+		},
+		{
+			"name": "create_reception",
+			"doctype": "Purchase Order",
+			"description": (
+				"Same commit as the Receiving screen. Post a recepción from a delivery photo "
+				"uploaded in chat: supplier, remito/factura number, and lines read off the image. "
+				"Calls commit_receiving_session (Material Receipt + Compra) and attaches the photo "
+				"to the Compra. One delivery = one call. The same supplier + reference + lines is "
+				"received only once. Preview shows every line before stock moves. Do not create a "
+				"Stock Entry directly — that document is view-only; this screen action is the write."
+			),
+			"args_schema": {
+				"type": "object",
+				"properties": {
+					"supplier": {"type": "string", "description": "Name printed on the delivery"},
+					"reference": {"type": "string", "description": "Remito or factura number"},
+					"warehouse": {"type": "string", "description": "Defaults to the shop depósito"},
+					"create_supplier": {
+						"type": "boolean",
+						"description": "1 only after the user confirms a supplier that does not exist yet",
+					},
+					"lines": {
+						"type": "array",
+						"description": "{item_code|barcode|name, qty, unit_cost?}",
+					},
+					"files": {
+						"type": "array",
+						"description": "Optional photos {file_name, content_b64} attached to the Compra",
+					},
+				},
+				"required": ["supplier", "reference", "lines"],
+			},
+		},
 	]
+	for row in rows:
+		screen, same_as = _SCREEN_ACTIONS.get(row["name"], ("", ""))
+		row["screen"] = screen
+		row["same_as"] = same_as
+	return rows
+
+
+# Screen the user already has → the function that screen's button calls.
+# list_workflows advertises both. Generic DocType edit is not a substitute.
+_SCREEN_ACTIONS = {
+	"classify_document": ("Tablas → Documentos", "archivo_api.classify_archivo_entry"),
+	"attach_purchase_invoice": ("Tablas → Compras", "buying_api.attach_po_file"),
+	"create_order": ("Tablas → Pedidos", "create_guest_preorder"),
+	"create_driver": ("Logística → Choferes", "tms quick-create driver"),
+	"save_employee": ("Tablas → Empleados", "employee_api.save_employee"),
+	"reprice_order": ("Tablas → Pedidos", "reprice_guest_preorder_from_price_list"),
+	"update_order_lines": ("Tablas → Pedidos", "update_guest_preorder_items"),
+	"set_preorder_status": ("Tablas → Pedidos", "set_guest_preorder_status"),
+	"convert_lead": ("Tablas → CRM", "convert_lead_to_customer"),
+	"assign_customer_seller": ("Tablas → CRM", "set customer sellers"),
+	"mark_stop_outcome": ("Logística → Viajes", "tms_api.admin_record_stop_outcome"),
+	"sync_promotions": ("Tablas → Promociones", "list_pricing_rules + set_pricing_rule_disabled"),
+	"create_reception": ("Recepción", "commit_receiving_session"),
+}
 
 
 def _order_lines_arg(args: dict) -> list[dict]:
@@ -1852,6 +2506,10 @@ def _workflow_preview(name: str, args: dict) -> tuple[list[str], dict | None]:
 		}
 	if name == "attach_purchase_invoice":
 		return _attach_purchase_invoice_preview(args)
+	if name == "sync_promotions":
+		return _sync_promotions_plan(args)
+	if name == "create_reception":
+		return _reception_plan(args)
 	return _workflow_preview_issues(name, args), None
 
 
@@ -2083,6 +2741,10 @@ def _run_attach_purchase_invoice(args: dict) -> dict:
 def _run_workflow(name: str, args: dict):
 	if name == "attach_purchase_invoice":
 		return _run_attach_purchase_invoice(args)
+	if name == "sync_promotions":
+		return _apply_sync_promotions(args)
+	if name == "create_reception":
+		return _apply_create_reception(args)
 	if name == "create_driver":
 		return _run_create_driver(args)
 	if name == "save_employee":
@@ -2266,6 +2928,170 @@ def mcp_run_workflow(mcp_token=None, workflow=None, args=None, confirm=0, previe
 		return {"workflow": workflow, "applied": True, "result": _sanitize_output(_json_safe(result))}
 
 	return _impl(mcp_token, workflow, args, confirm, preview_id)
+
+
+# ---------------------------------------------------------------------------
+# Tables (table_specs): edit what a /tables/* screen shows, under its rules
+# ---------------------------------------------------------------------------
+
+MAX_TABLE_EDIT_ROWS = 50
+MAX_TABLE_ROWS = 100
+
+
+def _table_for_mcp(table, *, write: bool):
+	"""Resolve a spec table and apply both gates: the matrix and the table's app permission."""
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import _require_app_permission
+	from erpnext.erpnext_integrations.ecommerce_api.table_specs import get_table
+
+	t = get_table(table)
+	matrix = _matrix()
+	for dt in t.view_doctypes:
+		_can_view(matrix, dt)
+	_require_app_permission(t.permission)
+	return t, matrix
+
+
+def _mcp_column_lock(matrix: dict, doctype: str | None) -> str | None:
+	"""Why the MCP key can't edit this column (matrix), or None."""
+	if not doctype:
+		return None
+	try:
+		_can_edit(matrix, doctype)
+	except frappe.PermissionError as e:
+		return cstr(e)
+	return None
+
+
+def _table_catalog() -> list[dict]:
+	from erpnext.erpnext_integrations.ecommerce_api.table_specs import get_table, table_ids
+
+	return [{"id": t, "title": get_table(t).title, "screen": f"/tables/{t}"} for t in table_ids()]
+
+
+@frappe.whitelist()
+def mcp_describe_table(mcp_token=None, table=None, context=None):
+	"""A table's columns as the grid defines them: meaning, format, editable or why not."""
+
+	@_guard("describe_table", payload=lambda: {"table": table, "context": context})
+	def _impl(mcp_token, table, context):
+		from erpnext.erpnext_integrations.ecommerce_api.table_specs import parse_context
+
+		ctx = _ctx(mcp_token)
+		frappe.local._mcp_ctx = ctx
+		t, matrix = _table_for_mcp(table, write=False)
+		spec = t.describe(parse_context(context))
+		for col in spec["columns"]:
+			lock = _mcp_column_lock(matrix, col.get("doctype"))
+			if col.get("editable") and lock:
+				col["mcp_locked"] = lock
+		if any(c.get("doctype") is None and c.get("editable") for c in spec["columns"]):
+			spec["row_doctypes"] = getattr(t, "DOCTYPE_BY_KIND", None)
+		return _json_safe(spec)
+
+	return _impl(mcp_token, table, context)
+
+
+@frappe.whitelist()
+def mcp_list_table_rows(mcp_token=None, table=None, search=None, limit=20, context=None):
+	"""Rows as the grid shows them: each column's value and, when locked, why."""
+
+	@_guard("list_table_rows", payload=lambda: {"table": table, "search": search, "context": context})
+	def _impl(mcp_token, table, search, limit, context):
+		from erpnext.erpnext_integrations.ecommerce_api.table_specs import parse_context
+
+		ctx = _ctx(mcp_token)
+		frappe.local._mcp_ctx = ctx
+		t, _matrix_unused = _table_for_mcp(table, write=False)
+		tctx = parse_context(context)
+		n = max(1, min(int(flt(limit) or 20), MAX_TABLE_ROWS))
+		rows = t.list_rows(tctx, cstr(search).strip(), n)
+		return _sanitize_output(_json_safe({"table": t.id, "rows": [t.cells(r, tctx, "en") for r in rows]}))
+
+	return _impl(mcp_token, table, search, limit, context)
+
+
+def _table_edits_arg(edits) -> list[dict]:
+	edits = _parse_json(edits, edits)
+	if isinstance(edits, dict):
+		edits = [edits]
+	if not isinstance(edits, list) or not edits:
+		frappe.throw(_("edits must be a list of {row_key, changes: {column: value}}"))
+	if len(edits) > MAX_TABLE_EDIT_ROWS:
+		frappe.throw(_("At most {0} rows per table edit").format(MAX_TABLE_EDIT_ROWS))
+	out = []
+	for e in edits:
+		if not isinstance(e, dict) or not cstr(e.get("row_key")).strip() or not isinstance(e.get("changes"), dict):
+			frappe.throw(_("Each edit needs row_key and changes: {column: value}"))
+		out.append({"row_key": cstr(e["row_key"]).strip(), "changes": e["changes"]})
+	return out
+
+
+@frappe.whitelist()
+def mcp_table_edit(mcp_token=None, table=None, edits=None, context=None, confirm=0, preview_id=None):
+	"""Edit table cells under the table's rules. ``confirm=0`` validates every row
+	and returns the before/after diff + ``preview_id``; ``confirm=1`` applies the
+	identical edits (each row is one domain save, the same one the grid makes)."""
+
+	@_guard("table_edit", payload=lambda: {"table": table, "edits": edits, "context": context, "confirm": confirm})
+	def _impl(mcp_token, table, edits, context, confirm, preview_id):
+		from erpnext.erpnext_integrations.ecommerce_api.table_specs import parse_context
+
+		ctx = _ctx(mcp_token, write=True)
+		frappe.local._mcp_ctx = ctx
+		t, matrix = _table_for_mcp(table, write=True)
+		tctx = parse_context(context)
+		rows = _table_edits_arg(edits)
+		signed = {"op": "table_edit", "table": t.id, "edits": rows, "context": tctx}
+
+		if not cint_confirm(confirm):
+			preview, issues = [], []
+			for e in rows:
+				try:
+					plan = t.plan(e["row_key"], e["changes"], tctx)
+					for d in plan["diff"]:
+						lock = _mcp_column_lock(matrix, t.doctype_for(t.column(d["column"], tctx), plan["facts"]))
+						if lock:
+							frappe.throw(lock, frappe.PermissionError)
+					preview.append({"row_key": plan["row_key"], "changes": plan["diff"]})
+				except Exception as ex:
+					if not isinstance(ex, (frappe.ValidationError, frappe.PermissionError, frappe.DoesNotExistError)):
+						raise
+					issues.append({"row_key": e["row_key"], "error": cstr(ex)})
+			if issues:
+				return {
+					"table": t.id,
+					"applied": False,
+					"requires_confirm": False,
+					"preview": _json_safe(preview),
+					"issues": issues,
+					"hint": "Fix or drop these rows (ask the user if a value is unclear), then preview again.",
+				}
+			return {
+				"table": t.id,
+				"applied": False,
+				"requires_confirm": True,
+				"preview": _json_safe(preview),
+				"preview_id": _remember_preview(ctx, signed),
+				"expires_in_sec": PREVIEW_TTL_SEC,
+				"hint": "Show the user every row as column / current / new, then call apply with the same edits and this preview_id.",
+			}
+
+		_consume_preview(ctx, signed, preview_id)
+		results = []
+		for e in rows:
+			try:
+				out = t.edit_row(e["row_key"], e["changes"], tctx)
+				results.append({"row_key": e["row_key"], "ok": True, "applied": out["applied"], "changes": out["diff"]})
+			except Exception as ex:
+				frappe.db.rollback()
+				results.append({"row_key": e["row_key"], "ok": False, "error": cstr(ex)})
+		return {
+			"table": t.id,
+			"applied": any(r.get("applied") for r in results),
+			"results": _sanitize_output(_json_safe(results)),
+		}
+
+	return _impl(mcp_token, table, edits, context, confirm, preview_id)
 
 
 # ---------------------------------------------------------------------------
