@@ -87,6 +87,10 @@ def run():
 
 	def check(label, fn):
 		try:
+			# The whole suite runs inside a minute or two: each check gets its own budget.
+			cache = frappe.cache()
+			for bucket in list(cache.scan_iter("mcp-rl:*")):  # raw keys, as incr() writes them
+				cache.execute_command("DEL", bucket)
 			fn()
 			print(f"  ✓ {label}")
 		except Exception as e:
@@ -407,6 +411,109 @@ def run():
 
 		check("get_record: Pedido rate-0 lines show the Órdenes list-price fallback", in_request(pedido_view_soft_fill))
 
+		def price_consistency():
+			"""Promotions, discounts and previews: what the assistant shows is what is saved."""
+			from erpnext.erpnext_integrations.ecommerce_api import api
+
+			run_wf = mcp_api.mcp_run_workflow
+			item_group = frappe.db.get_value("Item", item_code, "item_group")
+			rule = api.save_pricing_rule(
+				{
+					"title": f"{PROBE_TAG} group 10%", "apply_on": "Item Group", "applicable_groups": [item_group],
+					"rate_or_discount": "Discount Percentage", "discount_percentage": 10, "payment_methods": ["Cash"],
+				}
+			)["name"]
+			created.append(("Pricing Rule", rule))
+			# A save that does not send the payment limit (the promotion form) keeps it.
+			doc = api.get_pricing_rule(rule)
+			doc.pop("payment_methods")
+			api.save_pricing_rule(dict(doc))
+			assert api.get_pricing_rule(rule)["payment_methods"] == ["Cash"], api.get_pricing_rule(rule)
+
+			# Shop price (group promotion) when no rate is given; plain list on request.
+			args = {"items": [{"item_code": item_code, "qty": 2}]}
+			pv = run_wf(token, "create_order", args, 0)
+			line = pv["details"]["lines"][0]
+			assert line["rate"] == 4770 and line["rate_source"] == "promotion" and line["promotion"] == rule, line
+			plain = run_wf(token, "create_order", {**args, "apply_promotions": 0}, 0)["details"]
+			assert plain["estimated_total"] == 10600, plain
+
+			# The promotion ends between preview and apply → nothing is written.
+			api.set_pricing_rule_disabled(rule, 1)
+			msg = _expect_raise(frappe.ValidationError, run_wf, token, "create_order", args, 1, preview_id=pv["preview_id"])
+			assert "changed since the preview" in msg, msg
+			api.set_pricing_rule_disabled(rule, 0)
+			pv = run_wf(token, "create_order", args, 0)
+			res = run_wf(token, "create_order", args, 1, preview_id=pv["preview_id"])["result"]
+			so_name = res["preorder_name"]
+			created.append(("Sales Order", so_name))
+			assert flt(frappe.db.get_value("Sales Order", so_name, "grand_total")) == pv["details"]["estimated_total"] == 9540
+
+			# Discount: set, kept when omitted, shown in pedido_view, removed with 0.
+			def lines(qty, **extra):
+				upd = {"name": so_name, "items": [{"item_code": item_code, "qty": qty}], **extra}
+				pv = run_wf(token, "update_order_lines", upd, 0)
+				run_wf(token, "update_order_lines", upd, 1, preview_id=pv["preview_id"])
+				total = flt(frappe.db.get_value("Sales Order", so_name, "grand_total"))
+				assert total == pv["details"]["to_total"], (total, pv["details"])
+				return total
+
+			assert lines(2, additional_discount_amount=540) == 9000
+			assert lines(3) == 13770, "discount lost"
+			view = mcp_api.mcp_get_record(token, "Sales Order", so_name)["pedido_view"]
+			assert view["shown_total"] == 13770 and view["discount"] == 540, view
+			assert "promotion" in run_wf(token, "reprice_order", {"name": so_name}, 0)["details"]["lines"][0]["note"]
+			assert lines(2, additional_discount_amount=0) == 9540
+
+			for bad in (
+				[{"item_code": item_code, "qty": 1, "rate": -5}],
+				[{"item_code": item_code, "qty": 1}, {"item_code": item_code, "qty": 2}],
+			):
+				out = run_wf(token, "create_order", {"items": bad}, 0)
+				assert out["issues"] and not out.get("preview_id"), out
+
+			# Generic writes: refused where a workflow owns the money, checked elsewhere.
+			_expect_raise(
+				frappe.PermissionError, mcp_api.mcp_update_record, token, "Sales Order", so_name, {"discount_amount": 5}, 0
+			)
+			for fields in ({"discount_percentage": 140}, {"rate": -1}, {"valid_from": "2026-05-02", "valid_upto": "2026-05-01"}):
+				_expect_raise(frappe.ValidationError, mcp_api.mcp_update_record, token, "Pricing Rule", rule, fields, 0)
+			change = {"rule_description": "texto nuevo"}
+			pv = mcp_api.mcp_update_record(token, "Pricing Rule", rule, change, 0)
+			mcp_api.mcp_update_record(token, "Pricing Rule", rule, change, 1, preview_id=pv["preview_id"])
+			assert api.get_pricing_rule(rule)["payment_methods"] == ["Cash"], "payment limit lost"
+
+			# Sheet: box total → unit price; an ended rule comes back; useless and repeated offers are reported.
+			api.delete_pricing_rule(rule)
+			name = api._airtable_oferta_rule_name(item_code)
+			created.append(("Pricing Rule", name))
+			sheet = {"rows": [{"item_code": item_code, "offer_rate": 24000, "offer_qty": "x6"}], "replace": 0}
+			pv = run_wf(token, "sync_promotions", sheet, 0)
+			kept = pv["details"]["kept"][0]
+			assert kept["unit_offer"] == 4000 and kept["min_qty"] == 6 and kept["lowers_price"], kept
+			run_wf(token, "sync_promotions", sheet, 1, preview_id=pv["preview_id"])
+			assert flt(frappe.db.get_value("Pricing Rule", name, "rate")) == 4000
+			frappe.db.set_value("Pricing Rule", name, {"valid_from": "2026-01-01", "valid_upto": "2026-01-31"})
+			frappe.db.commit()
+			pv = run_wf(token, "sync_promotions", sheet, 0)
+			run_wf(token, "sync_promotions", sheet, 1, preview_id=pv["preview_id"])
+			assert name in [r["name"] for r in api.get_active_promotions()], "ended offer still off"
+			# Editing the rate on the screen wins over the sheet's box total.
+			doc = api.get_pricing_rule(name)
+			api.save_pricing_rule({**doc, "rate": 3000})
+			got = api.apply_cart_promotions([{"item_code": item_code, "qty": 6, "rate": 5300}])["line_discounts"]
+			assert flt(got[0]["discount_amount"]) == (5300 - 3000) * 6, got
+			dear = run_wf(
+				token, "sync_promotions", {"rows": [{"item_code": item_code, "offer_rate": 9000}], "replace": 0}, 0
+			)["details"]
+			assert dear["no_effect"] == [item_code], dear
+			twice = run_wf(token, "sync_promotions", {"rows": sheet["rows"] * 2, "replace": 0}, 0)
+			assert twice["issues"] and not twice.get("preview_id"), twice
+			api.delete_pricing_rule(name)
+			assert mcp_api._sheet_money(1.125) == 1.125 and mcp_api._sheet_money("15.200") == 15200
+
+		check("prices: promotions, discounts, stale previews, generic writes, sheet offers", in_request(price_consistency))
+
 		def driver_workflow():
 			# Regression: generic create left bare Drivers with no Employee (invisible in Employees).
 			full_name = f"{PROBE_TAG} Chofer {uuid.uuid4().hex[:6]}"
@@ -549,6 +656,7 @@ def run():
 				{
 					"doctype": "Pricing Rule",
 					"title": f"{PROBE_TAG} manual",
+					"currency": frappe.db.get_value("Pricing Rule", keep_rule, "currency"),
 					"selling": 1,
 					"apply_on": "Item Code",
 					"price_or_product_discount": "Price",
@@ -568,6 +676,7 @@ def run():
 					"doctype": "Pricing Rule",
 					"name": coupon_rule,
 					"title": f"{PROBE_TAG} coupon",
+					"currency": manual.currency,
 					"selling": 1,
 					"coupon_code_based": 1,
 					"apply_on": "Item Code",

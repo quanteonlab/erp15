@@ -779,6 +779,15 @@ def _import_order_group(order_code: str, group_rows: list[dict], company: str | 
 
 def import_rutas_orders_csv(csv_text=None, pin=None, company=None) -> dict:
 	"""Parse CSV and create/update Pedido+Remito (or delete). Per-row errors."""
+	before = (frappe.flags.in_import, frappe.flags.mute_emails)
+	try:
+		return _import_rutas_orders_csv(csv_text, pin, company)
+	finally:
+		# Left on, every later insert in this process would skip its default values.
+		frappe.flags.in_import, frappe.flags.mute_emails = before
+
+
+def _import_rutas_orders_csv(csv_text, pin, company) -> dict:
 	from erpnext.erpnext_integrations.ecommerce_api.tms_api import _require_rutas_order_pin
 	from erpnext.erpnext_integrations.ecommerce_api.company_context import resolve_company
 

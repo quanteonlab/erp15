@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import time
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, flt
+from frappe.utils import cint, cstr, flt, getdate
 
 from erpnext.erpnext_integrations.ecommerce_api.item_pricing import effective_item_price, effective_item_rates
 
@@ -148,7 +149,51 @@ REACT_SURFACE_DOCTYPES = {
 }
 # Fields whose generic patch is lossy: a child-table patch REPLACES the list, so
 # adding members by patching Employee Group would drop everyone not echoed back.
-FIELD_VIA_WORKFLOW = {("Employee Group", "employee_list"): "save_employee"}
+FIELD_VIA_WORKFLOW = {
+	("Employee Group", "employee_list"): "save_employee",
+	# A generic patch skips kg billing, the coupon / discount and the armado reopen.
+	("Sales Order", "items"): "update_order_lines",
+	("Sales Order", "discount_amount"): "update_order_lines",
+	("Sales Order", "additional_discount_percentage"): "update_order_lines",
+}
+
+
+def _require_sane_prices(doc) -> None:
+	"""Price / promotion checks ERPNext does not make, for generic record writes."""
+	fields = {
+		"Pricing Rule": ("rate", "discount_amount", "discount_percentage", "min_qty", "max_qty", "min_amt", "max_amt"),
+		"Item Price": ("price_list_rate",),
+	}.get(doc.doctype)
+	if not fields:
+		return
+	for field in fields:
+		if flt(doc.get(field)) < 0:
+			frappe.throw(_("{0} cannot be negative").format(field), frappe.ValidationError)
+	start, end = doc.get("valid_from"), doc.get("valid_upto")
+	if start and end and getdate(start) > getdate(end):
+		frappe.throw(_("valid_from is after valid_upto"), frappe.ValidationError)
+	if doc.doctype == "Pricing Rule":
+		if flt(doc.get("discount_percentage")) > 100:
+			frappe.throw(_("discount_percentage cannot be above 100"), frappe.ValidationError)
+		if flt(doc.get("max_qty")) and flt(doc.get("max_qty")) < flt(doc.get("min_qty")):
+			frappe.throw(_("max_qty is below min_qty"), frappe.ValidationError)
+
+
+def _keep_rule_markers(doc, before: dict) -> None:
+	"""rule_description holds machine tags (offer style, payment limit, box total): a text
+	edit must not lose them, and a new rate / quantity must not be overruled by them."""
+	from erpnext.erpnext_integrations.ecommerce_api.api import _drop_imported_offer_terms, _offer_terms_changed
+
+	if doc.doctype != "Pricing Rule":
+		return
+	old, text = cstr(before.get("rule_description")), cstr(doc.get("rule_description"))
+	for tag in re.findall(r"\[(?:promo_style|payment_methods)=[^\]]*\]", old, flags=re.I):
+		if tag.split("=")[0].lower() not in text.lower():
+			text = f"{text} {tag}".strip()
+	if _offer_terms_changed(before, doc):
+		text = _drop_imported_offer_terms(text)
+	if text != cstr(doc.get("rule_description")):
+		doc.rule_description = text
 
 
 def _require_generic_write(doctype: str, *, for_create: bool = False) -> None:
@@ -282,14 +327,19 @@ def _payload_digest(payload) -> str:
 	return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _remember_preview(ctx: dict, payload) -> str:
-	"""Store the digest of a previewed write; apply must present the returned id."""
+def _remember_preview(ctx: dict, payload, shown=None) -> str:
+	"""Store the digest of a previewed write; apply must present the returned id.
+
+	``shown``: the current values / prices the preview displayed. Apply passes them
+	again, so an approval never lands on numbers that changed in between.
+	"""
 	preview_id = secrets.token_hex(8)
-	frappe.cache().set_value(_preview_key(ctx, preview_id), _payload_digest(payload), expires_in_sec=PREVIEW_TTL_SEC)
+	stored = f"{_payload_digest(payload)}|{_payload_digest(_json_safe(shown))}"
+	frappe.cache().set_value(_preview_key(ctx, preview_id), stored, expires_in_sec=PREVIEW_TTL_SEC)
 	return preview_id
 
 
-def _consume_preview(ctx: dict, payload, preview_id) -> None:
+def _consume_preview(ctx: dict, payload, preview_id, shown=None) -> None:
 	"""Single-use: the apply payload must be byte-identical to what was previewed."""
 	preview_id = str(preview_id or "").strip()
 	if not preview_id:
@@ -301,8 +351,13 @@ def _consume_preview(ctx: dict, payload, preview_id) -> None:
 	stored = frappe.cache().get_value(key)
 	if not stored:
 		frappe.throw(_("preview_id {0} is unknown, expired or already used — preview again").format(preview_id))
-	if stored != _payload_digest(payload):
+	payload_digest, _sep, shown_digest = cstr(stored).partition("|")
+	if payload_digest != _payload_digest(payload):
 		frappe.throw(_("Payload differs from the previewed one — preview the new values and show them to the user"))
+	if shown_digest != _payload_digest(_json_safe(shown)):
+		frappe.throw(
+			_("Prices or values changed since the preview — nothing was written. Preview again and show the user the new numbers")
+		)
 	frappe.cache().delete_value(key)
 
 
@@ -431,7 +486,7 @@ def _validate_fields(doctype: str, fields, *, for_create: bool) -> dict:
 		workflow = FIELD_VIA_WORKFLOW.get((doctype, key))
 		if workflow:
 			frappe.throw(
-				_("{0}.{1} is changed through run_workflow('{2}') (per employee, groups=[…])").format(
+				_("{0}.{1} is changed through run_workflow('{2}')").format(
 					doctype, key, workflow
 				),
 				frappe.PermissionError,
@@ -740,6 +795,7 @@ def _pedido_view(so) -> dict | None:
 		_guest_preorder_estimated_total,
 		_guest_preorder_line_amount,
 		_is_guest_preorder_sales_order,
+		_so_doc_discount_amount,
 		get_item_prices_bulk,
 	)
 
@@ -782,7 +838,8 @@ def _pedido_view(so) -> dict | None:
 				"rate_source": source,
 			}
 		)
-	shown_total = max(ui_total - flt(getattr(so, "additional_discount_amount", None) or 0), 0.0)
+	discount = _so_doc_discount_amount(so)
+	shown_total = max(ui_total - discount, 0.0)
 	document_total = _guest_preorder_estimated_total(so)
 	notes = []
 	if unpriced:
@@ -802,6 +859,8 @@ def _pedido_view(so) -> dict | None:
 		)
 	return {
 		"price_list": price_list,
+		"discount": discount,
+		"coupon_code": so.get("coupon_code") or None,
 		"shown_total": shown_total,
 		"document_total": document_total,
 		"currency": so.currency,
@@ -1256,6 +1315,11 @@ def mcp_update_record(mcp_token=None, doctype=None, name=None, fields=None, conf
 		diff = [
 			_diff_entry(doctype, fieldname, doc.get(fieldname), value) for fieldname, value in changes.items()
 		]
+		before = {k: doc.get(k) for k in ("rate", "min_qty", "rule_description")}
+		for fieldname, value in changes.items():
+			doc.set(fieldname, value)
+		_require_sane_prices(doc)
+		_keep_rule_markers(doc, before)
 		signed = {"op": "update", "doctype": doctype, "name": name, "fields": changes}
 		if not cint_confirm(confirm):
 			return {
@@ -1264,12 +1328,10 @@ def mcp_update_record(mcp_token=None, doctype=None, name=None, fields=None, conf
 				"preview": diff,
 				"requires_confirm": True,
 				"applied": False,
-				"preview_id": _remember_preview(ctx, signed),
+				"preview_id": _remember_preview(ctx, signed, diff),
 				"expires_in_sec": PREVIEW_TTL_SEC,
 			}
-		_consume_preview(ctx, signed, preview_id)
-		for fieldname, value in changes.items():
-			doc.set(fieldname, value)
+		_consume_preview(ctx, signed, preview_id, diff)
 		doc.save(ignore_permissions=True)
 		frappe.db.commit()
 		return {
@@ -1302,6 +1364,7 @@ def mcp_create_record(mcp_token=None, doctype=None, fields=None, confirm=0, prev
 		_can_edit(_matrix(), doctype)
 		_require_generic_write(doctype, for_create=True)
 		changes = _validate_fields(doctype, _parse_json(fields, fields), for_create=True)
+		_require_sane_prices(frappe.get_doc({"doctype": doctype, **changes}))
 		signed = {"op": "create", "doctype": doctype, "fields": changes}
 		if not cint_confirm(confirm):
 			return {
@@ -1350,7 +1413,7 @@ _ORDER_LINE_SCHEMA = {
 		"qty": {"type": "number"},
 		"rate": {
 			"type": "number",
-			"description": "Optional. Omit to use the current price-list price; set it to copy a document exactly.",
+			"description": "Optional. Omit to use the shop price (price list + active promotions); set it to copy a document exactly.",
 		},
 		"uom": {"type": "string"},
 	},
@@ -1407,6 +1470,8 @@ def _fold_header(value) -> str:
 
 def _sheet_money(raw) -> float:
 	"""15200, 15.200 (AR thousands) and 15200,50 → a float. Empty → 0."""
+	if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+		return flt(raw)  # a JSON number is exact: 1.125 is not 1125
 	s = cstr(raw).strip().replace("$", "").replace(" ", "")
 	if not s or s.lower() in ("null", "none", "undefined", "-"):
 		return 0.0
@@ -1556,7 +1621,10 @@ def _sync_promotions_plan(args: dict) -> tuple[list[str], dict]:
 	if len(rows) > _PROMO_ROW_CAP:
 		return [f"At most {_PROMO_ROW_CAP} rows per call ({len(rows)} given)."], {}
 
-	keep_codes = set()
+	from erpnext.erpnext_integrations.ecommerce_api.api import _airtable_offer_terms, _resolve_rate_rule_offer
+
+	price_list = _default_selling_price_list()
+	keep_codes = {}
 	on_sheet = []
 	for idx, row in enumerate(rows, start=1):
 		offer = _sheet_money(row.get("offer_rate"))
@@ -1589,8 +1657,23 @@ def _sync_promotions_plan(args: dict) -> tuple[list[str], dict]:
 			"offer_qty": qty_label or None,
 		}
 		if offer > 0:
-			keep_codes.add(code)
+			if code in keep_codes:
+				issues.append(
+					f"Row {idx}: {code} already has an offer on row {keep_codes[code]} — a product holds one Oferta, keep one row"
+				)
+				continue
+			keep_codes[code] = idx
 			entry["action"] = "keep"
+			eff = effective_item_price(code, price_list)
+			list_rate = flt(eff.price_list_rate) if eff else 0.0
+			min_qty, rate, pack_total = _airtable_offer_terms(code, match.get("item_name"), offer, qty_label, list_rate)
+			unit, min_qty = _resolve_rate_rule_offer(
+				{"rate": rate, "min_qty": min_qty, "rule_description": f"pack_total={pack_total:g}" if pack_total else ""},
+				list_rate,
+				item_name=match.get("item_name"),
+			)
+			entry.update(list_rate=list_rate or None, unit_offer=flt(unit, 2), min_qty=min_qty)
+			entry["lowers_price"] = bool(list_rate and unit < list_rate)
 		else:
 			entry["action"] = "not_a_promotion"
 		on_sheet.append(entry)
@@ -1628,6 +1711,7 @@ def _sync_promotions_plan(args: dict) -> tuple[list[str], dict]:
 			)
 
 	kept = [r for r in on_sheet if r["action"] == "keep"]
+	no_effect = [r["item_code"] for r in kept if not r["lowers_price"]]
 	summary = (
 		f"Keep {len(kept)} promotion(s) from the sheet. "
 		f"Turn off {len(turn_off)} on Tablas → Promociones that are not on it."
@@ -1637,7 +1721,9 @@ def _sync_promotions_plan(args: dict) -> tuple[list[str], dict]:
 	return [], {
 		"replace": replace,
 		"screen": "Tablas → Promociones",
-		"summary": summary,
+		"summary": summary
+		+ (f" {len(no_effect)} offer(s) do not lower the price, so nobody gets them: tell the user." if no_effect else ""),
+		"no_effect": no_effect,
 		"kept": kept[:_PROMO_PREVIEW_CAP],
 		"kept_count": len(kept),
 		"turn_off": turn_off[:_PROMO_PREVIEW_CAP],
@@ -1658,8 +1744,8 @@ def cint_rule_off(rule) -> bool:
 def _apply_sync_promotions(args: dict) -> dict:
 	from erpnext.erpnext_integrations.ecommerce_api.api import (
 		_airtable_oferta_rule_name,
+		_promo_style_from_rule,
 		_upsert_airtable_oferta_promotion,
-		set_pricing_rule_disabled,
 	)
 
 	issues, details = _sync_promotions_plan(args)
@@ -1680,12 +1766,17 @@ def _apply_sync_promotions(args: dict) -> dict:
 		if offer <= 0:
 			continue
 		keep_codes.add(code)
+		eff = effective_item_price(code, _default_selling_price_list())
 		action = _upsert_airtable_oferta_promotion(
 			code,
 			match.get("item_name"),
 			offer,
 			row.get("offer_qty"),
-			promo_style="threshold",
+			# A pack offer ("3x") stays one: the sheet has no column for it.
+			promo_style=_promo_style_from_rule(
+				{"rule_description": frappe.db.get_value("Pricing Rule", _airtable_oferta_rule_name(code), "rule_description")}
+			),
+			unit_list_rate=flt(eff.price_list_rate) if eff else None,
 		)
 		if action == "created":
 			created += 1
@@ -1700,7 +1791,8 @@ def _apply_sync_promotions(args: dict) -> dict:
 		for rule in _promotions_screen_rules():
 			if rule.get("name") in keep_names or cint_rule_off(rule):
 				continue
-			set_pricing_rule_disabled(rule["name"], 1)
+			# set_pricing_rule_disabled commits one by one; here it is all or nothing.
+			frappe.db.set_value("Pricing Rule", rule["name"], "disable", 1)
 			turned_off.append(rule["name"])
 	frappe.db.commit()
 	return {
@@ -1996,8 +2088,9 @@ def _workflow_catalog() -> list[dict]:
 			"doctype": "Sales Order",
 			"description": (
 				"Create a Pedido (Sales Order in the Órdenes pipeline) in one step — same path as the "
-				"catalog/Operaciones create. Lines without a rate get the current price-list price; "
-				"lines with a rate keep it (copying a PDF/quote exactly). initial_status Orden submits it. "
+				"catalog/Operaciones create. Lines without a rate get the price the shop charges: price list "
+				"plus active promotions (rate_source=promotion). Lines with a rate keep it (copying a "
+				"PDF/quote exactly). apply_promotions=0 uses the plain list price. initial_status Orden submits it. "
 				"The preview prices every line and flags unknown items."
 			),
 			"args_schema": {
@@ -2009,6 +2102,7 @@ def _workflow_catalog() -> list[dict]:
 					"delivery_date": {"type": "string", "description": "YYYY-MM-DD; default next business day"},
 					"price_list": {"type": "string"},
 					"notes": {"type": "string"},
+					"apply_promotions": {"type": "boolean", "description": "Default 1"},
 				},
 				"required": ["items"],
 			},
@@ -2063,7 +2157,8 @@ def _workflow_catalog() -> list[dict]:
 			"doctype": "Sales Order",
 			"description": (
 				"Reset every line rate of a Pedido (draft or submitted, no cancel) to the current "
-				"price-list price. The preview lists each line's current → new rate and the new total."
+				"price-list price. This removes promotion prices (the preview says which lines have an active "
+				"one); the order's discount stays. The preview lists each line's current → new rate and the new total."
 			),
 			"args_schema": {
 				"type": "object",
@@ -2077,7 +2172,8 @@ def _workflow_catalog() -> list[dict]:
 			"description": (
 				"Replace the lines of a Pedido (draft or submitted, no cancel). Send the FULL new list: "
 				"lines not included are removed. A line without rate keeps its current rate, or gets the "
-				"price-list price if it is new."
+				"shop price (list + active promotions) if it is new. The order's discount stays unless "
+				"additional_discount_amount is sent (0 removes it)."
 			),
 			"args_schema": {
 				"type": "object",
@@ -2171,7 +2267,8 @@ def _workflow_catalog() -> list[dict]:
 				"promotion on that screen that this sheet does not write. The sheet writes the Oferta "
 				"rule (AT-<item>) through the same upsert the catalog uses, and turns the others off "
 				"with set_pricing_rule_disabled — the screen's own toggle. Coupons stay (separate list). "
-				"A sheet with no Oferta prices is refused unless allow_empty=1."
+				"A sheet with no Oferta prices is refused unless allow_empty=1. One row per product. "
+				"The preview says which offers do not lower the price (lowers_price=false)."
 			),
 			"args_schema": {
 				"type": "object",
@@ -2233,6 +2330,8 @@ def _workflow_catalog() -> list[dict]:
 
 # Screen the user already has → the function that screen's button calls.
 # list_workflows advertises both. Generic DocType edit is not a substitute.
+_PRICE_WORKFLOWS = {"create_order", "reprice_order", "update_order_lines", "sync_promotions"}
+
 _SCREEN_ACTIONS = {
 	"classify_document": ("Tablas → Documentos", "archivo_api.classify_archivo_entry"),
 	"attach_purchase_invoice": ("Tablas → Compras", "buying_api.attach_po_file"),
@@ -2275,47 +2374,95 @@ def _guest_preorder(name: str):
 	return so
 
 
-def _priced_lines(items: list[dict], price_list: str, current: dict | None = None):
-	"""Resolve + price lines the way the apply will. Returns (lines, total, issues)."""
-	from erpnext.erpnext_integrations.ecommerce_api.api import _item_codes_for_barcode
+def _priced_lines(
+	items: list[dict], price_list: str, current: dict | None = None, *, promotions: bool = True
+):
+	"""Resolve + price lines the way the apply will. Returns (lines, total, issues).
+
+	``current``: item_code → Sales Order Item already on the order (keeps its rate).
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_is_weight_sell_uom,
+		_item_codes_for_barcode,
+		promo_net_rates,
+	)
 
 	current = current or {}
-	lines, issues, total = [], [], 0.0
+	lines, issues, seen = [], [], {}
 	for idx, row in enumerate(items, start=1):
 		raw = cstr(row.get("item_code")).strip()
 		code = raw if frappe.db.exists("Item", raw) else next(iter(_item_codes_for_barcode(raw) or []), None)
 		if not code:
 			issues.append(f"Line {idx}: item {raw} not found (use resolve_items)")
 			continue
+		if code in seen:
+			issues.append(
+				f"Line {idx}: {code} is already on line {seen[code]} — an order holds one line per product, send the total qty once"
+			)
+			continue
+		seen[code] = idx
 		qty = flt(row.get("qty", 1))
 		if qty <= 0:
 			issues.append(f"Line {idx}: qty must be > 0")
 		eff = effective_item_price(code, price_list)
 		list_rate = flt(eff.price_list_rate) if eff else None
+		old = current.get(code)
 		if row.get("rate") not in (None, ""):
-			rate, source = flt(row.get("rate")), "given"
-		elif code in current:
-			rate, source = current[code], "kept"
+			rate, source = flt(row.get("rate"), 2), "given"
+		elif old is not None and flt(old.rate) > 0:
+			rate, source = flt(old.rate), "kept"
 		else:
 			rate, source = list_rate, "price_list"
-		if not rate:
+		if flt(rate) < 0:
+			issues.append(f"Line {idx}: {code} has a negative rate")
+		elif not rate:
 			issues.append(f"Line {idx}: {code} has no price on {price_list} — pass a rate")
-			rate = 0.0
-		amount = round(qty * rate, 2)
-		total += amount
-		lines.append(
-			{
-				"line": idx,
-				"item_code": code,
-				"item_name": frappe.db.get_value("Item", code, "item_name"),
-				"qty": qty,
-				"rate": rate,
-				"rate_source": source,
-				"price_list_rate": list_rate,
-				"amount": amount,
-			}
-		)
-	return lines, round(total, 2), issues
+		item = frappe.db.get_value("Item", code, ["item_name", "stock_uom"], as_dict=True)
+		line = {
+			"line": idx,
+			"item_code": code,
+			"item_name": item.item_name,
+			"qty": qty,
+			"rate": flt(rate),
+			"rate_source": source,
+			"price_list_rate": list_rate,
+		}
+		if _is_weight_sell_uom(cstr(row.get("uom") or (old.uom if old else None) or item.stock_uom)):
+			# Billed $/kg × measured kg: 0 until the line is weighed. A reading is for a given qty.
+			kg = flt(old.total_weight) if old and flt(old.qty) == qty else 0.0
+			line.update(billed_by="kg", measured_kg=kg)
+			if old and flt(old.total_weight) and not kg:
+				line["note"] = "qty changed — must be weighed again"
+		lines.append(line)
+
+	listed = [l for l in lines if l["rate_source"] == "price_list" and l["rate"] > 0 and l["qty"] > 0]
+	if promotions and listed:
+		for code, hit in promo_net_rates(listed, price_list).items():
+			line = next(l for l in listed if l["item_code"] == code)
+			line.update(rate=hit["rate"], rate_source="promotion", promotion=hit["promo"], promotion_label=hit["label"])
+	for line in lines:
+		line["amount"] = flt(line.get("measured_kg", line["qty"]) * line["rate"], 2)
+	return lines, flt(sum(l["amount"] for l in lines), 2), issues
+
+
+def _order_items_payload(lines: list[dict], src_rows: list[dict]) -> list[dict]:
+	"""What create / update receive for lines priced by ``_priced_lines`` (no issues → same order)."""
+	out = []
+	for line, src in zip(lines, src_rows, strict=True):
+		item = {"item_code": line["item_code"], "qty": line["qty"], "rate": line["rate"]}
+		if src.get("uom"):
+			item["uom"] = src["uom"]
+		if line.get("measured_kg"):
+			item["total_weight"] = line["measured_kg"]
+		out.append(item)
+	return out
+
+
+def _update_order_discount(args: dict, so) -> float:
+	from erpnext.erpnext_integrations.ecommerce_api.api import _so_doc_discount_amount
+
+	raw = args.get("additional_discount_amount")
+	return _so_doc_discount_amount(so) if raw in (None, "") else flt(raw)
 
 
 def _driver_args(args: dict) -> tuple[str | None, str, list[str]]:
@@ -2432,7 +2579,11 @@ def _workflow_preview(name: str, args: dict) -> tuple[list[str], dict | None]:
 		customer = cstr(args.get("customer") or "").strip()
 		if customer and not frappe.db.exists("Customer", customer):
 			issues.append(f"Customer {customer} not found (search_records doctype=Customer)")
-		lines, total, line_issues = _priced_lines(_order_lines_arg(args), pl)
+		if not frappe.db.get_value("Price List", pl, "selling"):
+			return [f"{pl} is not a selling price list"], None
+		lines, total, line_issues = _priced_lines(
+			_order_lines_arg(args), pl, promotions=_sheet_flag(args.get("apply_promotions"), True)
+		)
 		return issues + line_issues, {
 			"customer": customer or "Consumidor Final",
 			"initial_status": args.get("initial_status") or "Consulta",
@@ -2443,32 +2594,61 @@ def _workflow_preview(name: str, args: dict) -> tuple[list[str], dict | None]:
 	if name == "reprice_order":
 		so = _guest_preorder(cstr(args.get("name")))
 		pl = cstr(args.get("price_list") or "").strip() or so.selling_price_list or _default_selling_price_list()
-		lines = []
+		from erpnext.erpnext_integrations.ecommerce_api.api import (
+			_guest_preorder_line_amount,
+			_so_doc_discount_amount,
+			promo_net_rates,
+		)
+
+		lines, listed = [], []
 		for row in so.items:
 			eff = effective_item_price(row.item_code, pl)
-			new = flt(eff.price_list_rate) if eff else None
+			new = flt(eff.price_list_rate) if eff else 0
+			priced = frappe._dict(row.as_dict())
+			priced.rate = new or flt(row.rate)
+			priced.amount = flt(priced.rate) * flt(row.qty)
+			if new and flt(row.qty) > 0:
+				listed.append({"item_code": row.item_code, "qty": flt(row.qty), "rate": new})
 			lines.append(
 				{
 					"item_code": row.item_code,
 					"item_name": row.item_name,
 					"qty": flt(row.qty),
 					"from_rate": flt(row.rate),
-					"to_rate": new if new else flt(row.rate),
+					"to_rate": priced.rate,
+					"to_amount": flt(_guest_preorder_line_amount(priced), 2),
 					"note": None if new else "no price on list — unchanged",
 				}
 			)
-		new_total = round(sum(line["qty"] * line["to_rate"] for line in lines), 2)
+		promos = promo_net_rates(listed, pl) if listed else {}
+		for line in lines:
+			hit = promos.get(line["item_code"])
+			if hit:
+				line["promotion_rate"] = hit["rate"]
+				line["note"] = (
+					f"promotion {hit['promo']} is active: the shop charges {hit['rate']:g}. "
+					"Repricing sets the list price; use update_order_lines with this rate to keep the promotion"
+				)
+		new_total = flt(sum(line["to_amount"] for line in lines), 2)
+		discount = _so_doc_discount_amount(so)
 		return [], {
 			"order": so.name,
 			"price_list": pl,
 			"lines": lines,
 			"from_total": flt(so.grand_total),
 			"to_total_before_discount": new_total,
+			"discount": discount,
+			"to_total": max(0.0, flt(new_total - discount, 2)),
 		}
 	if name == "update_order_lines":
 		so = _guest_preorder(cstr(args.get("name")))
-		current = {row.item_code: flt(row.rate) for row in so.items}
-		lines, total, issues = _priced_lines(_order_lines_arg(args), so.selling_price_list or _default_selling_price_list(), current)
+		current = {row.item_code: row for row in so.items}
+		lines, total, issues = _priced_lines(
+			_order_lines_arg(args), so.selling_price_list or _default_selling_price_list(), current
+		)
+		discount = _update_order_discount(args, so)
+		if discount < 0 or discount > total:
+			issues.append(f"The discount ({discount:g}) must be between 0 and the lines total ({total:g})")
 		new_codes = {line["item_code"] for line in lines}
 		return issues, {
 			"order": so.name,
@@ -2479,6 +2659,10 @@ def _workflow_preview(name: str, args: dict) -> tuple[list[str], dict | None]:
 			"removed": [code for code in current if code not in new_codes],
 			"from_total": flt(so.grand_total),
 			"to_total_before_discount": total,
+			"discount": discount,
+			"discount_source": "kept" if args.get("additional_discount_amount") in (None, "") else "given",
+			"coupon_code": so.get("coupon_code") or None,
+			"to_total": max(0.0, flt(total - discount, 2)),
 		}
 	if name == "classify_document":
 		from erpnext.erpnext_integrations.ecommerce_api import archivo_api
@@ -2757,18 +2941,13 @@ def _run_workflow(name: str, args: dict):
 		from erpnext.erpnext_integrations.ecommerce_api.api import create_guest_preorder
 
 		pl = cstr(args.get("price_list") or "").strip() or _default_selling_price_list()
-		lines, _total, issues = _priced_lines(_order_lines_arg(args), pl)
+		src_rows = _order_lines_arg(args)
+		lines, _total, issues = _priced_lines(
+			src_rows, pl, promotions=_sheet_flag(args.get("apply_promotions"), True)
+		)
 		if issues:
 			frappe.throw("; ".join(issues))
-		items = [
-			{
-				"item_code": line["item_code"],
-				"qty": line["qty"],
-				"rate": line["rate"],
-				**({"uom": src["uom"]} if src.get("uom") else {}),
-			}
-			for line, src in zip(lines, _order_lines_arg(args))
-		]
+		items = _order_items_payload(lines, src_rows)
 		return create_guest_preorder(
 			items,
 			customer=cstr(args.get("customer") or "").strip() or None,
@@ -2782,27 +2961,21 @@ def _run_workflow(name: str, args: dict):
 		from erpnext.erpnext_integrations.ecommerce_api.api import reprice_guest_preorder_from_price_list
 
 		so = _guest_preorder(cstr(args.get("name")))
-		return reprice_guest_preorder_from_price_list(so.name, price_list=args.get("price_list") or None)
+		pl = cstr(args.get("price_list") or "").strip() or so.selling_price_list or _default_selling_price_list()
+		return reprice_guest_preorder_from_price_list(so.name, price_list=pl)
 	if name == "update_order_lines":
 		from erpnext.erpnext_integrations.ecommerce_api.api import update_guest_preorder_items
 
 		so = _guest_preorder(cstr(args.get("name")))
-		current = {row.item_code: flt(row.rate) for row in so.items}
+		current = {row.item_code: row for row in so.items}
 		src_rows = _order_lines_arg(args)
 		lines, _total, issues = _priced_lines(src_rows, so.selling_price_list or _default_selling_price_list(), current)
 		if issues:
 			frappe.throw("; ".join(issues))
-		items = [
-			{
-				"item_code": line["item_code"],
-				"qty": line["qty"],
-				"rate": line["rate"],
-				**({"uom": src["uom"]} if src.get("uom") else {}),
-			}
-			for line, src in zip(lines, src_rows)
-		]
 		return update_guest_preorder_items(
-			so.name, items, additional_discount_amount=flt(args.get("additional_discount_amount") or 0)
+			so.name,
+			_order_items_payload(lines, src_rows),
+			additional_discount_amount=_update_order_discount(args, so),
 		)
 	if name == "set_preorder_status":
 		from erpnext.erpnext_integrations.ecommerce_api.api import set_guest_preorder_status
@@ -2898,7 +3071,12 @@ def mcp_run_workflow(mcp_token=None, workflow=None, args=None, confirm=0, previe
 		if missing:
 			frappe.throw(_("Missing required args: {0}").format(", ".join(missing)))
 		signed = {"op": "workflow", "workflow": workflow, "args": args}
-		issues, details = ([], None) if cint_confirm(confirm) else _workflow_preview(workflow, args)
+		# Price workflows are planned again on apply: the approval is for the numbers shown.
+		replan = workflow in _PRICE_WORKFLOWS
+		if cint_confirm(confirm) and not replan:
+			issues, details = [], None
+		else:
+			issues, details = _workflow_preview(workflow, args)
 		if not cint_confirm(confirm) and issues:
 			return {
 				"workflow": workflow,
@@ -2916,14 +3094,14 @@ def mcp_run_workflow(mcp_token=None, workflow=None, args=None, confirm=0, previe
 				**({"details": _sanitize_output(_json_safe(details))} if details else {}),
 				"requires_confirm": True,
 				"applied": False,
-				"preview_id": _remember_preview(ctx, signed),
+				"preview_id": _remember_preview(ctx, signed, details if replan else None),
 				"expires_in_sec": PREVIEW_TTL_SEC,
 				"hint": (
 					"Show the user the details (every line: item / qty / rate / amount, and the total) "
 					"or the target record, then re-call with confirm=1 and this preview_id."
 				),
 			}
-		_consume_preview(ctx, signed, preview_id)
+		_consume_preview(ctx, signed, preview_id, (details or issues) if replan else None)
 		result = _run_workflow(workflow, args)
 		return {"workflow": workflow, "applied": True, "result": _sanitize_output(_json_safe(result))}
 
@@ -3078,12 +3256,21 @@ def mcp_table_edit(mcp_token=None, table=None, edits=None, context=None, confirm
 				"applied": False,
 				"requires_confirm": True,
 				"preview": _json_safe(preview),
-				"preview_id": _remember_preview(ctx, signed),
+				"preview_id": _remember_preview(ctx, signed, preview),
 				"expires_in_sec": PREVIEW_TTL_SEC,
 				"hint": "Show the user every row as column / current / new, then call apply with the same edits and this preview_id.",
 			}
 
-		_consume_preview(ctx, signed, preview_id)
+		shown = []
+		for e in rows:
+			try:
+				plan = _mcp_table_plan(t, matrix, e, tctx)
+				shown.append({"row_key": plan["row_key"], "changes": plan["diff"]})
+			except frappe.PermissionError:
+				raise
+			except Exception as ex:
+				shown.append({"row_key": e["row_key"], "error": cstr(ex)})
+		_consume_preview(ctx, signed, preview_id, shown)
 		results = []
 		for e in rows:
 			try:

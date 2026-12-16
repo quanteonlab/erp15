@@ -1079,6 +1079,20 @@ def _merge_payment_methods_description(desc, methods):
 	return "{} {}".format(text, tag).strip() if text else tag
 
 
+def _offer_terms_changed(before, after) -> bool:
+	return any(abs(flt(before.get(k)) - flt(after.get(k))) > 1e-6 for k in ("rate", "min_qty"))
+
+
+def _drop_imported_offer_terms(desc):
+	"""Forget the sheet's "min_qty=6 pack_total=70000" once someone edits the rate or quantity.
+
+	Both engines price from pack_total when it is there, so the edit had no effect.
+	"""
+	text = re.sub(r"\(\s*min_qty\s*=[^)]*\)", "", cstr(desc or ""), flags=re.I)
+	text = re.sub(r"\bpack_total\s*=\s*[\d.]+", "", text, flags=re.I)
+	return re.sub(r"\s{2,}", " ", text).strip()
+
+
 def _attach_pricing_rule_payment_methods(rules):
 	for row in rules or []:
 		if not isinstance(row, dict):
@@ -1210,9 +1224,14 @@ def save_pricing_rule(data):
 		frappe.flags.ignore_permissions = False
 
 	doc = frappe.new_doc("Pricing Rule") if is_new else doc
+	before = {} if is_new else {k: doc.get(k) for k in ("rate", "min_qty", "rule_description")}
 
 	doc.title = title
 	doc.selling = 1
+	# The promotion form does not send these: an edit there must not wipe them.
+	for field in ("buying", "max_amt", "free_item_rate", "is_recursive", "recurse_for"):
+		if not is_new and field not in data:
+			data[field] = doc.get(field)
 	doc.buying = cint(data.get("buying") or 0)
 	doc.disable = cint(data.get("disable") or 0)
 	doc.apply_on = apply_on
@@ -1231,10 +1250,17 @@ def save_pricing_rule(data):
 	doc.max_amt = flt(data.get("max_amt") or 0)
 	doc.valid_from = data.get("valid_from") or None
 	doc.valid_upto = data.get("valid_upto") or None
-	pay_methods = _normalize_payment_methods(data.get("payment_methods"))
-	doc.rule_description = _merge_payment_methods_description(
-		data.get("rule_description"), pay_methods
-	)
+	description = data.get("rule_description")
+	if not is_new and _offer_terms_changed(before, doc):
+		description = _drop_imported_offer_terms(description)
+	if data.get("payment_methods") in (None, "", []):
+		# Not sent (the form has no such field): keep the limit the rule already has.
+		pay_methods = _payment_methods_from_description(
+			description if _PAYMENT_METHODS_TAG.search(cstr(description)) else before.get("rule_description")
+		)
+	else:
+		pay_methods = _normalize_payment_methods(data.get("payment_methods"))
+	doc.rule_description = _merge_payment_methods_description(description, pay_methods)
 	doc.threshold_percentage = flt(data.get("threshold_percentage") or 0)
 	doc.same_item = cint(data.get("same_item") or 0)
 	doc.free_item = data.get("free_item") or None
@@ -1385,14 +1411,7 @@ def _bundle_in_vigencia(row_or_doc):
 
 def _bundle_price(item_code, price_list=None):
 	pl = price_list or frappe.db.get_single_value("Selling Settings", "selling_price_list") or "Standard Selling"
-	return (
-		frappe.db.get_value(
-			"Item Price",
-			{"item_code": item_code, "price_list": pl, "selling": 1},
-			"price_list_rate",
-		)
-		or 0
-	)
+	return get_item_price(item_code, pl) or 0
 
 
 def _serialize_product_bundle(name, price_list=None):
@@ -1715,9 +1734,39 @@ def _put_line_discount(line_map, item, discount_amount, rule_name, free_qty=0, l
 	}
 
 
+def _cart_item_meta(items) -> dict:
+	"""item_code → {item_group, brand, item_name, pack}. The Item wins over what the cart line says."""
+	codes = list({cstr(i.get("item_code")) for i in items if i.get("item_code")})
+	has_pack = frappe.db.has_column("Item", "custom_pack_qty")
+	fields = ["name", "item_group", "brand", "item_name"] + (["custom_pack_qty"] if has_pack else [])
+	rows = (
+		frappe.get_all("Item", filters={"name": ["in", codes]}, fields=fields, ignore_permissions=True)
+		if codes
+		else []
+	)
+	by_name = {r.name: r for r in rows}
+	out = {}
+	for i in items:
+		code = i.get("item_code")
+		row = by_name.get(cstr(code)) or {}
+		out[code] = {
+			"item_group": row.get("item_group") or i.get("item_group") or "",
+			"brand": row.get("brand") or i.get("brand") or "",
+			"item_name": row.get("item_name") or i.get("item_name"),
+			"pack": flt(row.get("custom_pack_qty") or 0),
+		}
+	return out
+
+
 def _compute_cart_promotions_local(items, price_list=None):
-	"""NxM 3x2 + % price rules + product-bundle packs. Used by apply_cart_promotions."""
+	"""NxM 3x2 + Price rules + product-bundle packs. Used by apply_cart_promotions.
+
+	Twin of ``computeCartPromotions`` (erpnext-ecommerce/lib/apply-promotions.ts): both
+	run test_promo_cases.json, so change them together. Amount discounts are per unit
+	and Min/Max $ look at the line, as in the catalog and in ERPNext.
+	"""
 	active_rules = get_active_promotions(price_list=price_list)
+	meta = _cart_item_meta(items)
 	line_map = {}
 	upsell_hints = []
 	applied_bundles = []
@@ -1734,7 +1783,9 @@ def _compute_cart_promotions_local(items, price_list=None):
 				continue
 			if not rule.get("same_item"):
 				continue
-			if not _rule_applies_to_item(rule, item_code):
+			if not _rule_applies_to_item(
+				rule, item_code, meta[item_code]["item_group"], meta[item_code]["brand"]
+			):
 				continue
 			min_qty = flt(rule.get("min_qty") or 0)
 			max_qty = flt(rule.get("max_qty") or 0)
@@ -1783,7 +1834,9 @@ def _compute_cart_promotions_local(items, price_list=None):
 		for rule in active_rules:
 			if (rule.get("price_or_product_discount") or "") != "Price":
 				continue
-			if not _rule_applies_to_item(rule, item_code):
+			if not _rule_applies_to_item(
+				rule, item_code, meta[item_code]["item_group"], meta[item_code]["brand"]
+			):
 				continue
 			min_amt = flt(rule.get("min_amt") or 0)
 			max_amt = flt(rule.get("max_amt") or 0)
@@ -1797,14 +1850,11 @@ def _compute_cart_promotions_local(items, price_list=None):
 			)
 			unit_rate = flt(item.get("rate") or 0)
 			if is_rate_rule:
-				item_pack = None
-				item_name = None
-				if item_code and frappe.db.exists("Item", item_code):
-					item_name = frappe.db.get_value("Item", item_code, "item_name")
-					if frappe.db.has_column("Item", "custom_pack_qty"):
-						item_pack = frappe.db.get_value("Item", item_code, "custom_pack_qty")
 				offer, min_qty = _resolve_rate_rule_offer(
-					rule, unit_rate, item_pack_qty=item_pack, item_name=item_name
+					rule,
+					unit_rate,
+					item_pack_qty=meta[item_code]["pack"],
+					item_name=meta[item_code]["item_name"],
 				)
 			else:
 				offer = flt(rule.get("rate") or 0)
@@ -1850,6 +1900,21 @@ def _compute_cart_promotions_local(items, price_list=None):
 					})
 				continue
 			if min_amt > 0 and amount < min_amt:
+				progress = amount / min_amt * 100
+				if progress >= flt(rule.get("threshold_percentage") or 80):
+					pct = flt(rule.get("discount_percentage") or 0)
+					upsell_hints.append({
+						"rule_name": rule["name"],
+						"title": rule.get("title") or rule["name"],
+						"message": "Agregá ${:.2f} más de {} para {}".format(
+							min_amt - amount,
+							meta[item_code]["item_name"] or item_code,
+							f"{pct:g}% off" if pct else "un descuento",
+						),
+						"items_needed": [item_code],
+						"qty_needed": 0,
+						"progress_pct": min(progress, 99),
+					})
 				continue
 			if max_amt > 0 and amount > max_amt:
 				continue
@@ -1857,7 +1922,7 @@ def _compute_cart_promotions_local(items, price_list=None):
 			if flt(rule.get("discount_percentage") or 0) > 0:
 				discount = amount * flt(rule.get("discount_percentage")) / 100.0
 			elif flt(rule.get("discount_amount") or 0) > 0:
-				discount = flt(rule.get("discount_amount"))
+				discount = min(flt(rule.get("discount_amount")), unit_rate) * qty
 			elif is_rate_rule:
 				# Fixed unit rate (Airtable Oferta): pack or threshold savings.
 				discount = _rate_rule_discount(unit_rate, offer, qty, min_qty, promo_style)
@@ -1867,14 +1932,11 @@ def _compute_cart_promotions_local(items, price_list=None):
 		if best_rule and best_discount > 0:
 			pct = flt(best_rule.get("discount_percentage") or 0)
 			unit_rate = flt(item.get("rate") or 0)
-			item_pack = None
-			item_name = None
-			if item_code and frappe.db.exists("Item", item_code):
-				item_name = frappe.db.get_value("Item", item_code, "item_name")
-				if frappe.db.has_column("Item", "custom_pack_qty"):
-					item_pack = frappe.db.get_value("Item", item_code, "custom_pack_qty")
 			offer, mq = _resolve_rate_rule_offer(
-				best_rule, unit_rate, item_pack_qty=item_pack, item_name=item_name
+				best_rule,
+				unit_rate,
+				item_pack_qty=meta[item_code]["pack"],
+				item_name=meta[item_code]["item_name"],
 			)
 			style = _promo_style_from_rule(best_rule)
 			if pct:
@@ -2013,78 +2075,32 @@ def apply_cart_promotions(items, price_list=None):
 	if not items:
 		return {"line_discounts": [], "upsell_hints": [], "applied_bundles": []}
 
-	computed = _compute_cart_promotions_local(items, price_list=price_list)
-	line_map = {d["item_code"]: d for d in computed["line_discounts"]}
+	items = [dict(i) for i in items if isinstance(i, dict) and i.get("item_code")]
+	for i in items:
+		if i.get("amount") in (None, ""):
+			i["amount"] = flt(i.get("qty")) * flt(i.get("rate"))
+	return _compute_cart_promotions_local(items, price_list=price_list)
 
-	# Merge ERPNext % Price rules that apply_on Item Group / Brand (local engine
-	# only matches Item Code unless group/brand is on the cart line).
-	today = nowdate()
-	for item in items:
-		if item.get("item_code") in line_map:
-			continue
-		try:
-			args = frappe._dict({
-				"item_code": item["item_code"],
-				"qty": flt(item["qty"]),
-				"price_list": price_list or "Standard Selling",
-				"transaction_date": today,
-				"doctype": "Sales Invoice",
-				"selling": 1,
-			})
-			result = apply_pricing_rule(args)
-			if not result:
-				continue
-			rd = result[0] if isinstance(result, list) else result
-			if not rd:
-				continue
-			disc_pct = flt(rd.get("discount_percentage") or 0)
-			if disc_pct > 0:
-				base = flt(item["rate"])
-				disc_rate = base * (1 - disc_pct / 100)
-				line_map[item["item_code"]] = {
-					"item_code": item["item_code"],
-					"discount_percentage": disc_pct,
-					"discounted_rate": disc_rate,
-					"discount_amount": (base - disc_rate) * flt(item["qty"]),
-					"free_item": rd.get("free_item"),
-					"free_qty": flt(rd.get("free_qty") or 0),
-					"rule_name": rd.get("pricing_rule") or "",
-					"label": f"{int(disc_pct)}%",
-				}
-		except Exception:
-			continue  # Pricing rule errors are non-fatal
 
-	# Amount-based upsell (cart-level min_amt)
-	active_rules = get_active_promotions(price_list=price_list)
-	total_amount = sum(flt(i.get("amount", 0)) for i in items)
-	upsell_hints = list(computed["upsell_hints"])
-	for rule in active_rules:
-		if flt(rule.get("min_amt") or 0) <= 0:
-			continue
-		min_a = flt(rule["min_amt"])
-		needed_amt = min_a - total_amount
-		thresh = flt(rule.get("threshold_percentage") or 80)
-		progress = (total_amount / min_a) * 100 if min_a else 0
-		if 0 < needed_amt and progress >= thresh:
-			disc_label = (
-				f"{rule.get('discount_percentage', '')}% off"
-				if rule.get("discount_percentage")
-				else "un descuento"
-			)
-			upsell_hints.append({
-				"rule_name": rule["name"],
-				"title": rule.get("title") or rule["name"],
-				"message": f"Agregá ${needed_amt:.2f} más para {disc_label}",
-				"items_needed": [],
-				"qty_needed": 0,
-				"progress_pct": min(progress, 99),
-			})
+def promo_net_rates(lines, price_list=None) -> dict:
+	"""{item_code: {rate, promo}} for the lines a promotion lowers, as the till charges them.
 
-	return {
-		"line_discounts": list(line_map.values()),
-		"upsell_hints": upsell_hints[:3],
-		"applied_bundles": computed.get("applied_bundles") or [],
-	}
+	``lines``: [{item_code, qty, rate}] at list price.
+	"""
+	out = {}
+	by_code = {l["item_code"]: l for l in lines}
+	res = apply_cart_promotions(
+		[{"item_code": l["item_code"], "qty": l["qty"], "rate": l["rate"]} for l in lines],
+		price_list=price_list,
+	)
+	for d in res["line_discounts"]:
+		line = by_code[d["item_code"]]
+		out[d["item_code"]] = {
+			"rate": flt(flt(line["rate"]) - flt(d["discount_amount"]) / flt(line["qty"]), 2),
+			"promo": d.get("rule_name"),
+			"label": d.get("label"),
+		}
+	return out
 
 
 @frappe.whitelist(allow_guest=True)
@@ -4721,6 +4737,7 @@ def create_order(
 		so.payment_terms_template = payment_terms
 
 	# Add items — client/catalog rates win; skip Pricing Rule re-apply on insert.
+	_check_shop_rates(items, price_list, customer)
 	so.ignore_pricing_rule = 1
 	so.flags.ignore_pricing_rule = True
 	for item in items:
@@ -6475,6 +6492,43 @@ def _park_new_catalog_client_in_review(
 	return cust
 
 
+def _check_shop_rates(rows, price_list, customer=None) -> None:
+	"""Refuse a storefront visitor's line priced below what the shop charges.
+
+	The browser computes promotion prices and sends the rate, so a page left open
+	(or an edited request) could order at any price. Staff and API clients set
+	prices on purpose and are not checked. Prices above ours are accepted.
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import is_anonymous_shop_request
+
+	if not rows or not is_anonymous_shop_request():
+		return
+	pl = cstr(price_list or "").strip() or "Standard Selling"
+	if not cint(frappe.db.get_value("Price List", pl, "selling")):
+		frappe.throw(_("Price list {0} is not available").format(pl), frappe.ValidationError)
+	listed = []
+	for row in rows:
+		if flt(row.get("qty", 1)) <= 0:
+			frappe.throw(_("Quantity must be greater than zero"), frappe.ValidationError)
+		rate = flt(row.get("rate"))
+		if rate < 0:
+			frappe.throw(_("Invalid price for {0}").format(row["item_code"]), frappe.ValidationError)
+		list_rate = flt(get_item_price(row["item_code"], pl, customer=customer))
+		if rate and list_rate > 0:
+			listed.append({"item_code": row["item_code"], "qty": flt(row.get("qty", 1)), "rate": list_rate, "sent": rate})
+	promos = promo_net_rates(listed, pl) if listed else {}
+	low = []
+	for line in listed:
+		floor = min(line["rate"], flt((promos.get(line["item_code"]) or {}).get("rate", line["rate"])))
+		if line["sent"] < floor - max(0.02, floor * 0.001):
+			low.append(cstr(frappe.db.get_value("Item", line["item_code"], "item_name") or line["item_code"]))
+	if low:
+		frappe.throw(
+			_("Prices changed for: {0}. Reload the page to see the current prices.").format(", ".join(low[:5])),
+			frappe.ValidationError,
+		)
+
+
 @frappe.whitelist(allow_guest=True)
 def create_guest_preorder(
 	items=None,
@@ -6696,6 +6750,7 @@ def create_guest_preorder(
 		guest_email=guest_email,
 		guest_name=guest_name,
 	)
+	_check_shop_rates(resolved_rows, price_list, customer)
 	# Sellers with sales.see_assigned must not place Orden for another seller's client
 	# (search is assigned-only; also block direct customer= API bypass).
 	_require_customer_visible_to_seller(customer)
@@ -15948,6 +16003,35 @@ def _normalize_pos_payments(payment_method, payments, sale_mode):
 	return rows
 
 
+def _absorb_rate_rounding(invoice, total) -> None:
+	"""Make ``grand_total`` equal ``total`` when they differ only by 2-decimal rates."""
+	limit = sum(0.005 * abs(flt(r.qty)) for r in invoice.items) + 0.01
+	diff = flt(invoice.grand_total) - flt(total)
+	if abs(diff) > limit:
+		return
+	if diff < 0:
+		# Discounts only go down: round rates up first, then take the excess off.
+		for row in sorted(invoice.items, key=lambda r: -flt(r.qty)):
+			row.rate = flt(row.rate) + 0.01
+			invoice.calculate_taxes_and_totals()
+			diff = flt(invoice.grand_total) - flt(total)
+			if diff >= 0:
+				break
+	if diff > 0:
+		invoice.apply_discount_on = "Grand Total"
+		invoice.discount_amount = flt(diff, 2)
+		invoice.calculate_taxes_and_totals()
+
+
+def _count_pos_coupon_use(coupon_code) -> None:
+	code = cstr(coupon_code or "").strip()
+	if not code or code.lower() in ("null", "undefined", "none"):
+		return
+	name = code if frappe.db.exists("Coupon Code", code) else frappe.db.get_value("Coupon Code", {"coupon_code": code})
+	if name:
+		frappe.db.sql("UPDATE `tabCoupon Code` SET used = IFNULL(used, 0) + 1 WHERE name = %s", name)
+
+
 def _submit_pos_payments(invoice, payments, receipt_number, remarks_tag, cash_received=0):
 	"""Create one Payment Entry per split. Last row absorbs rounding remainder."""
 	from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
@@ -16214,6 +16298,7 @@ def create_pos_sale(
 	company=None,
 	customer=None,
 	is_return=0,
+	coupon_code=None,
 ):
 	"""
 	Create a POS sale as a submitted Sales Invoice + Payment Entry.
@@ -16234,6 +16319,8 @@ def create_pos_sale(
 		device_id (str): Device/terminal identifier for audit trail.
 		branch_id (str): Branch identifier — used to resolve warehouse.
 		is_return (int): 1 → credit note (Sales Invoice is_return); skips payment entry.
+		coupon_code (str): Coupon already discounted at the till. Only counts the use
+			(never re-prices or blocks: the sale may have been charged offline).
 
 	Returns:
 		dict: {invoice_id, payment_id, payment_ids, offline_order_uuid, status}
@@ -16383,6 +16470,8 @@ def create_pos_sale(
 			remarks_tag += " | iva_inclusive_rate:21"
 	if cash_received:
 		remarks_tag += f" | cash_received:{cash_received}"
+	if cstr(coupon_code or "").strip().lower() not in ("", "null", "undefined", "none"):
+		remarks_tag += f" | coupon:{cstr(coupon_code).strip()}"
 	if reactivated:
 		remarks_tag += f" | reenabled_items:{','.join(reactivated)}"
 	from erpnext.erpnext_integrations.ecommerce_api.pos_session_api import (
@@ -16437,6 +16526,11 @@ def create_pos_sale(
 	# Credit notes have a negative grand_total; client still sends a positive total.
 	server_total = abs(flt(invoice.grand_total))
 	client_total = abs(flt(total_amount))
+	if not is_return and abs(server_total - client_total) > 1:
+		# Line rates are stored with 2 decimals: 500 units at 1.3333 drift by 1.67 and the
+		# sale never synced. Bill exactly what was charged.
+		_absorb_rate_rounding(invoice, client_total)
+		server_total = abs(flt(invoice.grand_total))
 	if abs(server_total - client_total) > 1:
 		frappe.throw(
 			_(
@@ -16518,6 +16612,9 @@ def create_pos_sale(
 			invoice, pay_rows, receipt_number, remarks_tag, cash_received=cash_received
 		)
 	payment_id = payment_ids[0] if payment_ids else ""
+
+	if not is_return:
+		_count_pos_coupon_use(coupon_code)
 
 	# ── Store payment entry name back on invoice (best-effort) ───────────────
 	try:
@@ -18045,6 +18142,13 @@ def _pack_total_from_rule_description(rule) -> float:
 	return flt(m.group(1)) if m else 0.0
 
 
+_BOX_OFFER_RE = re.compile(r"\bx\s?(?:caja|box)\b|\boferta\s+(?:desde\s+)?(?:caja|box)\b", re.I)
+
+
+def _is_box_offer(rule) -> bool:
+	return bool(_BOX_OFFER_RE.search(f"{cstr(rule.get('title') or '')} {cstr(rule.get('rule_description') or '')}"))
+
+
 def _resolve_rate_rule_offer(rule, unit_list_rate, item_pack_qty=None, item_name=None) -> tuple:
 	"""Return (unit_offer_rate, min_qty) healing Airtable pack-total Rates.
 
@@ -18055,6 +18159,17 @@ def _resolve_rate_rule_offer(rule, unit_list_rate, item_pack_qty=None, item_name
 	rule = rule or {}
 	raw = flt(rule.get("rate") or 0)
 	min_qty = flt(rule.get("min_qty") or 0)
+	pack_total_marked = _pack_total_from_rule_description(rule)
+	# "Caja 6u" in a name says how the product is packed, not what the offer needs: it only
+	# corrects pack-total rates and xCaja offers left on the importer's default quantity.
+	# Otherwise "desde x2" on a "Caja 6u" product silently needed 6.
+	heals = (
+		pack_total_marked > 0
+		or (flt(unit_list_rate) > 0 and raw > flt(unit_list_rate) * 1.01)
+		or (min_qty in (0, _AIRTABLE_XCAJA_DEFAULT_QTY) and _is_box_offer(rule))
+	)
+	if not heals:
+		return raw, min_qty
 	pack_hints = []
 	for candidate in (
 		_pack_qty_from_item_name(rule.get("title")),
@@ -18065,7 +18180,6 @@ def _resolve_rate_rule_offer(rule, unit_list_rate, item_pack_qty=None, item_name
 			pack_hints.append(candidate)
 			min_qty = max(min_qty, candidate)
 	list_rate = flt(unit_list_rate)
-	pack_total_marked = _pack_total_from_rule_description(rule)
 	total = pack_total_marked if pack_total_marked > 0 else raw
 
 	def _try_divisors(candidates):
@@ -18132,6 +18246,15 @@ def _rate_rule_discount(unit_rate, offer, qty, min_qty, promo_style) -> float:
 	return (unit_rate - offer) * qty
 
 
+def _airtable_offer_terms(code, item_name, offer, offer_qty, unit_list_rate=None) -> tuple:
+	"""(min_qty, unit rate, pack_total) a sheet's Oferta + Cantidad is stored as."""
+	min_qty = _parse_airtable_offer_min_qty(offer_qty, code, item_name)
+	# Pack/caja total when Oferta is clearly above the unit list (Importados pattern).
+	if min_qty > 1 and flt(unit_list_rate) > 0 and flt(offer) > flt(unit_list_rate) * 1.01:
+		return min_qty, flt(offer) / min_qty, flt(offer)
+	return min_qty, flt(offer), 0.0
+
+
 def _upsert_airtable_oferta_promotion(
 	item_code,
 	item_name,
@@ -18167,15 +18290,8 @@ def _upsert_airtable_oferta_promotion(
 		return "skipped"
 
 	name = cstr(item_name or "").strip()
-	min_qty = _parse_airtable_offer_min_qty(offer_qty, code, name)
+	min_qty, rate, pack_total = _airtable_offer_terms(code, name, raw_offer, offer_qty, unit_list_rate)
 	qty_label = cstr(offer_qty or "").strip() or "x1"
-	list_rate = flt(unit_list_rate)
-	# Pack/caja total when Oferta is clearly above the unit list (Importados pattern).
-	pack_total = 0.0
-	rate = raw_offer
-	if min_qty > 1 and list_rate > 0 and raw_offer > list_rate * 1.01:
-		pack_total = raw_offer
-		rate = raw_offer / min_qty
 	if style == "pack" and min_qty > 1:
 		title = f"Oferta {cint(min_qty)}x — {(name or code)[:90]}"
 	elif style == "threshold" and min_qty > 1:
@@ -18197,6 +18313,11 @@ def _upsert_airtable_oferta_promotion(
 	doc.selling = 1
 	doc.buying = 0
 	doc.disable = 0
+	# On the sheet = on now. A rule that had ended was "updated" and still gave nothing.
+	if doc.valid_upto and getdate(doc.valid_upto) < getdate(nowdate()):
+		doc.valid_upto = None
+	if doc.valid_from and getdate(doc.valid_from) > getdate(nowdate()):
+		doc.valid_from = nowdate()
 	doc.apply_on = "Item Code"
 	doc.price_or_product_discount = "Price"
 	doc.rate_or_discount = "Rate"
@@ -18211,11 +18332,12 @@ def _upsert_airtable_oferta_promotion(
 	doc.currency = currency
 	if company:
 		doc.company = company
+	pay_tag = _PAYMENT_METHODS_TAG.search(cstr(doc.rule_description)) if exists else None
 	pack_bit = f" pack_total={pack_total:g}" if pack_total > 0 else ""
 	doc.rule_description = (
 		f"Airtable Oferta {qty_label} @ {raw_offer:g} (min_qty={min_qty:g}"
 		f"{pack_bit}) [promo_style={style}]"
-	)
+	) + (f" {pay_tag.group(0)}" if pay_tag else "")
 	doc.threshold_percentage = 80
 	doc.set("items", [])
 	doc.set("item_groups", [])

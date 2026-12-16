@@ -1,0 +1,25 @@
+{
+  "_about": "One list of carts, two engines: api._compute_cart_promotions_local (test_promo_cases.py) and computeCartPromotions (erpnext-ecommerce/tests/promotions/run.ts). 'till' = discount per line. 'shop' = unit price in the catalog (omit when it equals rate - till/qty).",
+  "cases": [
+    {"id": "percent", "rules": [{"discount_percentage": 10}], "cart": [["A", 3, 100]], "till": {"A": 30}},
+    {"id": "amount_is_per_unit", "rules": [{"rate_or_discount": "Discount Amount", "discount_amount": 15}], "cart": [["A", 4, 100]], "till": {"A": 60}},
+    {"id": "amount_above_price", "rules": [{"rate_or_discount": "Discount Amount", "discount_amount": 150}], "cart": [["A", 2, 100]], "till": {"A": 200}},
+    {"id": "rate_threshold_below", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 3}], "cart": [["A", 2, 100]], "till": {}},
+    {"id": "rate_threshold_met", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 3}], "cart": [["A", 5, 100]], "till": {"A": 100}},
+    {"id": "rate_pack_remainder_at_list", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 3, "rule_description": "[promo_style=pack]"}], "cart": [["A", 8, 100]], "till": {"A": 120}},
+    {"id": "rate_above_list_is_not_an_offer", "rules": [{"rate_or_discount": "Rate", "rate": 120}], "cart": [["A", 1, 100]], "till": {}},
+    {"id": "pack_total_marker", "rules": [{"rate_or_discount": "Rate", "rate": 11666.666667, "min_qty": 6, "rule_description": "Airtable Oferta xCaja @ 70000 (min_qty=6 pack_total=70000) [promo_style=threshold]"}], "cart": [["A", 6, 13000]], "till": {"A": 8000}},
+    {"id": "x2_on_a_caja_6u_product_needs_2", "rules": [{"title": "Oferta desde x2 — Yerba / Caja 6u", "rate_or_discount": "Rate", "rate": 90, "min_qty": 2, "rule_description": "Airtable Oferta x2 @ 90 (min_qty=2) [promo_style=threshold]"}], "cart": [["A", 2, 100]], "till": {"A": 20}},
+    {"id": "xcaja_left_on_default_4_needs_the_box", "rules": [{"title": "Oferta desde xCaja — Yerba / Caja 6u", "rate_or_discount": "Rate", "rate": 90, "min_qty": 4}], "cart": [["A", 4, 100]], "till": {}},
+    {"id": "stored_min_qty_wins_over_old_text", "rules": [{"title": "Oferta desde x6 — Yerba", "rate_or_discount": "Rate", "rate": 90, "min_qty": 3, "rule_description": "Airtable Oferta x6 @ 90 (min_qty=6) [promo_style=threshold]"}], "cart": [["A", 3, 100]], "till": {"A": 30}},
+    {"id": "3x2", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1}], "cart": [["A", 7, 100]], "till": {"A": 200}},
+    {"id": "3x2_wins_over_percent", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1}, {"discount_percentage": 50}], "cart": [["A", 3, 100]], "till": {"A": 100}},
+    {"id": "max_qty", "rules": [{"discount_percentage": 10, "max_qty": 4}], "cart": [["A", 5, 100]], "till": {}},
+    {"id": "min_amount_per_line", "rules": [{"discount_percentage": 10, "min_amt": 500, "apply_on": "Transaction"}], "cart": [["A", 4, 100], ["B", 4, 100], ["C", 5, 100]], "till": {"C": 50}},
+    {"id": "max_amount", "rules": [{"discount_percentage": 10, "max_amt": 300}], "cart": [["A", 4, 100]], "till": {}},
+    {"id": "best_rule_wins", "rules": [{"discount_percentage": 10}, {"rate_or_discount": "Discount Amount", "discount_amount": 25}], "cart": [["A", 2, 100]], "till": {"A": 50}},
+    {"id": "item_group", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["Bebidas"], "discount_percentage": 37}], "cart": [["A", 1, 100, {"item_group": "Bebidas"}], ["B", 1, 100, {"item_group": "Otros"}]], "till": {"A": 37}},
+    {"id": "item_group_all", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["*"], "discount_percentage": 10}], "cart": [["A", 1, 100, {"item_group": "Otros"}]], "till": {"A": 10}},
+    {"id": "brand", "rules": [{"apply_on": "Brand", "applicable_items": [], "applicable_brands": ["Nonna"], "discount_percentage": 20}], "cart": [["A", 2, 100, {"brand": "Nonna"}], ["B", 2, 100]], "till": {"A": 40}}
+  ]
+}

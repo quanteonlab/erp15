@@ -11832,6 +11832,31 @@
         }
       },
       "expect": "fail"
+    },
+    {
+      "id": "create_pos_sale_dirty_coupon_code",
+      "source": "regression",
+      "bug": "coupon_code was added to create_pos_sale; a non-string value must not crash it",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.create_pos_sale",
+      "args": {
+        "offline_order_uuid": "edge-dirty-coupon",
+        "receipt_number": "EDGE-COUPON",
+        "items": [],
+        "total_amount": 0,
+        "payments": [],
+        "coupon_code": {"code": null}
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "apply_cart_promotions_dirty_lines",
+      "source": "regression",
+      "bug": "lines without amount / item_code or with null qty must be skipped, not crash the till total",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.apply_cart_promotions",
+      "args": {
+        "items": [null, "x", {"qty": 1}, {"item_code": "NO-SUCH-ITEM", "qty": null, "rate": "abc"}]
+      },
+      "expect": "no_500"
     }
   ]
 }

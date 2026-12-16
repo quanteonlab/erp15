@@ -7698,6 +7698,12 @@ def suite_5_17_mcp_gateway():
         bad = probe.run()
         assert not bad, "; ".join(f"{label}: {detail}" for label, _status, detail in bad[:6])
 
+    def check_promo_cases():
+        from erpnext.erpnext_integrations.ecommerce_api import test_promo_cases
+
+        test_promo_cases.run()
+
+    _run("5.17.2 Promotion engine cases + price guards", check_promo_cases, "S1")
     _run("5.17.1 MCP gateway probe (auth, matrix, field allowlist, confirm gate)", check_probe_clean, "S1")
 
 
