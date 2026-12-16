@@ -11857,6 +11857,17 @@
         "items": [null, "x", {"qty": 1}, {"item_code": "NO-SUCH-ITEM", "qty": null, "rate": "abc"}]
       },
       "expect": "no_500"
+    },
+    {
+      "id": "apply_cart_promotions_dirty_payment_methods",
+      "source": "regression",
+      "bug": "payment_methods was added; junk in it must not crash the till total",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.apply_cart_promotions",
+      "args": {
+        "items": [{"item_code": "NO-SUCH-ITEM", "qty": 1, "rate": 10}],
+        "payment_methods": [null, {"a": 1}, "null", 3]
+      },
+      "expect": "no_500"
     }
   ]
 }

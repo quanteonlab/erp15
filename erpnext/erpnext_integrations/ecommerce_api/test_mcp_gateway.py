@@ -429,6 +429,8 @@ def run():
 			doc.pop("payment_methods")
 			api.save_pricing_rule(dict(doc))
 			assert api.get_pricing_rule(rule)["payment_methods"] == ["Cash"], api.get_pricing_rule(rule)
+			# Cash only → not for orders. Open to every method from here on.
+			api.save_pricing_rule({**doc, "payment_methods": ["Cash", "Transfer", "Card"]})
 
 			# Shop price (group promotion) when no rate is given; plain list on request.
 			args = {"items": [{"item_code": item_code, "qty": 2}]}
@@ -481,7 +483,7 @@ def run():
 			change = {"rule_description": "texto nuevo"}
 			pv = mcp_api.mcp_update_record(token, "Pricing Rule", rule, change, 0)
 			mcp_api.mcp_update_record(token, "Pricing Rule", rule, change, 1, preview_id=pv["preview_id"])
-			assert api.get_pricing_rule(rule)["payment_methods"] == ["Cash"], "payment limit lost"
+			assert "[payment_methods=" in api.get_pricing_rule(rule)["rule_description"], "payment limit lost"
 
 			# Sheet: box total → unit price; an ended rule comes back; useless and repeated offers are reported.
 			api.delete_pricing_rule(rule)
@@ -510,6 +512,72 @@ def run():
 			twice = run_wf(token, "sync_promotions", {"rows": sheet["rows"] * 2, "replace": 0}, 0)
 			assert twice["issues"] and not twice.get("preview_id"), twice
 			api.delete_pricing_rule(name)
+
+			# Combo: priced on the order, and gone once the customer takes a part out.
+			from erpnext.erpnext_integrations.ecommerce_api.client_access_api import _update_owned_consulta_items
+
+			part, pack = f"{PROBE_TAG}-PART-{uuid.uuid4().hex[:6]}", f"{PROBE_TAG}-PACK-{uuid.uuid4().hex[:6]}"
+			frappe.get_doc(
+				{"doctype": "Item", "item_code": part, "item_name": part, "item_group": item_group, "stock_uom": "Nos",
+				 "is_stock_item": 0, "is_sales_item": 1}
+			).insert(ignore_permissions=True)
+			created.append(("Item", part))
+			frappe.get_doc(
+				{"doctype": "Item Price", "item_code": part, "price_list": pl, "price_list_rate": 4700}
+			).insert(ignore_permissions=True)
+			api.save_product_bundle(
+				{"new_item_code": pack, "bundle_price": 9000, "price_list": pl,
+				 "items": [{"item_code": item_code, "qty": 1}, {"item_code": part, "qty": 1}]}
+			)
+			created.append(("Item", pack))
+			created.append(("Product Bundle", pack))
+			args = {"items": [{"item_code": item_code, "qty": 1}, {"item_code": part, "qty": 1}]}
+			pv = run_wf(token, "create_order", args, 0)
+			assert pv["details"]["estimated_total"] == 9000, pv["details"]
+			combo_so = run_wf(token, "create_order", args, 1, preview_id=pv["preview_id"])["result"]["preorder_name"]
+			created.append(("Sales Order", combo_so))
+			so = frappe.get_doc("Sales Order", combo_so)
+			assert flt(so.grand_total) == 9000, so.grand_total
+			_update_owned_consulta_items(so, [{"item_code": item_code, "qty": 1}])
+			so.reload()
+			assert flt(so.grand_total) == 5300, f"combo price kept without the combo: {so.grand_total}"
+			frappe.db.set_value("Product Bundle", pack, "disabled", 1)
+			frappe.db.commit()
+
+			# Coupon (10 %, from 10.000): follows the customer's own edits.
+			from erpnext.erpnext_integrations.ecommerce_api import coupons_api
+
+			code = f"PROBE{uuid.uuid4().hex[:6]}".upper()
+			coupons_api.save_coupon({"code": code, "kind": "percent", "value": 10, "min_amount": 10000})
+			try:
+				res = api.create_guest_preorder(
+					[{"item_code": item_code, "qty": 3, "rate": 5300}], guest_name=f"{PROBE_TAG} coupon", price_list=pl, coupon_code=code
+				)
+				created.append(("Sales Order", res["preorder_name"]))
+				so = frappe.get_doc("Sales Order", res["preorder_name"])
+				assert flt(so.grand_total) == 14310, so.grand_total
+				for qty, total in ((2, 9540), (1, 5300)):
+					_update_owned_consulta_items(so, [{"item_code": item_code, "qty": qty}])
+					so.reload()
+					assert flt(so.grand_total) == total, (qty, so.grand_total)
+				assert not so.coupon_code, "coupon below its minimum stayed on the order"
+			finally:
+				so = frappe.get_doc("Sales Order", res["preorder_name"])
+				frappe.delete_doc("Sales Order", so.name, ignore_permissions=True, force=True)
+				coupons_api.delete_coupon(code)
+				frappe.db.commit()
+
+			# Limited to cash: an order doesn't know how it will be paid.
+			rule = api.save_pricing_rule(
+				{"title": f"{PROBE_TAG} cash", "apply_on": "Item Code", "applicable_items": [item_code],
+				 "rate_or_discount": "Discount Percentage", "discount_percentage": 10, "payment_methods": ["Cash"]}
+			)["name"]
+			created.append(("Pricing Rule", rule))
+			cart = [{"item_code": item_code, "qty": 1, "rate": 5300}]
+			assert not api.apply_cart_promotions(cart)["line_discounts"]
+			assert api.apply_cart_promotions(cart, payment_methods="Cash")["line_discounts"][0]["discount_amount"] == 530
+			assert not api.apply_cart_promotions(cart, payment_methods='["Cash","Card"]')["line_discounts"]
+			api.delete_pricing_rule(rule)
 			assert mcp_api._sheet_money(1.125) == 1.125 and mcp_api._sheet_money("15.200") == 15200
 
 		check("prices: promotions, discounts, stale previews, generic writes, sheet offers", in_request(price_consistency))
