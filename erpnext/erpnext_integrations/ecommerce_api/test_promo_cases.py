@@ -32,8 +32,17 @@ def run():
 			{"item_code": c[0], "qty": c[1], "rate": c[2], "amount": c[1] * c[2], **(c[3] if len(c) > 3 else {})}
 			for c in case["cart"]
 		]
-		with patch.object(api, "get_active_promotions", lambda price_list=None: rules):
-			got = {d["item_code"]: flt(d["discount_amount"], 2) for d in api.apply_cart_promotions(cart)["line_discounts"]}
+		bundles = [
+			{"new_item_code": b["sku"], "bundle_price": b["price"],
+			 "components": [{"item_code": c[0], "qty": c[1]} for c in b["components"]]}
+			for b in case.get("bundles", [])
+		]
+		with (
+			patch.object(api, "get_active_promotions", lambda price_list=None: rules),
+			patch.object(api, "_live_product_bundles", lambda price_list=None: bundles),
+		):
+			res = api.apply_cart_promotions(cart, payment_methods=case.get("pay"))
+			got = {d["item_code"]: flt(d["discount_amount"], 2) for d in res["line_discounts"]}
 		want = {k: flt(v, 2) for k, v in case["till"].items()}
 		ok = got.keys() == want.keys() and all(abs(got[k] - want[k]) < 0.02 for k in want)
 		failed += not ok

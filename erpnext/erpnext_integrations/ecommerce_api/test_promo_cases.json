@@ -1,5 +1,5 @@
 {
-  "_about": "One list of carts, two engines: api._compute_cart_promotions_local (test_promo_cases.py) and computeCartPromotions (erpnext-ecommerce/tests/promotions/run.ts). 'till' = discount per line. 'shop' = unit price in the catalog (omit when it equals rate - till/qty).",
+  "_about": "One list of carts, two engines: api._compute_cart_promotions_local (test_promo_cases.py) and computeCartPromotions (erpnext-ecommerce/tests/promotions/run.ts). 'till' = discount per line. 'shop' = the same for the catalog, when it differs (it never knows the payment method). 'pay' = methods used at the till.",
   "cases": [
     {"id": "percent", "rules": [{"discount_percentage": 10}], "cart": [["A", 3, 100]], "till": {"A": 30}},
     {"id": "amount_is_per_unit", "rules": [{"rate_or_discount": "Discount Amount", "discount_amount": 15}], "cart": [["A", 4, 100]], "till": {"A": 60}},
@@ -20,6 +20,20 @@
     {"id": "best_rule_wins", "rules": [{"discount_percentage": 10}, {"rate_or_discount": "Discount Amount", "discount_amount": 25}], "cart": [["A", 2, 100]], "till": {"A": 50}},
     {"id": "item_group", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["Bebidas"], "discount_percentage": 37}], "cart": [["A", 1, 100, {"item_group": "Bebidas"}], ["B", 1, 100, {"item_group": "Otros"}]], "till": {"A": 37}},
     {"id": "item_group_all", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["*"], "discount_percentage": 10}], "cart": [["A", 1, 100, {"item_group": "Otros"}]], "till": {"A": 10}},
-    {"id": "brand", "rules": [{"apply_on": "Brand", "applicable_items": [], "applicable_brands": ["Nonna"], "discount_percentage": 20}], "cart": [["A", 2, 100, {"brand": "Nonna"}], ["B", 2, 100]], "till": {"A": 40}}
+    {"id": "brand", "rules": [{"apply_on": "Brand", "applicable_items": [], "applicable_brands": ["Nonna"], "discount_percentage": 20}], "cart": [["A", 2, 100, {"brand": "Nonna"}], ["B", 2, 100]], "till": {"A": 40}},
+    {"id": "cash_only_method_unknown", "rules": [{"discount_percentage": 10, "payment_methods": ["Cash"]}], "cart": [["A", 2, 100]], "till": {}},
+    {"id": "cash_only_paid_in_cash", "rules": [{"discount_percentage": 10, "payment_methods": ["Cash"]}], "pay": ["Cash"], "cart": [["A", 2, 100]], "till": {"A": 20}, "shop": {}},
+    {"id": "cash_only_split_with_card", "rules": [{"discount_percentage": 10, "payment_methods": ["Cash"]}], "pay": ["Cash", "Card"], "cart": [["A", 2, 100]], "till": {}},
+    {"id": "cash_or_transfer_split", "rules": [{"discount_percentage": 10, "payment_methods": ["Cash", "Transfer"]}], "pay": ["Cash", "Mobile Money"], "cart": [["A", 2, 100]], "till": {"A": 20}, "shop": {}},
+    {"id": "limited_rule_not_on_qr", "rules": [{"discount_percentage": 10, "payment_methods": ["Transfer", "Card"]}], "pay": ["Mercado Pago QR"], "cart": [["A", 2, 100]], "till": {}},
+    {"id": "limited_rule_falls_back_to_the_open_one", "rules": [{"discount_percentage": 20, "payment_methods": ["Cash"]}, {"discount_percentage": 5}], "pay": ["Card"], "cart": [["A", 1, 100]], "till": {"A": 5}},
+    {"id": "3x2_cash_only", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1, "payment_methods": ["Cash"]}], "pay": ["Card"], "cart": [["A", 3, 100]], "till": {}},
+    {"id": "combo", "rules": [], "bundles": [{"sku": "K", "price": 150, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 2, 100], ["B", 1, 100]], "till": {"A": 25, "B": 25}},
+    {"id": "combo_incomplete", "rules": [], "bundles": [{"sku": "K", "price": 150, "components": [["A", 1], ["B", 2]]}], "cart": [["A", 2, 100], ["B", 1, 100]], "till": {}},
+    {"id": "combo_twice", "rules": [], "bundles": [{"sku": "K", "price": 200, "components": [["A", 2], ["B", 1]]}], "cart": [["A", 5, 100], ["B", 2, 50]], "till": {"A": 80, "B": 20}},
+    {"id": "combo_adds_to_a_promotion", "rules": [{"discount_percentage": 10}], "bundles": [{"sku": "K", "price": 150, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100]], "till": {"A": 35, "B": 35}},
+    {"id": "combo_uses_what_3x2_left", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1, "applicable_items": ["A"]}], "bundles": [{"sku": "K", "price": 150, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 3, 100], ["B", 1, 100]], "till": {"A": 100}},
+    {"id": "combo_dearer_than_its_parts", "rules": [], "bundles": [{"sku": "K", "price": 250, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100]], "till": {}},
+    {"id": "best_combo_first", "rules": [], "bundles": [{"sku": "K", "price": 190, "components": [["A", 1], ["B", 1]]}, {"sku": "L", "price": 140, "components": [["A", 1], ["C", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100], ["C", 1, 100]], "till": {"A": 30, "C": 30}}
   ]
 }

@@ -1079,6 +1079,23 @@ def _merge_payment_methods_description(desc, methods):
 	return "{} {}".format(text, tag).strip() if text else tag
 
 
+def _rule_allows_payment(rule, methods) -> bool:
+	"""False for a rule limited to some payment methods, unless everything is paid with them.
+
+	``methods``: how the sale is being paid (None while unknown: cart, order, catalog).
+	Twin of ``ruleAllowsPayment`` in lib/apply-promotions.ts.
+	"""
+	limit = rule.get("payment_methods") or _payment_methods_from_description(rule.get("rule_description"))
+	if set(_PROMO_PAYMENT_METHODS) <= set(limit):
+		return True
+	if isinstance(methods, str):
+		methods = methods.strip("[] ").replace('"', "").split(",")
+	if not isinstance(methods, list | tuple):
+		return False
+	used = [cstr(m).strip() for m in methods if cstr(m).strip() and cstr(m).strip().lower() not in ("null", "undefined")]
+	return bool(used) and all(_PROMO_PAYMENT_ALIASES.get(m.lower()) in limit for m in used)
+
+
 def _offer_terms_changed(before, after) -> bool:
 	return any(abs(flt(before.get(k)) - flt(after.get(k))) > 1e-6 for k in ("rate", "min_qty"))
 
@@ -1758,19 +1775,36 @@ def _cart_item_meta(items) -> dict:
 	return out
 
 
-def _compute_cart_promotions_local(items, price_list=None):
+def _live_product_bundles(price_list=None) -> list:
+	"""Combos on sale today for this price list."""
+	names = frappe.get_all("Product Bundle", filters={"disabled": 0}, pluck="name", ignore_permissions=True)
+	rows = []
+	for name in names:
+		try:
+			row = _serialize_product_bundle(name, price_list)
+		except Exception:
+			frappe.flags.ignore_permissions = False
+			continue
+		if cint(row.get("item_disabled")) or not _bundle_in_vigencia(row):
+			continue
+		if _price_list_applies(row.get("for_price_list"), price_list):
+			rows.append(row)
+	return rows
+
+
+def _compute_cart_promotions_local(items, price_list=None, payment_methods=None):
 	"""NxM 3x2 + Price rules + product-bundle packs. Used by apply_cart_promotions.
 
 	Twin of ``computeCartPromotions`` (erpnext-ecommerce/lib/apply-promotions.ts): both
 	run test_promo_cases.json, so change them together. Amount discounts are per unit
 	and Min/Max $ look at the line, as in the catalog and in ERPNext.
 	"""
-	active_rules = get_active_promotions(price_list=price_list)
+	active_rules = [r for r in get_active_promotions(price_list=price_list) if _rule_allows_payment(r, payment_methods)]
 	meta = _cart_item_meta(items)
 	line_map = {}
 	upsell_hints = []
 	applied_bundles = []
-	remaining = {i["item_code"]: flt(i.get("qty") or 0) for i in items}
+	remaining = {i["item_code"]: 0 if i.get("no_combo") else flt(i.get("qty") or 0) for i in items}
 	by_code = {i["item_code"]: i for i in items}
 
 	for item in items:
@@ -1821,7 +1855,7 @@ def _compute_cart_promotions_local(items, price_list=None):
 				free_qty=best["free"], label=best["label"],
 			)
 			consumed = int(qty // best["min_qty"]) * best["min_qty"]
-			remaining[item_code] = max(0, qty - consumed)
+			remaining[item_code] = min(remaining[item_code], max(0, qty - consumed))
 
 	for item in items:
 		item_code = item.get("item_code")
@@ -1952,32 +1986,9 @@ def _compute_cart_promotions_local(items, price_list=None):
 				label=label,
 			)
 
-	try:
-		bundle_names = frappe.get_all(
-			"Product Bundle",
-			filters={"disabled": 0},
-			pluck="name",
-			ignore_permissions=True,
-		)
-	except Exception:
-		bundle_names = []
-
 	parent_skus = {i["item_code"] for i in items}
 	candidates = []
-	for bname in bundle_names:
-		try:
-			frappe.flags.ignore_permissions = True
-			row = _serialize_product_bundle(bname, price_list)
-			frappe.flags.ignore_permissions = False
-		except Exception:
-			frappe.flags.ignore_permissions = False
-			continue
-		if cint(row.get("item_disabled")):
-			continue
-		if not _bundle_in_vigencia(row):
-			continue
-		if not _price_list_applies(row.get("for_price_list"), price_list):
-			continue
+	for row in _live_product_bundles(price_list):
 		sku = row.get("new_item_code")
 		if sku in parent_skus:
 			continue
@@ -2050,13 +2061,17 @@ def _compute_cart_promotions_local(items, price_list=None):
 
 
 @frappe.whitelist(allow_guest=True)
-def apply_cart_promotions(items, price_list=None):
+def apply_cart_promotions(items, price_list=None, payment_methods=None):
 	"""
 	Given cart items [{item_code, qty, rate, amount}], return computed discounts
 	and upsell hints using ERPNext Pricing Rules and Product Bundles.
 
 	3x2 (same_item Product discount) is applied as "Llevá N, pagás N-free":
 	adding min_qty units grants free_qty free units.
+
+	``payment_methods`` (list or "Cash,Card"): how it is being paid. Promotions limited to
+	some methods apply only when all the methods used are in their list; without it they
+	don't apply (an order or a catalog price doesn't know how it will be paid).
 
 	Returns:
 		{
@@ -2079,18 +2094,36 @@ def apply_cart_promotions(items, price_list=None):
 	for i in items:
 		if i.get("amount") in (None, ""):
 			i["amount"] = flt(i.get("qty")) * flt(i.get("rate"))
-	return _compute_cart_promotions_local(items, price_list=price_list)
+	return _compute_cart_promotions_local(items, price_list=price_list, payment_methods=payment_methods)
 
 
 def promo_net_rates(lines, price_list=None) -> dict:
 	"""{item_code: {rate, promo}} for the lines a promotion lowers, as the till charges them.
 
-	``lines``: [{item_code, qty, rate}] at list price.
+	``lines``: [{item_code, qty, rate}] at list price. Items sold by weight never enter a
+	combo here: an order counts packs and prices kg, so a pack price means nothing for them.
 	"""
 	out = {}
+	stock_uom = dict(
+		frappe.get_all(
+			"Item",
+			filters={"name": ["in", [l["item_code"] for l in lines]]},
+			fields=["name", "stock_uom"],
+			as_list=True,
+			ignore_permissions=True,
+		)
+	)
 	by_code = {l["item_code"]: l for l in lines}
 	res = apply_cart_promotions(
-		[{"item_code": l["item_code"], "qty": l["qty"], "rate": l["rate"]} for l in lines],
+		[
+			{
+				"item_code": l["item_code"],
+				"qty": l["qty"],
+				"rate": l["rate"],
+				"no_combo": _is_weight_sell_uom(stock_uom.get(l["item_code"])),
+			}
+			for l in lines
+		],
 		price_list=price_list,
 	)
 	for d in res["line_discounts"]:

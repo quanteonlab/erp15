@@ -2623,6 +2623,59 @@ def _merge_portal_item_updates(so, items):
 	return merged
 
 
+def _reprice_portal_lines(so, merged) -> None:
+	"""Give the edited lines the shop price for their new quantities.
+
+	A promotion or combo price depends on what is in the order: buying 3 and then leaving 1
+	must not keep the price of 3. Lines whose saved price is not the shop's (staff typed it,
+	or the promotion has ended since) keep it.
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.api import get_item_price, promo_net_rates
+
+	pl = getattr(so, "selling_price_list", None) or "Standard Selling"
+
+	def shop_rates(lines):
+		listed = {}
+		for code, qty in lines:
+			rate = flt(get_item_price(code, pl, customer=so.customer))
+			if rate > 0 and flt(qty) > 0:
+				listed[code] = {"item_code": code, "qty": flt(qty), "rate": rate}
+		promos = promo_net_rates(list(listed.values()), pl) if listed else {}
+		return {code: flt((promos.get(code) or line)["rate"]) for code, line in listed.items()}
+
+	saved = {cstr(r.item_code): flt(r.rate) for r in so.items or []}
+	before = shop_rates([(cstr(r.item_code), r.qty) for r in so.items or []])
+	after = shop_rates([(p["item_code"], p["qty"]) for p in merged])
+	for p in merged:
+		code = p["item_code"]
+		if code not in after or p["rate"] == after[code]:
+			continue
+		if code in saved and (code not in before or abs(saved[code] - before[code]) > 0.02):
+			continue
+		p["rate"] = after[code]
+		p["discount_percentage"] = 0
+
+
+def _refresh_coupon_discount(so) -> None:
+	"""The order's coupon on its new subtotal (dropped when it no longer reaches the minimum)."""
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_calculate_guest_preorder_totals,
+		_guest_preorder_estimated_total,
+		_guest_preorder_line_amount,
+		_set_so_doc_discount_amount,
+	)
+	from erpnext.erpnext_integrations.ecommerce_api.coupons_api import compute_coupon_discount
+	from erpnext.erpnext_integrations.ecommerce_api.delivery_promos import DELIVERY_ITEM_CODE
+
+	fee = sum(flt(_guest_preorder_line_amount(r)) for r in so.items if r.item_code == DELIVERY_ITEM_CODE)
+	res = compute_coupon_discount(so.coupon_code, flt(_guest_preorder_estimated_total(so)) - fee)
+	if not res.get("valid"):
+		so.coupon_code = None
+		return
+	_set_so_doc_discount_amount(so, flt(res["discount"]))
+	_calculate_guest_preorder_totals(so)
+
+
 def _update_owned_consulta_items(so, items):
 	"""Consulta-only (docstatus 0) item replace for the client portal."""
 	from erpnext.erpnext_integrations.ecommerce_api.api import (
@@ -2640,8 +2693,11 @@ def _update_owned_consulta_items(so, items):
 		)
 
 	merged = _merge_portal_item_updates(so, items)
+	_reprice_portal_lines(so, merged)
 	measured_tw = _measured_total_weights_from_items(merged)
 	_apply_item_changes(so, merged, 0)
+	if so.get("coupon_code"):
+		_refresh_coupon_discount(so)
 	so.flags.ignore_pricing_rule = True
 	with _keep_only_measured_total_weights(so, measured_tw):
 		with _allow_weight_fractional_stock_qty(so):
