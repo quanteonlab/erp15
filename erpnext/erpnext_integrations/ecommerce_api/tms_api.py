@@ -343,6 +343,9 @@ def _get_current_driver():
 			perms = identity.get("permissions") or []
 			if "ops.delivery" not in perms and "*" not in perms:
 				frappe.throw(_("This PIN cannot access deliveries"), frappe.PermissionError)
+			from erpnext.erpnext_integrations.ecommerce_api.doc_activity import set_request_activity_actor
+
+			set_request_activity_actor(identity.get("user_id"))
 			emp = cstr(identity.get("employee") or "").strip()
 			driver = _driver_from_employee(emp)
 			if driver:
@@ -4484,17 +4487,25 @@ def _tms_update_delivery_notes_on_trip(trip, delete=False):
 	frappe.db.commit()
 
 
-def _ensure_trip_published_for_driving(trip):
+def _ensure_trip_published_for_driving(trip, driver=None):
 	"""Auto-submit a Draft trip and mark In Transit when the driver starts field work.
 
 	Recording a stop outcome / photo is the publish signal — never block with
 	"route has not been published yet" (or CancelledLinkError from stale SO links).
+
+	``driver``: the Driver doing the field work. A Draft route with no driver yet is
+	assigned to them (e.g. an admin delivering from Entregas) instead of rejecting
+	the outcome — that rejection used to sit in the outbox forever.
 	"""
 	name = trip.name
 	if cint(trip.docstatus) == 2:
 		frappe.throw(_("Cancelled trips cannot be updated."))
 
 	if cint(trip.docstatus) == 0:
+		assign_driver = None
+		if not trip.driver and driver is not None and getattr(driver, "name", None):
+			assign_driver = driver.name
+			trip.driver = assign_driver
 		if not trip.driver:
 			frappe.throw(_("Assign a driver before starting the route."))
 		_ensure_trip_vehicle(trip)
@@ -4510,6 +4521,8 @@ def _ensure_trip_published_for_driving(trip):
 			frappe.flags.ignore_permissions = True
 			trip = frappe.get_doc("Delivery Trip", name)
 			frappe.flags.ignore_permissions = False
+			if assign_driver and not trip.driver:
+				trip.driver = assign_driver
 			_ensure_trip_vehicle(trip)
 			_detach_cancelled_so_links_from_trip_dns(trip)
 			trip.flags.ignore_permissions = True
@@ -16153,7 +16166,7 @@ def driver_record_stop_outcome(
 	trip = _require_owned_trip(trip_name, driver)
 
 	# Driver starting field work is the publish signal — auto-submit Draft.
-	trip = _ensure_trip_published_for_driving(trip)
+	trip = _ensure_trip_published_for_driving(trip, driver)
 
 	return _record_stop_outcome_impl(
 		trip,
@@ -17851,7 +17864,7 @@ def driver_upload_stop_photo(trip_name, stop_idx, image_base64):
 	trip = _require_owned_trip(trip_name, driver)
 
 	# Photo upload also means the driver is working the route — auto-publish.
-	trip = _ensure_trip_published_for_driving(trip)
+	trip = _ensure_trip_published_for_driving(trip, driver)
 
 	stop_idx = cint(stop_idx)
 	stop = next((s for s in trip.delivery_stops if s.idx == stop_idx), None)

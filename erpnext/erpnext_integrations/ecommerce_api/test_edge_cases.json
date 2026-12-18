@@ -4073,6 +4073,28 @@
       "expect": "fail"
     },
     {
+      "id": "tms_driver_record_stop_outcome_draft_trip_no_driver",
+      "source": "regression",
+      "bug": "Admin delivering a Draft MAT with no driver got 417 'Assign a driver before starting the route' forever in the outbox; the caller is now assigned as driver. Unknown trip stays a controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.tms_api.driver_record_stop_outcome",
+      "args": {
+        "trip_name": "MAT-DT-NO-SUCH-TRIP",
+        "stop_idx": 1,
+        "outcome": "Delivered"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "doc_activity_stamp_owner_null_doc",
+      "source": "regression",
+      "bug": "Activity showed every Version / Label comment as Administrator (API-key session) while the banner said 'creado por <seller>'; Version/Comment before_insert now re-attributes to the ops PIN employee / X-ERP-Acting-User and must never block the write",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.doc_activity.stamp_activity_owner",
+      "args": {
+        "doc": null
+      },
+      "expect": "ok"
+    },
+    {
       "id": "tms_detach_cancelled_so_links_null_safe",
       "source": "regression",
       "bug": "Publishing a trip whose DN items point at cancelled Sales Orders must not CancelledLinkError — null trip is a no-op",

@@ -375,6 +375,13 @@ doc_events = {
 			"erpnext.portal.utils.set_default_role",
 		],
 	},
+	# API-key requests: Activity rows belong to the acting staff user, not Administrator.
+	"Version": {
+		"before_insert": "erpnext.erpnext_integrations.ecommerce_api.doc_activity.stamp_activity_owner",
+	},
+	"Comment": {
+		"before_insert": "erpnext.erpnext_integrations.ecommerce_api.doc_activity.stamp_activity_owner",
+	},
 	"Communication": {
 		"on_update": [
 			"erpnext.support.doctype.service_level_agreement.service_level_agreement.on_communication_update",

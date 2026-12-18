@@ -8759,7 +8759,7 @@ def _record_guest_preorder_status_audit(so_name, old_display, new_display, sourc
 			stamp_recent_versions_actor,
 		)
 
-		actor = resolve_activity_actor(acting_user())
+		actor = resolve_activity_actor()
 		# Seller create Orden / Consulta→Orden = "requested"; admin confirm = "approved".
 		creating = bool(frappe.flags.get("creating_guest_preorder"))
 		approving = bool(frappe.flags.get("approving_creation_review"))

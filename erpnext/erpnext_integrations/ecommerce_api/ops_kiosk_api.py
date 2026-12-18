@@ -143,6 +143,15 @@ def _ops_identity_from_acting_user() -> dict | None:
 	}
 
 
+def _attribute_activity_to(identity: dict | None) -> None:
+	"""Activity (Version / Comment) of this request belongs to the PIN employee."""
+	user = cstr((identity or {}).get("user_id") or "").strip() if isinstance(identity, dict) else ""
+	if user:
+		from erpnext.erpnext_integrations.ecommerce_api.doc_activity import set_request_activity_actor
+
+		set_request_activity_actor(user)
+
+
 def _require_ops_operator(pin: str | None) -> dict:
 	"""Require admin/employee 6-digit PIN, or a logged-in acting user (empty pin)."""
 	from erpnext.erpnext_integrations.ecommerce_api.employee_api import resolve_ops_pin
@@ -152,6 +161,7 @@ def _require_ops_operator(pin: str | None) -> dict:
 		res = resolve_ops_pin(raw)
 		if not (isinstance(res, dict) and res.get("authorized")):
 			frappe.throw(_("Incorrect PIN"), frappe.AuthenticationError)
+		_attribute_activity_to(res)
 		return res
 
 	identity = _ops_identity_from_acting_user()

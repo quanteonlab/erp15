@@ -80,9 +80,60 @@ def _initials(label: str) -> str:
 	return (parts[0][0] + parts[-1][0]).upper()
 
 
+def set_request_activity_actor(user: str | None) -> None:
+	"""Name the person doing this request's writes (e.g. the employee behind an ops PIN).
+
+	Wins over ``X-ERP-Acting-User``: a shared kiosk browser may be logged in as someone
+	else (often the admin) while the PIN says who is actually working.
+	"""
+	user = cstr(user or "").strip()
+	if user and user != "Guest" and frappe.db.exists("User", user):
+		frappe.local.erp_activity_actor = user
+
+
+def request_activity_actor() -> str:
+	"""Who this request acts for: ops PIN employee, else trusted ``X-ERP-Acting-User``. "" if neither."""
+	override = cstr(getattr(frappe.local, "erp_activity_actor", "") or "").strip()
+	if override:
+		return override
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import trusted_acting_header
+
+	header = cstr(trusted_acting_header() or "").strip()
+	if not header or header == "Guest":
+		return ""
+	cache = getattr(frappe.local, "erp_activity_header_ok", None)
+	if cache is None or cache[0] != header:
+		cache = (header, bool(frappe.db.exists("User", header)))
+		frappe.local.erp_activity_header_ok = cache
+	return header if cache[1] else ""
+
+
+def stamp_activity_owner(doc, method=None) -> None:
+	"""doc_events ``before_insert`` for Version / Comment.
+
+	Requests from Next.js / Flutter run as the tenant API-key user (usually Administrator),
+	so Frappe stamps every Version and Comment (status labels, totals, armado lines…) with
+	that account. Re-attribute rows still owned by the session to the real person.
+	"""
+	try:
+		session = cstr(frappe.session.user or "").strip()
+		actor = request_activity_actor()
+		if not actor or actor == session or cstr(doc.owner or "").strip() != session:
+			return
+		doc.owner = actor
+		doc.modified_by = actor
+		if doc.doctype == "Comment":
+			if cstr(doc.comment_email or "").strip() in ("", session):
+				doc.comment_email = actor
+				doc.comment_by = _user_label(actor)
+	except Exception:
+		# Attribution must never block the write it describes.
+		frappe.log_error(frappe.get_traceback(), "stamp_activity_owner")
+
+
 def resolve_activity_actor(user: str | None = None) -> str:
-	"""Prefer X-ERP-Acting-User over the API-key session (often Administrator)."""
-	actor = cstr(user or acting_user() or "").strip()
+	"""Prefer the ops PIN employee / X-ERP-Acting-User over the API-key session (often Administrator)."""
+	actor = cstr(user or request_activity_actor() or acting_user() or "").strip()
 	if not actor or actor == "Guest":
 		actor = cstr(frappe.session.user or "").strip()
 	return actor or "Administrator"
