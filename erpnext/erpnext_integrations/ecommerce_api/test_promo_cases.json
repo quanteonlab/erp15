@@ -2,6 +2,8 @@
   "_about": "One list of carts, two engines: api._compute_cart_promotions_local (test_promo_cases.py) and computeCartPromotions (erpnext-ecommerce/tests/promotions/run.ts). 'till' = discount per line. 'shop' = the same for the catalog, when it differs (it never knows the payment method). 'pay' = methods used at the till.",
   "cases": [
     {"id": "percent", "rules": [{"discount_percentage": 10}], "cart": [["A", 3, 100]], "till": {"A": 30}},
+    {"id": "rate_mode_ignores_leftover_percent", "rules": [{"rate_or_discount": "Rate", "rate": 80, "discount_percentage": 10}], "cart": [["A", 1, 100]], "till": {"A": 20}},
+    {"id": "amount_mode_ignores_leftover_percent", "rules": [{"rate_or_discount": "Discount Amount", "discount_amount": 15, "discount_percentage": 10}], "cart": [["A", 2, 100]], "till": {"A": 30}},
     {"id": "amount_is_per_unit", "rules": [{"rate_or_discount": "Discount Amount", "discount_amount": 15}], "cart": [["A", 4, 100]], "till": {"A": 60}},
     {"id": "amount_above_price", "rules": [{"rate_or_discount": "Discount Amount", "discount_amount": 150}], "cart": [["A", 2, 100]], "till": {"A": 200}},
     {"id": "rate_threshold_below", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 3}], "cart": [["A", 2, 100]], "till": {}},
@@ -19,6 +21,7 @@
     {"id": "max_amount", "rules": [{"discount_percentage": 10, "max_amt": 300}], "cart": [["A", 4, 100]], "till": {}},
     {"id": "best_rule_wins", "rules": [{"discount_percentage": 10}, {"rate_or_discount": "Discount Amount", "discount_amount": 25}], "cart": [["A", 2, 100]], "till": {"A": 50}},
     {"id": "item_group", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["Bebidas"], "discount_percentage": 37}], "cart": [["A", 1, 100, {"item_group": "Bebidas"}], ["B", 1, 100, {"item_group": "Otros"}]], "till": {"A": 37}},
+    {"id": "item_group_parent", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["Importados"], "discount_percentage": 10}], "cart": [["A", 1, 100, {"item_group": "Condimentos", "parent_item_group": "Importados", "item_group_path": "Importados>Condimentos"}], ["B", 1, 100, {"item_group": "Otros"}]], "till": {"A": 10}},
     {"id": "item_group_all", "rules": [{"apply_on": "Item Group", "applicable_items": [], "applicable_groups": ["*"], "discount_percentage": 10}], "cart": [["A", 1, 100, {"item_group": "Otros"}]], "till": {"A": 10}},
     {"id": "brand", "rules": [{"apply_on": "Brand", "applicable_items": [], "applicable_brands": ["Nonna"], "discount_percentage": 20}], "cart": [["A", 2, 100, {"brand": "Nonna"}], ["B", 2, 100]], "till": {"A": 40}},
     {"id": "cash_only_method_unknown", "rules": [{"discount_percentage": 10, "payment_methods": ["Cash"]}], "cart": [["A", 2, 100]], "till": {}},

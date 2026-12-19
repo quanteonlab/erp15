@@ -1047,6 +1047,34 @@ def suite_5_9_master_data():
             if isinstance(first, dict) and first.get("payment_methods") is not None:
                 assert isinstance(first["payment_methods"], list), first
 
+    def check_save_pricing_rule_rate_mode():
+        """Form save of Precio fijo must not keep a leftover percentage."""
+        title = f"SMOKE-RATE-{frappe.generate_hash(length=6)}"
+        name = None
+        try:
+            out = api.save_pricing_rule(
+                {
+                    "title": title,
+                    "apply_on": "Transaction",
+                    "price_or_product_discount": "Price",
+                    "rate_or_discount": "Rate",
+                    "discount_percentage": 10,
+                    "discount_amount": 5,
+                    "rate": 80,
+                    "applicable_items": [],
+                }
+            )
+            name = out.get("name")
+            rule = out.get("rule") or {}
+            assert rule.get("rate_or_discount") == "Rate", rule
+            assert float(rule.get("rate") or 0) == 80, rule
+            assert float(rule.get("discount_percentage") or 0) == 0, rule
+            assert float(rule.get("discount_amount") or 0) == 0, rule
+        finally:
+            if name and frappe.db.exists("Pricing Rule", name):
+                frappe.delete_doc("Pricing Rule", name, ignore_permissions=True, force=True)
+                frappe.db.commit()
+
     def check_get_product():
         item = _get_test_item()
         prod = api.get_product(item["item_code"], price_list="Standard Selling")
@@ -2780,6 +2808,7 @@ def suite_5_9_master_data():
     _run("5.9.4 get_payment_methods", check_payment_methods, "S3")
     _run("5.9.5 get_active_promotions", check_promotions, "S3")
     _run("5.9.6 list_pricing_rules", check_pricing_rules, "S3")
+    _run("5.9.6b save_pricing_rule rate mode", check_save_pricing_rule_rate_mode, "S3")
     _run("5.9.7 get_product for stock item", check_get_product, "S2")
     _run("5.9.8 get_stock_balance", check_stock_balance, "S3")
     _run("5.9.9 search_items", check_search_items, "S3")

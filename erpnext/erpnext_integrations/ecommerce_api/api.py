@@ -105,6 +105,8 @@ def get_products(
 	order_by="modified desc",
 	search_term=None,
 	item_group=None,
+	brand=None,
+	include_child_groups=0,
 	price_list=None,
 	in_stock_only=0,
 	include_disabled=0,
@@ -121,6 +123,8 @@ def get_products(
 		order_by (str): Sort order (default: "modified desc")
 		search_term (str): Search in item_code, item_name, description
 		item_group (str): Filter by item group
+		brand (str): Filter by brand
+		include_child_groups (int): When 1, item_group also matches child groups
 		price_list (str): Price list to fetch prices from
 		include_disabled (int): When 1, also return inactive (disabled) Items
 		warehouse (str): Warehouse for stock_qty (defaults to shop_ui / company depot)
@@ -205,7 +209,12 @@ def get_products(
 
 	# Item group filter
 	if item_group:
-		filters["item_group"] = item_group
+		if cint(include_child_groups):
+			filters["item_group"] = ["in", _descendant_item_groups(item_group) or [item_group]]
+		else:
+			filters["item_group"] = item_group
+	if brand:
+		filters["brand"] = brand
 
 	# Search term: use or_filters so Frappe ORs across fields while ANDing with base filters
 	or_filters = None
@@ -1258,9 +1267,12 @@ def save_pricing_rule(data):
 		doc.company = company
 	doc.for_price_list = _normalize_price_list(data.get("for_price_list"))
 	doc.rate_or_discount = data.get("rate_or_discount") or "Discount Percentage"
-	doc.discount_percentage = flt(data.get("discount_percentage") or 0)
-	doc.discount_amount = flt(data.get("discount_amount") or 0)
-	doc.rate = flt(data.get("rate") or 0)
+	# Keep only the value of the selected mode. A leftover percentage used to win at the till.
+	doc.discount_percentage = (
+		flt(data.get("discount_percentage") or 0) if doc.rate_or_discount == "Discount Percentage" else 0
+	)
+	doc.discount_amount = flt(data.get("discount_amount") or 0) if doc.rate_or_discount == "Discount Amount" else 0
+	doc.rate = flt(data.get("rate") or 0) if doc.rate_or_discount == "Rate" else 0
 	doc.min_qty = flt(data.get("min_qty") or 0)
 	doc.max_qty = flt(data.get("max_qty") or 0)
 	doc.min_amt = flt(data.get("min_amt") or 0)
@@ -1271,7 +1283,7 @@ def save_pricing_rule(data):
 	if not is_new and _offer_terms_changed(before, doc):
 		description = _drop_imported_offer_terms(description)
 	if data.get("payment_methods") in (None, "", []):
-		# Not sent (the form has no such field): keep the limit the rule already has.
+		# Not sent: keep the limit the rule already has.
 		pay_methods = _payment_methods_from_description(
 			description if _PAYMENT_METHODS_TAG.search(cstr(description)) else before.get("rule_description")
 		)
@@ -1311,6 +1323,9 @@ def save_pricing_rule(data):
 		apply_on = "Transaction"
 		doc.apply_on = "Transaction"
 	elif apply_on == "Item Group" and _is_all_targets(groups):
+		apply_on = "Transaction"
+		doc.apply_on = "Transaction"
+	elif apply_on == "Brand" and _is_all_targets(brands):
 		apply_on = "Transaction"
 		doc.apply_on = "Transaction"
 
@@ -1708,6 +1723,55 @@ def _bogo_nxm_label(min_qty, free_qty):
 	return f"{take}x{take - free}"
 
 
+def _item_group_lineage(item_group):
+	"""Item group plus its parents, stopping at All Item Groups."""
+	names = []
+	seen = set()
+	current = cstr(item_group or "").strip()
+	cache = getattr(frappe.local, "_promo_group_parents", None)
+	if cache is None:
+		cache = {
+			r.name: cstr(r.parent_item_group or "").strip()
+			for r in frappe.get_all(
+				"Item Group",
+				fields=["name", "parent_item_group"],
+				ignore_permissions=True,
+			)
+		}
+		frappe.local._promo_group_parents = cache
+	while current and current not in seen and current != "All Item Groups":
+		seen.add(current)
+		names.append(current)
+		current = cache.get(current) or ""
+	return names
+
+
+def _descendant_item_groups(item_group):
+	"""The group and every child group under it."""
+	root = cstr(item_group or "").strip()
+	if not root:
+		return []
+	rows = frappe.get_all(
+		"Item Group",
+		fields=["name", "parent_item_group"],
+		ignore_permissions=True,
+	)
+	children = {}
+	for row in rows:
+		children.setdefault(cstr(row.parent_item_group or "").strip(), []).append(row.name)
+	out = []
+	stack = [root]
+	seen = set()
+	while stack:
+		name = stack.pop()
+		if name in seen:
+			continue
+		seen.add(name)
+		out.append(name)
+		stack.extend(children.get(name) or [])
+	return out
+
+
 def _rule_applies_to_item(rule, item_code, item_group="", brand=""):
 	apply_on = rule.get("apply_on") or ""
 	if apply_on == "Transaction":
@@ -1721,7 +1785,8 @@ def _rule_applies_to_item(rule, item_code, item_group="", brand=""):
 		groups = rule.get("applicable_groups") or []
 		if _is_all_targets(groups):
 			return True
-		return bool(item_group) and item_group in groups
+		lineage = set(_item_group_lineage(item_group))
+		return bool(lineage.intersection(groups))
 	if apply_on == "Brand":
 		return bool(brand) and brand in (rule.get("applicable_brands") or [])
 	return False
@@ -1918,8 +1983,12 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 				progress = (qty / min_qty) * 100 if min_qty else 0
 				if needed > 0 and progress >= thresh:
 					pct = flt(rule.get("discount_percentage") or 0)
-					if pct:
+					amt = flt(rule.get("discount_amount") or 0)
+					rod_up = (rule.get("rate_or_discount") or "").strip()
+					if rod_up == "Discount Percentage" or (rod_up not in ("Discount Amount", "Rate") and pct):
 						disc_label = f"{int(pct)}% OFF"
+					elif rod_up == "Discount Amount" or (rod_up not in ("Discount Percentage", "Rate") and amt):
+						disc_label = f"${amt:g} OFF"
 					elif offer > 0:
 						disc_label = f"oferta ${offer:g}"
 					else:
@@ -1937,13 +2006,15 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 				progress = amount / min_amt * 100
 				if progress >= flt(rule.get("threshold_percentage") or 80):
 					pct = flt(rule.get("discount_percentage") or 0)
+					rod_up = (rule.get("rate_or_discount") or "").strip()
+					pct_label = rod_up == "Discount Percentage" or (rod_up not in ("Discount Amount", "Rate") and pct)
 					upsell_hints.append({
 						"rule_name": rule["name"],
 						"title": rule.get("title") or rule["name"],
 						"message": "Agregá ${:.2f} más de {} para {}".format(
 							min_amt - amount,
 							meta[item_code]["item_name"] or item_code,
-							f"{pct:g}% off" if pct else "un descuento",
+							f"{pct:g}% off" if pct_label and pct else "un descuento",
 						),
 						"items_needed": [item_code],
 						"qty_needed": 0,
@@ -1953,10 +2024,15 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 			if max_amt > 0 and amount > max_amt:
 				continue
 			discount = 0
-			if flt(rule.get("discount_percentage") or 0) > 0:
-				discount = amount * flt(rule.get("discount_percentage")) / 100.0
-			elif flt(rule.get("discount_amount") or 0) > 0:
-				discount = min(flt(rule.get("discount_amount")), unit_rate) * qty
+			rod_kind = (rule.get("rate_or_discount") or "").strip()
+			if rod_kind == "Discount Percentage" or (
+				rod_kind not in ("Discount Amount", "Rate") and flt(rule.get("discount_percentage") or 0) > 0
+			):
+				discount = amount * flt(rule.get("discount_percentage") or 0) / 100.0
+			elif rod_kind == "Discount Amount" or (
+				rod_kind not in ("Discount Percentage", "Rate") and flt(rule.get("discount_amount") or 0) > 0
+			):
+				discount = min(flt(rule.get("discount_amount") or 0), unit_rate) * qty
 			elif is_rate_rule:
 				# Fixed unit rate (Airtable Oferta): pack or threshold savings.
 				discount = _rate_rule_discount(unit_rate, offer, qty, min_qty, promo_style)
@@ -1964,7 +2040,9 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 				best_discount = discount
 				best_rule = rule
 		if best_rule and best_discount > 0:
+			rod_label = (best_rule.get("rate_or_discount") or "").strip()
 			pct = flt(best_rule.get("discount_percentage") or 0)
+			amt = flt(best_rule.get("discount_amount") or 0)
 			unit_rate = flt(item.get("rate") or 0)
 			offer, mq = _resolve_rate_rule_offer(
 				best_rule,
@@ -1973,8 +2051,10 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 				item_name=meta[item_code]["item_name"],
 			)
 			style = _promo_style_from_rule(best_rule)
-			if pct:
+			if rod_label == "Discount Percentage" or (rod_label not in ("Discount Amount", "Rate") and pct):
 				label = f"{int(pct)}%"
+			elif rod_label == "Discount Amount" or (rod_label not in ("Discount Percentage", "Rate") and amt):
+				label = f"${amt:g}"
 			elif offer > 0 and style == "pack" and mq > 1:
 				label = f"{cint(mq)}x ${offer:g}"
 			elif offer > 0:

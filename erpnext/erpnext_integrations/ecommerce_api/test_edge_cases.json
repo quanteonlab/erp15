@@ -5079,6 +5079,58 @@
       "expect": "error"
     },
     {
+      "id": "save_pricing_rule_rate_clears_leftover_percent",
+      "source": "regression",
+      "bug": "save_pricing_rule Rate mode with leftover discount_percentage must store only the rate, not keep the percentage that later wins at the till",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.save_pricing_rule",
+      "args": {
+        "data": {
+          "title": "Edge leftover percent",
+          "apply_on": "Transaction",
+          "price_or_product_discount": "Price",
+          "rate_or_discount": "Rate",
+          "discount_percentage": 10,
+          "discount_amount": 5,
+          "rate": 80,
+          "applicable_items": []
+        }
+      },
+      "expect": "ok",
+      "cleanup": [
+        {
+          "doctype": "Pricing Rule",
+          "filters": {
+            "title": "Edge leftover percent"
+          }
+        }
+      ]
+    },
+    {
+      "id": "save_pricing_rule_brand_star_is_transaction",
+      "source": "regression",
+      "bug": "save_pricing_rule apply_on Brand with * must become Transaction, not a Brand rule with no brands",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.save_pricing_rule",
+      "args": {
+        "data": {
+          "title": "Edge brand star",
+          "apply_on": "Brand",
+          "price_or_product_discount": "Price",
+          "rate_or_discount": "Discount Percentage",
+          "discount_percentage": 10,
+          "applicable_brands": ["*"]
+        }
+      },
+      "expect": "ok",
+      "cleanup": [
+        {
+          "doctype": "Pricing Rule",
+          "filters": {
+            "title": "Edge brand star"
+          }
+        }
+      ]
+    },
+    {
       "id": "save_pricing_rule_payment_methods_null",
       "source": "regression",
       "bug": "save_pricing_rule payment_methods null/\"null\" must default to Cash+Transfer+Card, not TypeError",
