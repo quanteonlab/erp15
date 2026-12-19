@@ -11669,6 +11669,14 @@
       "expect": "error"
     },
     {
+      "id": "save_menu_pdf_dirty_target",
+      "source": "regression",
+      "bug": "save_menu_pdf with garbage target / link fails controlled, never TypeError/500",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.menu_api.save_menu_pdf",
+      "args": {"pdf_id": "null", "target": ["x"], "link": {"a": 1}},
+      "expect": "error"
+    },
+    {
       "id": "save_company_settings_unknown_module_ids",
       "source": "regression",
       "bug": "enabled_modules with unknown ids / non-list strips unknowns (then reset to default), never 500",

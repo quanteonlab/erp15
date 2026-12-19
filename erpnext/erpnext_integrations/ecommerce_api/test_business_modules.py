@@ -192,6 +192,50 @@ def test_menu_board_and_print_source():
 	assert isinstance(pd["lineItems"], list) and "company_name" in pd["doc"]
 
 
+def _check_menu_targets(menu_api, pid, pdf_url, fails, b64):
+	"""One QR switches between live prices, its PDF and a link without losing any of them."""
+	from unittest.mock import patch
+
+	from erpnext.erpnext_integrations.ecommerce_api import menu_live_pdf
+
+	opens = lambda qr=pid: menu_api.get_menu_pdf(qr)["url"]  # noqa: E731
+	for bad in ("", "null", "javascript:alert(1)", "//evil.com", "/\\evil.com", "http://", "https://a b.com", "https://javascript:alert(1)", "https://word", 7, {}):
+		assert fails(pdf_id=pid, target="link", link=bad), bad
+	for bad in ("", "null", "other", 7, [], "live"):  # no live version stored yet
+		assert fails(pdf_id=pid, target=bad), bad
+	assert fails(pdf_id=pid, target="link"), "a link target needs a link"
+	assert opens() == pdf_url, "refused changes must not move the QR"
+
+	menu_api.save_menu_pdf(pdf_id=pid, target="link", link=" https://example.com/promo?a=1 ")
+	assert opens() == "https://example.com/promo?a=1"
+	assert fails(pdf_id=pid, link=f"https://shop.test/menu/pdf/{pid}"), "a QR must not open itself"
+	menu_api.save_menu_pdf(pdf_id=pid, target="pdf")
+	assert opens() == pdf_url
+
+	pdfs = menu_api._menu_pdfs()
+	next(p for p in pdfs if p["id"] == pid).update(layout="/private/files/l.json")
+	menu_api._store_menu_pdfs(pdfs)
+	with patch.object(menu_live_pdf, "current_url", return_value="/files/live.pdf"):
+		assert opens() == pdf_url, "adding a live version must not override a chosen PDF"
+		menu_api.save_menu_pdf(pdf_id=pid, target="live")
+		assert opens() == "/files/live.pdf"
+		menu_api.save_menu_pdf(pdf_id=pid, title="Otro")
+		assert opens() == "/files/live.pdf"
+		menu_api.save_menu_pdf(pdf_id=pid, filedata=b64("new"))
+		assert opens() not in (pdf_url, "/files/live.pdf"), "an upload shows the new file"
+		menu_api.save_menu_pdf(pdf_id=pid, target="live")
+		assert opens() == "/files/live.pdf", "live prices survive an upload"
+	row = next(p for p in menu_api._menu_pdfs() if p["id"] == pid)
+	assert row["link"] == "https://example.com/promo?a=1", "the link stays stored"
+
+	other = menu_api.save_menu_pdf(title="B", filedata=b64("b"), target="link", link=f"/menu/pdf/{pid}")["id"]
+	try:
+		assert opens(other) == f"/menu/pdf/{pid}"
+		assert fails(pdf_id=pid, target="link", link=f"/menu/pdf/{other}"), "two QRs must not loop"
+	finally:
+		menu_api.delete_menu_pdf(other)
+
+
 def test_menu_pdf_keeps_address_when_replaced():
 	import base64
 	import io
@@ -238,6 +282,7 @@ def test_menu_pdf_keeps_address_when_replaced():
 		_save(qr_menu_allow_order=0)
 		assert menu_api.get_menu_pdf(pid)["url"] == second["url"]
 		assert menu_api.get_menu_pdf("null") == {"enabled": False}
+		_check_menu_targets(menu_api, pid, second["url"], fails, b64)
 		_save(enabled_modules=bm.PRESETS["bazar"])
 		assert menu_api.get_menu_pdf(pid) == {"enabled": False}
 	finally:
@@ -298,6 +343,10 @@ def test_live_menu_pdf_prices():
 
 	base = {"id": "a1", "title": "M", "url": "/files/m.pdf"}
 	assert bm.normalize_menu_pdfs([{**base, "layout": "/private/files/l.json"}])[0]["layout"]
+	# Rows saved before the selector keep opening what they opened.
+	assert bm.normalize_menu_pdfs([{**base, "layout": "/private/files/l.json"}])[0]["target"] == "live"
+	assert bm.normalize_menu_pdfs([base])[0]["target"] == "pdf"
+	assert bm.normalize_menu_pdfs([{**base, "target": "link", "link": "javascript:x"}])[0]["target"] == "pdf"
 	for bad in ("/files/l.json", "/private/files/../../site_config.json", None, 7):
 		assert "layout" not in bm.normalize_menu_pdfs([{**base, "layout": bad}])[0], bad
 

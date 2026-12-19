@@ -19,6 +19,7 @@ Storage lives in the shop UI settings blob (``modules`` section):
 from __future__ import annotations
 
 import json
+from urllib.parse import urlsplit
 
 # id, primary group, secondary groups, app permissions it owns.
 # ``perms`` = permissions that only make sense with this page. A permission listed by
@@ -171,8 +172,26 @@ def filter_permission_ids(perms: list[str], enabled: list[str] | None = None) ->
 	return [p for p in (perms or []) if permission_enabled(p, en)]
 
 
+def clean_menu_link(raw) -> str:
+	"""Web address a menu QR may open: http(s) or a path of this shop; "" when unusable."""
+	url = raw.strip() if isinstance(raw, str) else ""
+	if not url or len(url) > 1000 or "\\" in url or any(c.isspace() or ord(c) < 32 for c in url):
+		return ""
+	if url.startswith("/") and not url.startswith("//"):
+		return url
+	try:
+		parts = urlsplit(url)
+		parts.port  # noqa: B018 - raises on a malformed port
+		return url if parts.scheme in ("http", "https") and "." in (parts.hostname or "").strip(".") else ""
+	except ValueError:
+		return ""
+
+
 def normalize_menu_pdfs(raw) -> list[dict]:
-	"""Hosted menu PDFs ``[{id, title, url, updated, layout?}]``; anything malformed is dropped."""
+	"""Hosted menu PDFs ``[{id, title, url, updated, target, layout?, link?}]``; malformed rows are dropped.
+
+	``target`` is what the QR opens: ``live`` (needs layout), ``link`` (needs link) or ``pdf``.
+	"""
 	out: list[dict] = []
 	seen = set()
 	for row in raw if isinstance(raw, list) else []:
@@ -193,6 +212,17 @@ def normalize_menu_pdfs(raw) -> list[dict]:
 		layout = str(row.get("layout") or "")
 		if layout.startswith("/private/files/") and ".." not in layout:
 			clean["layout"] = layout
+		link = clean_menu_link(row.get("link"))
+		if link:
+			clean["link"] = link
+		# Rows saved before the selector have no target: live when they have a layout.
+		target = row.get("target")
+		if target == "link" and link:
+			clean["target"] = "link"
+		elif target != "pdf" and "layout" in clean:
+			clean["target"] = "live"
+		else:
+			clean["target"] = "pdf"
 		out.append(clean)
 	return out
 

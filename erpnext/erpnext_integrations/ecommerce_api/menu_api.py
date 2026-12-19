@@ -9,6 +9,7 @@ renaming "Mesa 4" never breaks a printed sticker.
 from __future__ import annotations
 
 import json
+import re
 
 import frappe
 from frappe import _
@@ -403,11 +404,16 @@ def _delete_pdf_file(url: str) -> None:
 
 @frappe.whitelist(allow_guest=True)
 def get_menu_pdf(pdf_id=None):
-	"""Public: current file behind a printed QR. Module off / unknown id → ``enabled: false``."""
+	"""Public: what a printed QR opens now. Module off / unknown id → ``enabled: false``."""
 	if bm.is_enabled("qr_menu"):
 		for row in _menu_pdfs():
 			if row["id"] == cstr(pdf_id):
-				url = menu_live_pdf.current_url(row) if row.get("layout") else row["url"]
+				if row["target"] == "link":
+					url = row["link"]
+				elif row["target"] == "live":
+					url = menu_live_pdf.current_url(row)
+				else:
+					url = row["url"]
 				return {"enabled": True, "title": row["title"], "url": url}
 	return {"enabled": False}
 
@@ -420,9 +426,32 @@ def list_menu_pdfs():
 	return {"pdfs": _menu_pdfs()}
 
 
+def _set_menu_target(row: dict, target, link, pdfs: list[dict]) -> None:
+	"""Point a QR at its live menu, its PDF or a link. The other two stay stored."""
+	if link is not None:
+		clean = bm.clean_menu_link(link)
+		if not clean:
+			frappe.throw(_("Enter a full web address, for example https://example.com"), frappe.ValidationError)
+		row["link"] = clean
+	if target is not None:
+		if target not in ("live", "pdf", "link"):
+			frappe.throw(_("Choose what the QR opens"), frappe.ValidationError)
+		if target == "live" and not row.get("layout"):
+			frappe.throw(_("This menu has no live-price version"), frappe.ValidationError)
+		if target == "link" and not row.get("link"):
+			frappe.throw(_("Enter a full web address, for example https://example.com"), frappe.ValidationError)
+		row["target"] = target
+	if row["target"] == "link":
+		# Another menu QR is fine as a link, unless that one is a link too: phones could loop forever.
+		hit = re.search(r"/menu/pdf/([A-Za-z0-9]+)", row["link"])
+		other = next((p for p in pdfs if hit and p["id"] == hit.group(1)), None)
+		if other and other["target"] == "link":
+			frappe.throw(_("That link leads to a QR that opens another link"), frappe.ValidationError)
+
+
 @frappe.whitelist()
-def save_menu_pdf(pdf_id=None, title=None, filedata=None):
-	"""Add a PDF (no ``pdf_id``) or replace the file / title of one, keeping its QR address."""
+def save_menu_pdf(pdf_id=None, title=None, filedata=None, target=None, link=None):
+	"""Add a PDF (no ``pdf_id``) or change the file / title / target of one, keeping its QR address."""
 	from frappe.utils.file_manager import save_file
 
 	from erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings import _require_settings_staff
@@ -442,16 +471,17 @@ def save_menu_pdf(pdf_id=None, title=None, filedata=None):
 	if row is None or filedata is not None:
 		content = _decode_pdf(filedata)
 		if row is None:
-			row = {"id": frappe.generate_hash(length=10), "title": "", "url": ""}
+			row = {"id": frappe.generate_hash(length=10), "title": "", "url": "", "target": "pdf"}
 			pdfs.append(row)
 		old_url = row["url"]
 		# A fresh name per upload so phones never show a cached older menu.
 		fname = f"menu-{row['id']}-{frappe.generate_hash(length=6)}.pdf"
 		row["url"] = save_file(fname, content, None, None, is_private=0).file_url
 		row["updated"] = cstr(frappe.utils.now())
-		# An uploaded file replaces the live-price version.
-		if row.pop("layout", None):
-			menu_live_pdf.remove_files(row)
+		# Show the new file; a live-price version stays stored and can be chosen again.
+		row["target"] = "pdf"
+	if target is not None or link is not None:
+		_set_menu_target(row, target, link, pdfs)
 	if title is not None:
 		row["title"] = cstr(title).strip()[:80]
 	row["title"] = row["title"] or _("Menu")
