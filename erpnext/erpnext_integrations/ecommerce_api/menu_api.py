@@ -15,6 +15,7 @@ from frappe import _
 from frappe.utils import cint, cstr, flt
 
 from erpnext.erpnext_integrations.ecommerce_api import business_modules as bm
+from erpnext.erpnext_integrations.ecommerce_api import menu_live_pdf
 
 DEFAULT_MENU_PRICE_LIST = "Standard Selling"
 MAX_BOARD_ITEMS = 200
@@ -406,7 +407,8 @@ def get_menu_pdf(pdf_id=None):
 	if bm.is_enabled("qr_menu"):
 		for row in _menu_pdfs():
 			if row["id"] == cstr(pdf_id):
-				return {"enabled": True, "title": row["title"], "url": row["url"]}
+				url = menu_live_pdf.current_url(row) if row.get("layout") else row["url"]
+				return {"enabled": True, "title": row["title"], "url": url}
 	return {"enabled": False}
 
 
@@ -447,6 +449,9 @@ def save_menu_pdf(pdf_id=None, title=None, filedata=None):
 		fname = f"menu-{row['id']}-{frappe.generate_hash(length=6)}.pdf"
 		row["url"] = save_file(fname, content, None, None, is_private=0).file_url
 		row["updated"] = cstr(frappe.utils.now())
+		# An uploaded file replaces the live-price version.
+		if row.pop("layout", None):
+			menu_live_pdf.remove_files(row)
 	if title is not None:
 		row["title"] = cstr(title).strip()[:80]
 	row["title"] = row["title"] or _("Menu")
@@ -468,6 +473,8 @@ def delete_menu_pdf(pdf_id=None):
 	if gone:
 		pdfs = [p for p in pdfs if p["id"] != cstr(pdf_id)]
 		_store_menu_pdfs(pdfs)
+		if gone[0].get("layout"):
+			menu_live_pdf.remove_files(gone[0])
 		if not any(p["url"] == gone[0]["url"] for p in pdfs):
 			_delete_pdf_file(gone[0]["url"])
 			frappe.db.commit()

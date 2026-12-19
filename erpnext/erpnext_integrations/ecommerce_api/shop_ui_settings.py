@@ -8,6 +8,7 @@ Readable with allow_guest; writes require tools.settings (acting-user check).
 from __future__ import annotations
 
 import json
+import math
 import re
 
 import frappe
@@ -86,6 +87,39 @@ def _normalize_order_tag(raw) -> str:
 	return s[:40]
 
 
+PAYMENT_PRICING_METHODS = ("Cash", "Mobile Money", "Card", "Mercado Pago QR")
+
+
+def _normalize_payment_method_pricing(raw) -> dict:
+	"""Per payment method charge rules. Mirrors ``lib/payment-method-pricing.ts``.
+
+	Methods that were never saved are left out so the client applies its own defaults.
+	"""
+	src = raw if isinstance(raw, dict) else {}
+	out = {}
+	for method in PAYMENT_PRICING_METHODS:
+		rule = src.get(method)
+		if not isinstance(rule, dict):
+			continue
+		price_list = rule.get("priceList")
+		multiplier = _as_finite(rule.get("multiplier"), 1.0)
+		out[method] = {
+			"enabled": _as_bool(rule.get("enabled"), False),
+			"priceList": price_list.strip()[:140] if isinstance(price_list, str) else "",
+			"multiplier": multiplier if multiplier > 0 else 1.0,
+			"addFixed": _as_finite(rule.get("addFixed"), 0.0),
+		}
+	return out
+
+
+def _as_finite(val, default: float) -> float:
+	try:
+		n = float(val)
+	except (TypeError, ValueError):
+		return default
+	return n if math.isfinite(n) else default
+
+
 def _normalize_pos_display(raw) -> dict:
 	src = raw if isinstance(raw, dict) else {}
 	layout = src.get("productLayout")
@@ -136,6 +170,9 @@ def _normalize_pos_display(raw) -> dict:
 		"orderPrintAllowMissingDn": _as_bool(src.get("orderPrintAllowMissingDn"), True),
 		# Default False: client usually orders by qty; warehouse reweighs (armado "Peso real").
 		"orderPrintClientKnowsWeight": _as_bool(src.get("orderPrintClientKnowsWeight"), False),
+		# Cobro: charge each payment method from its own price list / formula.
+		"usePaymentMethodPricing": _as_bool(src.get("usePaymentMethodPricing"), False),
+		"paymentMethodPricing": _normalize_payment_method_pricing(src.get("paymentMethodPricing")),
 		# Kept for forward-compat if clients send them; personal prefs stay client-local.
 		"headerToggleShortcut": shortcut.strip(),
 	}

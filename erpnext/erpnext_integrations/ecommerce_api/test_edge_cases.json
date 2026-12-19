@@ -11890,6 +11890,21 @@
         "payment_methods": [null, {"a": 1}, "null", 3]
       },
       "expect": "no_500"
+    },
+    {
+      "id": "save_shop_ui_dirty_payment_method_pricing",
+      "source": "regression",
+      "bug": "posDisplay.paymentMethodPricing was silently dropped on save; it is now kept, and junk in it must not crash",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.shop_ui_settings.save_shop_ui_settings",
+      "args": {
+        "settings": {
+          "posDisplay": {
+            "usePaymentMethodPricing": "null",
+            "paymentMethodPricing": {"Cash": null, "Card": {"enabled": "x", "priceList": 3, "multiplier": "nan", "addFixed": []}, "Nope": {}}
+          }
+        }
+      },
+      "expect": "no_500"
     }
   ]
 }

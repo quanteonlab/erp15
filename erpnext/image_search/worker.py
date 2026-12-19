@@ -11,6 +11,11 @@ from typing import List, Dict
 import time
 
 
+def _batch_timeout(batch_size: int) -> int:
+    """Seconds for one RQ job: each search can take 20s plus probing the result URLs."""
+    return max(120, cint(batch_size) * 60)
+
+
 class ImageSearchWorker:
     """Background worker that processes image search jobs"""
 
@@ -68,7 +73,7 @@ class ImageSearchWorker:
             enqueue(
                 "erpnext.image_search.worker.process_job_batch",
                 queue="default",
-                timeout=120,
+                timeout=_batch_timeout(batch_size),
                 is_async=True,
                 batch_size=batch_size,
             )
@@ -233,7 +238,7 @@ def enqueue_image_search_batch(batch_size: int = 1):
     enqueue(
         "erpnext.image_search.worker.process_job_batch",
         queue="default",
-        timeout=120,
+        timeout=_batch_timeout(batch_size),
         is_async=True,
         job_id=IMAGE_SEARCH_RQ_JOB_ID,
         deduplicate=True,

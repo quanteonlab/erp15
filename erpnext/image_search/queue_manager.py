@@ -3,29 +3,34 @@ Image Search Queue Manager
 Manages the queue of image search jobs for products
 """
 
+import re
+
 import frappe
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 
-_TITLE_QUERY_LEN = 6
-_BARCODE_QUERY_LEN = 3
+_MAX_QUERY_LEN = 120
 
 
 def _compose_image_search_query(
     brand: str, title_text: str, barcode_text: Optional[str]
 ) -> str:
-    """Brand (full) + up to 6 chars from title + up to 3 from barcode."""
-    title_part = (title_text or "").strip()[:_TITLE_QUERY_LEN]
-    barcode_part = (barcode_text or "").strip()[:_BARCODE_QUERY_LEN]
-    parts = []
-    b = (brand or "").strip()
-    if b:
-        parts.append(b)
-    if title_part:
-        parts.append(title_part)
-    if barcode_part:
-        parts.append(barcode_part)
-    return " ".join(parts).strip()
+    """Brand + full product name; the barcode only when there is no name.
+
+    Pack notes like "(6u.)" and loose separators are dropped. Names in two languages are kept
+    whole: the second one is often what finds the exact dish.
+    """
+    title = re.sub(r"\([^)]*\d[^)]*\)", " ", title_text or "")
+    title = re.sub(r"\s[-–|/·]+\s", " ", title)
+    title = " ".join(title.split())
+    brand = " ".join((brand or "").split())
+    if brand and brand.lower() not in title.lower():
+        title = f"{brand} {title}".strip()
+    if not title or title == brand:
+        title = f"{title} {(barcode_text or '').strip()}".strip()
+    if len(title) > _MAX_QUERY_LEN:
+        title = title[:_MAX_QUERY_LEN].rsplit(" ", 1)[0]
+    return title
 
 
 def _first_item_barcode(item_code: str, item_doc) -> Optional[str]:

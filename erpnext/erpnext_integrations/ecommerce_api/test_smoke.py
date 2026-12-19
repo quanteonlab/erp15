@@ -6722,6 +6722,18 @@ def suite_5_12_modules_read():
         from erpnext.erpnext_integrations.ecommerce_api import shop_ui_settings as sui
         s = sui.get_shop_ui_settings()
         assert s is not None
+        # Payment-method pricing must round-trip (it used to be dropped, so it never stayed on).
+        prev_pos = (s.get("settings") or {}).get("posDisplay") or {}
+        rule = {"enabled": True, "priceList": "Transferencia", "multiplier": 1.05, "addFixed": 100}
+        try:
+            out_pay = sui.save_shop_ui_settings(
+                {"posDisplay": {"usePaymentMethodPricing": True, "paymentMethodPricing": {"Card": rule, "Nope": rule}}}
+            )
+            pos = ((out_pay or {}).get("settings") or {}).get("posDisplay") or {}
+            assert pos.get("usePaymentMethodPricing") is True, pos
+            assert pos.get("paymentMethodPricing") == {"Card": rule}, pos
+        finally:
+            sui.save_shop_ui_settings({"posDisplay": prev_pos})
         # catalogTemplate must round-trip (save response used to strip it → UI snap-back)
         out = sui.save_shop_ui_settings({"catalogDisplay": {"catalogTemplate": "commerce"}})
         settings = (out or {}).get("settings") or {}

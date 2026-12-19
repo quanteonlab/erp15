@@ -172,7 +172,7 @@ def filter_permission_ids(perms: list[str], enabled: list[str] | None = None) ->
 
 
 def normalize_menu_pdfs(raw) -> list[dict]:
-	"""Hosted menu PDFs ``[{id, title, url, updated}]``; anything malformed is dropped."""
+	"""Hosted menu PDFs ``[{id, title, url, updated, layout?}]``; anything malformed is dropped."""
 	out: list[dict] = []
 	seen = set()
 	for row in raw if isinstance(raw, list) else []:
@@ -183,14 +183,17 @@ def normalize_menu_pdfs(raw) -> list[dict]:
 		if not pid.isalnum() or pid in seen or not url.startswith("/files/"):
 			continue
 		seen.add(pid)
-		out.append(
-			{
-				"id": pid,
-				"title": str(row.get("title") or "")[:80],
-				"url": url,
-				"updated": str(row.get("updated") or ""),
-			}
-		)
+		clean = {
+			"id": pid,
+			"title": str(row.get("title") or "")[:80],
+			"url": url,
+			"updated": str(row.get("updated") or ""),
+		}
+		# Live menu: prices are drawn from Item Price (menu_live_pdf).
+		layout = str(row.get("layout") or "")
+		if layout.startswith("/private/files/") and ".." not in layout:
+			clean["layout"] = layout
+		out.append(clean)
 	return out
 
 

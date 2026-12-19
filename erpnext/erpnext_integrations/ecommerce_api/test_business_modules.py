@@ -247,6 +247,61 @@ def test_menu_pdf_keeps_address_when_replaced():
 	assert len(menu_api._menu_pdfs()) == before
 
 
+def test_image_search_uses_full_name():
+	from erpnext.image_search.queue_manager import _compose_image_search_query as q
+
+	assert q("", "Agua Villavicencio 水", "779") == "Agua Villavicencio 水"
+	assert q("", "Albóndigas de mariscos (6u.) 铁板串烧海鲜丸", None) == "Albóndigas de mariscos 铁板串烧海鲜丸"
+	assert q("", "Carne al comino - res", None) == "Carne al comino res"
+	assert q("Tsingtao", "Cerveza Tsingtao", None) == "Cerveza Tsingtao"
+	assert q("Corona", "Cerveza", None) == "Corona Cerveza"
+	assert q("", "", "7790001") == "7790001"
+	assert q("Corona", "", "7790001") == "Corona 7790001"
+	assert q(None, None, None) == ""
+	assert len(q("", "palabra " * 40, None)) <= 120
+
+
+def test_live_menu_pdf_prices():
+	from unittest.mock import patch
+
+	from erpnext.erpnext_integrations.ecommerce_api import item_pricing, menu_live_pdf
+
+	assert menu_live_pdf.slot_label([18000, 18000]) == "$18,000"
+	assert menu_live_pdf.slot_label([18000, 19000]) == "$18,000+"
+	assert menu_live_pdf.slot_label([1234.5]) == "$1,234.50"
+	assert menu_live_pdf.slot_label([0, None]) == "–"
+
+	layout = {
+		"price_lists": ["cash", "other"],
+		"slots": [
+			{"items": ["A", "B"], "pair": True},
+			{"items": ["D"], "pair": False},
+			{"items": ["E"], "pair": False},
+			{"items": ["OFF"], "pair": True},
+			{"items": ["F"], "pair": True},
+		],
+	}
+	rates = {
+		"cash": {"A": 100, "B": 100, "D": 40, "E": 40, "F": 70, "OFF": 9},
+		"other": {"A": 150, "B": 160, "D": 40, "E": 50, "OFF": 9},
+	}
+	with (
+		patch.object(frappe, "get_all", return_value=["A", "B", "D", "E", "F"]),
+		patch.object(
+			item_pricing,
+			"effective_item_rates",
+			lambda codes, pl: {c: r for c, r in rates[pl].items() if c in codes},
+		),
+	):
+		texts = menu_live_pdf.slot_texts(layout)
+	assert texts == [["$100", "$150+"], ["$40"], ["$40", "$50"], ["–"], ["$70", "$70"]], texts
+
+	base = {"id": "a1", "title": "M", "url": "/files/m.pdf"}
+	assert bm.normalize_menu_pdfs([{**base, "layout": "/private/files/l.json"}])[0]["layout"]
+	for bad in ("/files/l.json", "/private/files/../../site_config.json", None, 7):
+		assert "layout" not in bm.normalize_menu_pdfs([{**base, "layout": bad}])[0], bad
+
+
 def test_pedidosya_webhook_creates_dedupes_and_guards():
 	from erpnext.erpnext_integrations.ecommerce_api import delivery_platforms_api as dp
 	from erpnext.erpnext_integrations.ecommerce_api import menu_api
@@ -330,6 +385,8 @@ def run():
 		test_menu_context_order_toggle_and_table,
 		test_menu_board_and_print_source,
 		test_menu_pdf_keeps_address_when_replaced,
+		test_live_menu_pdf_prices,
+		test_image_search_uses_full_name,
 		test_pedidosya_webhook_creates_dedupes_and_guards,
 		test_guest_order_from_table_qr_stamps_mesa,
 	]
