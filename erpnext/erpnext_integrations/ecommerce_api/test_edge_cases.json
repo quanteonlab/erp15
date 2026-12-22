@@ -2862,6 +2862,17 @@
       "expect": "error"
     },
     {
+      "id": "suggest_guest_preorder_change_dirty_sections",
+      "source": "regression",
+      "bug": "order suggestion with null/dirty details+items must be a controlled error, never TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.suggest_guest_preorder_change",
+      "args": {
+        "preorder_name": "",
+        "change": "{\"details\": null, \"items\": [null, \"x\", {\"item_code\": \"\"}]}"
+      },
+      "expect": "error"
+    },
+    {
       "id": "suggest_client_account_change_null_auth",
       "source": "regression",
       "bug": "suggest_client_account_change without phone/PIN must controlled auth error",

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr
+from frappe.utils import cint, cstr, flt
 
 
 FIELDNAME = "custom_creation_review"
@@ -495,25 +495,92 @@ def _clip_val(v: str, limit: int = 48) -> str:
 	return s
 
 
-def _human_suggestion_summary(preorder_name: str, change: dict) -> str:
-	"""Readable diffs vs live SO, e.g. ``dirección: vieja → nueva``."""
+def _suggestion_live(preorder_name: str) -> dict:
+	"""Live order detail used to diff a queued suggestion ({} when unreadable)."""
 	name = cstr(preorder_name or "").strip()
-	if not name or not isinstance(change, dict):
-		return _suggestion_summary(change or {})
-	parts = []
-	live = {}
+	if not name:
+		return {}
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.api import get_guest_preorder
 
-		live = get_guest_preorder(name) or {}
+		return get_guest_preorder(name) or {}
 	except Exception:
-		live = {}
+		return {}
+
+
+def _live_detail_value(live: dict, key: str, details: dict | None = None) -> str:
+	"""Value the Pedidos form shows for ``key`` — the correct "before" of a diff.
+
+	The form prefills dirección from the client's address (and patente from the
+	MAT) when the order has no own value, so the raw tag is not what the seller saw.
+	"""
+	raw = cstr(live.get(key) or "").strip()
+	if raw:
+		return raw
+	if key == "guest_address":
+		# Client reassigned in the same suggestion: the address does not come from them.
+		if cstr((details or {}).get("customer") or "").strip() not in ("", cstr(live.get("customer"))):
+			return ""
+		from erpnext.erpnext_integrations.ecommerce_api.api import _is_bucket_customer
+
+		if _is_bucket_customer(live.get("customer"), live.get("customer_name")):
+			return ""
+		return cstr(live.get("address") or "").strip()
+	if key in ("guest_vehicle", "vehicle"):
+		return cstr(live.get("vehicle_plate") or live.get("vehicle") or live.get("guest_vehicle") or "").strip()
+	if key == "warehouse":
+		return cstr(live.get("pickup_location") or "").strip()
+	return ""
+
+
+def _drop_prefilled_details(live: dict, change: dict) -> dict:
+	"""Remove address / plate values that only echo what the form prefilled.
+
+	Applying them would stamp the order (and, for address, the client profile)
+	with a change nobody proposed.
+	"""
+	details = change.get("details")
+	if not isinstance(details, dict) or not live:
+		return change
+	kept = dict(details)
+	for key in ("guest_address", "guest_vehicle"):
+		if key not in kept:
+			continue
+		if key == "guest_address" and cint(kept.get("update_customer_address")):
+			continue  # explicit "save to client" — keep even when the text matches
+		value = cstr(kept.get(key) or "").strip()
+		if value and value == _live_detail_value(live, key, details):
+			kept.pop(key)
+	if not any(k not in _DETAIL_NOISE_KEYS or k == "new_name" for k in kept):
+		kept.pop("update_customer_address", None)
+	out = {k: v for k, v in change.items() if k != "details"}
+	if kept:
+		out["details"] = kept
+	return out
+
+
+def _suggestion_diff(live: dict, change: dict) -> list[dict]:
+	"""Structured diff of an order suggestion vs the live order (Revisar detail).
+
+	Rows: ``item_add`` / ``item_remove`` (label, code, qty, rate), ``item_change``
+	(label, code, changes) and ``field`` (label, from, to).
+	"""
+	if not isinstance(change, dict):
+		return []
+	live = live or {}
+	out = []
 	items = change.get("items")
 	if isinstance(items, list):
 		live_by = {
 			cstr(r.get("item_code") or "").strip(): r
 			for r in (live.get("items") or [])
 			if isinstance(r, dict) and cstr(r.get("item_code") or "").strip()
+		}
+		progress = live.get("armado_progress")
+		max_by = {
+			cstr(r.get("item_code") or "").strip(): flt(r.get("requested_qty") or r.get("ordered_qty"))
+			for r in ((progress.get("lines") if isinstance(progress, dict) else None) or [])
+			if isinstance(r, dict)
 		}
 		sug_codes = set()
 		for row in items:
@@ -523,55 +590,98 @@ def _human_suggestion_summary(preorder_name: str, change: dict) -> str:
 			if not code:
 				continue
 			sug_codes.add(code)
-			cur = live_by.get(code) or {}
-			label = cstr(row.get("item_name") or cur.get("item_name") or code)
-			if len(label) > 42:
-				label = label[:40] + "…"
+			cur = live_by.get(code)
+			label = cstr(row.get("item_name") or (cur or {}).get("item_name") or code)
 			if not cur:
-				parts.append(f"{label} cant {_fmt_sug_num(row.get('qty'))} (nuevo)")
-				continue
-			diffs = []
-			if float(cur.get("qty") or 0) != float(row.get("qty") or 0):
-				diffs.append(f"cant {_fmt_sug_num(cur.get('qty'))} → {_fmt_sug_num(row.get('qty'))}")
-			if float(cur.get("rate") or 0) != float(row.get("rate") or 0):
-				diffs.append(f"precio {_fmt_sug_num(cur.get('rate'))} → {_fmt_sug_num(row.get('rate'))}")
-			if float(cur.get("discount_percentage") or 0) != float(row.get("discount_percentage") or 0):
-				diffs.append(
-					f"desc {_fmt_sug_num(cur.get('discount_percentage'))}% → {_fmt_sug_num(row.get('discount_percentage'))}%"
+				out.append(
+					{
+						"kind": "item_add",
+						"code": code,
+						"label": label,
+						"qty": flt(row.get("qty")),
+						"rate": flt(row.get("rate")),
+					}
 				)
-			if diffs:
-				parts.append(f"{label} {' '.join(diffs)}")
-		for code, cur in live_by.items():
-			if code in sug_codes:
 				continue
-			label = cstr(cur.get("item_name") or code)
-			if len(label) > 42:
-				label = label[:40] + "…"
-			parts.append(f"{label} (quitar)")
+			pairs = [
+				("cant", cur.get("qty"), row.get("qty"), ""),
+				("precio", cur.get("rate"), row.get("rate"), ""),
+				("desc", cur.get("discount_percentage"), row.get("discount_percentage"), "%"),
+			]
+			if row.get("requested_qty") is not None:
+				pairs.insert(1, ("pedido", max_by.get(code) or cur.get("qty"), row.get("requested_qty"), ""))
+			if "total_weight" in row:
+				pairs.append(("peso", cur.get("total_weight"), row.get("total_weight"), " kg"))
+			changes = [
+				{"label": lbl, "from": f"{_fmt_sug_num(flt(x))}{unit}", "to": f"{_fmt_sug_num(flt(y))}{unit}"}
+				for lbl, x, y, unit in pairs
+				if abs(flt(x) - flt(y)) > 1e-9
+			]
+			if changes:
+				out.append({"kind": "item_change", "code": code, "label": label, "changes": changes})
+		for code, cur in live_by.items():
+			if code not in sug_codes:
+				out.append(
+					{
+						"kind": "item_remove",
+						"code": code,
+						"label": cstr(cur.get("item_name") or code),
+						"qty": flt(cur.get("qty")),
+						"rate": flt(cur.get("rate")),
+					}
+				)
+
+	def add_field(key, prev, nxt):
+		if prev != nxt:
+			out.append({"kind": "field", "key": key, "label": _field_label(key), "from": prev, "to": nxt})
+
 	details = change.get("details")
 	if isinstance(details, dict):
 		for key, next_v in details.items():
-			if key in _DETAIL_NOISE_KEYS:
-				continue
-			a = cstr(live.get(key) or "").strip()
-			b = cstr(next_v or "").strip()
-			if a != b:
-				parts.append(f"{_field_label(key)}: {_clip_val(a)} → {_clip_val(b)}")
+			if key not in _DETAIL_NOISE_KEYS:
+				add_field(key, _live_detail_value(live, key, details), cstr(next_v or "").strip())
 	if "additional_discount_amount" in change:
-		prev_amt = float(live.get("additional_discount_amount") or 0)
-		next_amt = float(change.get("additional_discount_amount") or 0)
+		prev_amt = flt(live.get("additional_discount_amount"))
+		next_amt = flt(change.get("additional_discount_amount"))
 		if abs(prev_amt - next_amt) > 1e-9:
-			parts.append(f"descuento {_fmt_sug_num(prev_amt)} → {_fmt_sug_num(next_amt)}")
+			add_field("additional_discount_amount", _fmt_sug_num(prev_amt), _fmt_sug_num(next_amt))
 	logistics = change.get("logistics")
 	if isinstance(logistics, dict):
 		for key in ("warehouse", "trip_name", "vehicle", "driver"):
-			if key not in logistics:
-				continue
-			prev = cstr(live.get(key) or "").strip()
-			nxt = cstr(logistics.get(key) or "").strip()
-			if prev != nxt:
-				parts.append(f"{_field_label(key)}: {_clip_val(prev)} → {_clip_val(nxt)}")
-	return "; ".join(parts) if parts else _suggestion_summary(change)
+			if key == "trip_name" and cint(logistics.get("clear_trip")):
+				add_field(key, _live_detail_value(live, key), "")
+			elif key in logistics:
+				add_field(key, _live_detail_value(live, key), cstr(logistics.get(key) or "").strip())
+	return out
+
+
+def _suggestion_diff_text(diff: list[dict]) -> str:
+	"""One-line form of ``_suggestion_diff`` for lists, bell and activity."""
+	parts = []
+	for row in diff:
+		label = cstr(row.get("label"))
+		if row["kind"] != "field" and len(label) > 42:
+			label = label[:40] + "…"
+		if row["kind"] == "item_add":
+			parts.append(f"agregar {label} cant {_fmt_sug_num(row.get('qty'))}")
+		elif row["kind"] == "item_remove":
+			parts.append(f"quitar {label}")
+		elif row["kind"] == "item_change":
+			parts.append(
+				f"{label} " + ", ".join(f"{c['label']} {c['from']} → {c['to']}" for c in row["changes"])
+			)
+		else:
+			parts.append(f"{label}: {_clip_val(row['from'])} → {_clip_val(row['to'])}")
+	return "; ".join(parts)
+
+
+def _human_suggestion_summary(preorder_name: str, change: dict, live: dict | None = None) -> str:
+	"""Readable diffs vs live SO, e.g. ``agregar ARCOR cant 2; dirección: vieja → nueva``."""
+	if not cstr(preorder_name or "").strip() or not isinstance(change, dict):
+		return _suggestion_summary(change if isinstance(change, dict) else {})
+	if live is None:
+		live = _suggestion_live(preorder_name)
+	return _suggestion_diff_text(_suggestion_diff(live, change)) or _suggestion_summary(change)
 
 
 def _assert_can_decide_seller_suggestion(sug: dict | None) -> None:
@@ -654,7 +764,13 @@ def suggest_guest_preorder_change(preorder_name=None, change=None):
 
 	from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_set
 
-	human = _human_suggestion_summary(name, merged)
+	live = _suggestion_live(name)
+	cleaned = _drop_prefilled_details(live, merged)
+	if cleaned:
+		merged = cleaned
+	elif not prev_change:
+		frappe.throw(_("Suggestion change is empty"), frappe.ValidationError)
+	human = _human_suggestion_summary(name, merged, live)
 	payload = {
 		"change": merged,
 		"actor": actor,
@@ -697,10 +813,20 @@ def apply_pending_suggestion(preorder_name: str) -> dict | None:
 
 	from erpnext.erpnext_integrations.ecommerce_api import api as guest_api
 
+	# Suggestions queued before this check may still carry a prefilled address.
+	# Read directly: if this fails, confirm must fail too rather than lose kg/discount.
+	live = guest_api.get_guest_preorder(name) or {}
+	change = _drop_prefilled_details(live, change)
+	diff_text = _suggestion_diff_text(_suggestion_diff(live, change))
+	if diff_text:
+		sug = {**sug, "summary": diff_text}
+
 	frappe.flags.applying_creation_review_suggestion = True
 	try:
 		details = change.get("details")
 		if isinstance(details, dict) and details:
+			# The seller's "save to client" box is off unless sent; the API default is on.
+			details = {"update_customer_address": 0, **details}
 			guest_api.update_guest_preorder_details(name, details)
 
 		logistics = change.get("logistics")
@@ -715,12 +841,31 @@ def apply_pending_suggestion(preorder_name: str) -> dict | None:
 			)
 
 		items = change.get("items")
-		if isinstance(items, list) and items:
-			disc = change.get("additional_discount_amount", 0)
-			guest_api.update_guest_preorder_items(name, items, disc)
-		elif "additional_discount_amount" in change and change.get("items") is None:
-			# Discount-only without item list — skip (needs items for update_guest_preorder_items).
-			pass
+		has_items = isinstance(items, list) and bool(items)
+		if has_items or "additional_discount_amount" in change:
+			live_items = [r for r in (live.get("items") or []) if isinstance(r, dict)]
+			if has_items:
+				# Keep kg measured on the scale: the items API clears any it is not sent.
+				kg_by_code = {cstr(r.get("item_code")): r.get("total_weight") for r in live_items}
+				items = [
+					{"total_weight": kg_by_code.get(cstr(r.get("item_code"))), **r}
+					for r in items
+					if isinstance(r, dict)
+				]
+			else:
+				# Discount-only: the items API needs the current lines alongside it.
+				items = [
+					{
+						k: r.get(k)
+						for k in ("item_code", "qty", "rate", "discount_percentage", "total_weight")
+					}
+					for r in live_items
+				]
+			disc = change.get("additional_discount_amount")
+			if disc is None:
+				disc = live.get("additional_discount_amount") or 0
+			if items:
+				guest_api.update_guest_preorder_items(name, items, disc)
 	finally:
 		frappe.flags.applying_creation_review_suggestion = False
 
@@ -992,6 +1137,11 @@ def _primary_address_line(customer: str) -> str | None:
 	customer = cstr(customer or "").strip()
 	if not customer:
 		return None
+	# The primary first: one-off delivery addresses are linked to the client too.
+	primary = frappe.db.get_value("Customer", customer, "customer_primary_address")
+	line = frappe.db.get_value("Address", primary, "address_line1") if primary else None
+	if cstr(line or "").strip():
+		return cstr(line).strip()
 	rows = frappe.get_all(
 		"Dynamic Link",
 		filters={"link_doctype": "Customer", "link_name": customer, "parenttype": "Address"},
@@ -1213,11 +1363,9 @@ def list_creation_reviews(kind="customer", status="Pending", limit=100, start=0)
 			if isinstance(change, dict) and change and status != "rejected":
 				row["has_suggestion"] = True
 				# Recompute human diffs so Revisar never shows only "details"/"suggestion".
-				row["suggestion_summary"] = (
-					_human_suggestion_summary(row["name"], change)
-					or data.get("summary")
-					or _suggestion_summary(change)
-				)
+				live = _suggestion_live(row["name"])
+				row["suggestion_summary"] = _human_suggestion_summary(row["name"], change, live)
+				row["suggestion_diff"] = _suggestion_diff(live, change)
 				row["suggestion_actor"] = cstr(data.get("actor") or "") or None
 				row["suggestion_change"] = change
 	except Exception:

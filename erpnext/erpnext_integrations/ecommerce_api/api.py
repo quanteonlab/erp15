@@ -12495,7 +12495,9 @@ def _set_preorder_shipping_address_line(so, address_line1: str):
 		"Sales Order",
 		so.name,
 		{"shipping_address_name": addr_name},
-		update_modified=True,
+		# Callers save ``so`` next: bumping modified here fails that save with
+		# TimestampMismatchError ("Document has been modified").
+		update_modified=False,
 	)
 	so.shipping_address_name = addr_name
 	try:

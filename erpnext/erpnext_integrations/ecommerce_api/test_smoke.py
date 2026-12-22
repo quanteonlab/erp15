@@ -7909,7 +7909,10 @@ def suite_5_15_creation_review():
             # Address suggestion must spell out the field for admin Revisar.
             sug_addr = api.suggest_guest_preorder_change(
                 preorder_name=so_name,
-                change={"details": {"guest_address": "Calle Humana 123"}},
+                # Unique: equal to the client's saved address it would not be a change.
+                change={
+                    "details": {"guest_address": f"Calle Humana {frappe.generate_hash(length=6)}"}
+                },
             )
             assert sug_addr.get("ok"), sug_addr
             addr_sum = str((sug_addr.get("suggestion") or {}).get("summary") or "")
@@ -7943,6 +7946,106 @@ def suite_5_15_creation_review():
                 cr.clear_pending_suggestion(so_name)
                 frappe.db.sql("delete from `tabSales Order Item` where parent=%s", so_name)
                 frappe.db.sql("delete from `tabSales Order` where name=%s", so_name)
+            frappe.db.commit()
+
+    def check_order_suggestion_products_only():
+        """Added products are named; a prefilled client address is not a change."""
+        item = _get_test_item()
+        extra = frappe.get_all(
+            "Item",
+            filters={
+                "disabled": 0,
+                "is_stock_item": 1,
+                "has_variants": 0,
+                "stock_uom": item.stock_uom,
+                "item_code": ["not in", [item.item_code]],
+                "name": ["not like", "SMOKE-%"],
+            },
+            fields=["item_code", "item_name"],
+            limit=2,
+            ignore_permissions=True,
+        )
+        assert len(extra) == 2, "need three unit-priced items"
+        prev = frappe.session.user
+        so_name = cust_name = None
+        try:
+            frappe.set_user("Administrator")
+            cust = api.create_customer(
+                customer_name=f"Smoke Sug Addr {frappe.generate_hash(length=6)}",
+                address_line1="Luis Maria Campos 1531",
+            )
+            cust_name = cust.get("name") if isinstance(cust, dict) else cust
+            so_name = api.create_guest_preorder(
+                items=[{"item_code": item.item_code, "qty": 1, "rate": 100}],
+                customer=cust_name,
+                guest_name="Smoke Sug Addr",
+            ).get("preorder_name")
+            live = api.get_guest_preorder(so_name)
+            assert not live.get("guest_address"), live.get("guest_address")
+            shown = live.get("address")
+            assert "Luis Maria Campos 1531" in str(shown), shown
+            primary = cr._primary_address_line(cust_name)
+
+            def live_line():
+                return {"item_code": item.item_code, "qty": 1, "rate": 100}
+
+            # What older clients sent: two new products plus the prefilled address.
+            change = {
+                "details": {"guest_address": shown},
+                "items": [live_line()]
+                + [
+                    {"item_code": e.item_code, "item_name": e.item_name, "qty": 2, "rate": 50}
+                    for e in extra
+                ],
+            }
+            sug = api.suggest_guest_preorder_change(preorder_name=so_name, change=change)["suggestion"]
+            assert "details" not in sug["change"], sug
+            assert "dirección" not in sug["summary"] and "agregar" in sug["summary"], sug["summary"]
+
+            # A row queued before the fix still holds the address: list + confirm ignore it.
+            from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_set
+
+            kv_set(cr.SUGGESTION_KV_SCOPE, so_name, {**sug, "change": change})
+            listed = api.list_creation_reviews(kind="order", status="Pending", limit=200)
+            row = next(r for r in listed if r["name"] == so_name)
+            diff = row["suggestion_diff"]
+            assert [d["kind"] for d in diff] == ["item_add", "item_add"], diff
+            assert {d["code"] for d in diff} == {e.item_code for e in extra}, diff
+
+            assert api.confirm_creation_review(kind="order", name=so_name).get("suggestion_applied")
+            after = api.get_guest_preorder(so_name)
+            assert {i["item_code"]: i["qty"] for i in after["items"]} == {
+                item.item_code: 1,
+                **{e.item_code: 2 for e in extra},
+            }, after["items"]
+            assert not after.get("guest_address"), after.get("guest_address")
+            assert cr._primary_address_line(cust_name) == primary
+
+            # A real address change is shown, applied to the order, not to the client.
+            sug = api.suggest_guest_preorder_change(
+                preorder_name=so_name, change={"details": {"guest_address": "Calle Nueva 9"}}
+            )["suggestion"]
+            assert "Luis Maria Campos 1531" in sug["summary"] and "Calle Nueva 9" in sug["summary"], sug
+            api.confirm_creation_review(kind="order", name=so_name)
+            assert api.get_guest_preorder(so_name).get("guest_address") == "Calle Nueva 9"
+            assert cr._primary_address_line(cust_name) == primary
+
+            # Discount-only suggestions used to be dropped on confirm.
+            api.suggest_guest_preorder_change(
+                preorder_name=so_name, change={"additional_discount_amount": 30}
+            )
+            api.confirm_creation_review(kind="order", name=so_name)
+            after = api.get_guest_preorder(so_name)
+            assert flt(after.get("additional_discount_amount")) == 30, after
+            assert len(after["items"]) == 3, after["items"]
+        finally:
+            frappe.set_user(prev)
+            if so_name and frappe.db.exists("Sales Order", so_name):
+                cr.clear_pending_suggestion(so_name)
+                frappe.db.sql("delete from `tabSales Order Item` where parent=%s", so_name)
+                frappe.db.sql("delete from `tabSales Order` where name=%s", so_name)
+            if cust_name and frappe.db.exists("Customer", cust_name):
+                frappe.delete_doc("Customer", cust_name, ignore_permissions=True, force=True)
             frappe.db.commit()
 
     def check_admin_skips_queue():
@@ -8185,6 +8288,11 @@ def suite_5_15_creation_review():
     _run(
         "5.15.3 seller suggestion → Revisar → confirm applies",
         check_seller_suggestion_queues_without_apply,
+        "S2",
+    )
+    _run(
+        "5.15.9 order suggestion names added products, ignores prefilled address",
+        check_order_suggestion_products_only,
         "S2",
     )
     _run("5.15.4 admin customer skips review queue", check_admin_skips_queue, "S3")
