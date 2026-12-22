@@ -858,6 +858,8 @@ def get_active_promotions(price_list=None):
 	has_time_fields = frappe.db.has_column("Pricing Rule", "happy_hour_from")
 	has_days_field  = frappe.db.has_column("Pricing Rule", "applicable_days")
 	has_flash_field = frappe.db.has_column("Pricing Rule", "flash_sale")
+	ensure_pricing_rule_promo_fields()
+	has_mixed_field = frappe.db.has_column("Pricing Rule", "custom_mixed_qty")
 
 	base_fields = [
 		"name", "title", "apply_on", "price_or_product_discount",
@@ -869,6 +871,8 @@ def get_active_promotions(price_list=None):
 		"threshold_percentage", "rule_description",
 		"for_price_list",
 	]
+	if has_mixed_field:
+		base_fields.append("custom_mixed_qty")
 	if has_time_fields:
 		base_fields += ["happy_hour_from", "happy_hour_to"]
 	if has_days_field:
@@ -935,6 +939,7 @@ def get_active_promotions(price_list=None):
 				r.setdefault(key, [])
 
 	_attach_pricing_rule_payment_methods(rules)
+	_attach_pricing_rule_mixed_qty(rules)
 	return rules
 
 
@@ -943,6 +948,8 @@ def _pricing_rule_field_list():
 	has_time_fields = frappe.db.has_column("Pricing Rule", "happy_hour_from")
 	has_days_field = frappe.db.has_column("Pricing Rule", "applicable_days")
 	has_flash_field = frappe.db.has_column("Pricing Rule", "flash_sale")
+	ensure_pricing_rule_promo_fields()
+	has_mixed_field = frappe.db.has_column("Pricing Rule", "custom_mixed_qty")
 	base_fields = [
 		"name",
 		"title",
@@ -979,6 +986,8 @@ def _pricing_rule_field_list():
 		base_fields += ["applicable_days"]
 	if has_flash_field:
 		base_fields += ["flash_sale"]
+	if has_mixed_field:
+		base_fields.append("custom_mixed_qty")
 	return base_fields
 
 
@@ -1008,6 +1017,7 @@ def _attach_pricing_rule_children(rules):
 		except Exception:
 			for r in rules:
 				r.setdefault(key, [])
+	_attach_pricing_rule_mixed_qty(rules)
 	return rules
 
 
@@ -1193,6 +1203,7 @@ def list_pricing_rules(include_disabled=1, price_list=None):
 
 	_attach_pricing_rule_children(rules)
 	_attach_pricing_rule_payment_methods(rules)
+	_attach_pricing_rule_mixed_qty(rules)
 	return {"rules": rules, "total_count": len(rules)}
 
 
@@ -1205,6 +1216,7 @@ def get_pricing_rule(name):
 	row = frappe.db.get_value("Pricing Rule", name, fields, as_dict=True)
 	_attach_pricing_rule_children([row])
 	_attach_pricing_rule_payment_methods([row])
+	_attach_pricing_rule_mixed_qty([row])
 	return row
 
 
@@ -1258,6 +1270,8 @@ def save_pricing_rule(data):
 	for field in ("buying", "max_amt", "free_item_rate", "is_recursive", "recurse_for"):
 		if not is_new and field not in data:
 			data[field] = doc.get(field)
+	if not is_new and "mixed_qty" not in data and "custom_mixed_qty" not in data:
+		data["mixed_qty"] = doc.get("custom_mixed_qty")
 	doc.buying = cint(data.get("buying") or 0)
 	doc.disable = cint(data.get("disable") or 0)
 	doc.apply_on = apply_on
@@ -1309,6 +1323,9 @@ def save_pricing_rule(data):
 		doc.applicable_days = data.get("applicable_days") or None
 	if frappe.db.has_column("Pricing Rule", "flash_sale"):
 		doc.flash_sale = cint(data.get("flash_sale") or 0)
+	ensure_pricing_rule_promo_fields()
+	if frappe.db.has_column("Pricing Rule", "custom_mixed_qty"):
+		doc.custom_mixed_qty = cint(data.get("mixed_qty") or data.get("custom_mixed_qty") or 0)
 
 	# Rebuild child targets. "*" / ALL / TODOS = every product → apply_on Transaction.
 	doc.set("items", [])
@@ -1363,6 +1380,7 @@ def save_pricing_rule(data):
 	row = frappe.db.get_value("Pricing Rule", doc.name, _pricing_rule_field_list(), as_dict=True)
 	_attach_pricing_rule_children([row])
 	_attach_pricing_rule_payment_methods([row])
+	_attach_pricing_rule_mixed_qty([row])
 	return {"ok": True, "name": doc.name, "rule": row}
 
 
@@ -1384,6 +1402,40 @@ def delete_pricing_rule(name):
 	frappe.delete_doc("Pricing Rule", name, ignore_permissions=True, force=1)
 	frappe.db.commit()
 	return {"ok": True, "name": name}
+
+
+_pricing_rule_fields_ready = False
+
+
+def ensure_pricing_rule_promo_fields():
+	"""Check field: count qty across every listed target. Default off (per SKU)."""
+	global _pricing_rule_fields_ready
+	if _pricing_rule_fields_ready and frappe.db.has_column("Pricing Rule", "custom_mixed_qty"):
+		return
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields(
+		{
+			"Pricing Rule": [
+				{
+					"fieldname": "custom_mixed_qty",
+					"fieldtype": "Check",
+					"label": "Count all targets together",
+					"insert_after": "min_qty",
+					"default": "0",
+				}
+			]
+		},
+		ignore_validate=True,
+	)
+	frappe.clear_cache(doctype="Pricing Rule")
+	_pricing_rule_fields_ready = True
+
+
+def _attach_pricing_rule_mixed_qty(rules):
+	for rule in rules or []:
+		rule["mixed_qty"] = cint(rule.get("custom_mixed_qty") or rule.get("mixed_qty") or 0)
+	return rules
 
 
 _bundle_fields_ready = False
@@ -1792,6 +1844,80 @@ def _rule_applies_to_item(rule, item_code, item_group="", brand=""):
 	return False
 
 
+def _is_mixed_qty(rule):
+	"""1 = min/max qty count every listed target together. Default 0 = per SKU."""
+	return cint((rule or {}).get("mixed_qty") or (rule or {}).get("custom_mixed_qty") or 0)
+
+
+def _item_matches_rule(rule, item, meta):
+	code = item.get("item_code")
+	info = (meta or {}).get(code) or {}
+	return _rule_applies_to_item(
+		rule, code, info.get("item_group") or item.get("item_group") or "", info.get("brand") or item.get("brand") or ""
+	)
+
+
+def _mixed_matching_items(rule, items, meta):
+	return [i for i in items if _item_matches_rule(rule, i, meta)]
+
+
+def _rule_count_qty(rule, item, items, meta):
+	if not _is_mixed_qty(rule):
+		return flt(item.get("qty") or 0)
+	return sum(flt(i.get("qty") or 0) for i in _mixed_matching_items(rule, items, meta))
+
+
+def _rule_count_amt(rule, item, items, meta):
+	if not _is_mixed_qty(rule):
+		return flt(item.get("amount") or 0)
+	return sum(flt(i.get("amount") or 0) for i in _mixed_matching_items(rule, items, meta))
+
+
+def _mixed_pack_rate_discount(rule, item, items, meta, offer, min_qty):
+	"""Complete mixed packs: dearest units get the offer, remainder stays at list."""
+	matching = _mixed_matching_items(rule, items, meta)
+	combined = sum(flt(i.get("qty") or 0) for i in matching)
+	packs = int(combined // min_qty) if min_qty else 0
+	units_left = packs * flt(min_qty)
+	if units_left <= 0:
+		return 0.0
+	code = item.get("item_code")
+	discount = 0.0
+	for line in sorted(matching, key=lambda i: flt(i.get("rate") or 0), reverse=True):
+		if units_left <= 0:
+			break
+		take = min(flt(line.get("qty") or 0), units_left)
+		units_left -= take
+		if line.get("item_code") == code:
+			rate = flt(line.get("rate") or 0)
+			if rate > offer:
+				discount = (rate - flt(offer)) * take
+	return discount
+
+
+def _mixed_bogo_free_by_code(rule, items, meta):
+	"""Cheapest units free once combined qty reaches min_qty. {item_code: free_qty}."""
+	min_qty = flt(rule.get("min_qty") or 0)
+	free_qty = flt(rule.get("free_qty") or 0)
+	max_qty = flt(rule.get("max_qty") or 0)
+	matching = _mixed_matching_items(rule, items, meta)
+	combined = sum(flt(i.get("qty") or 0) for i in matching)
+	if min_qty <= 0 or free_qty <= 0 or combined < min_qty:
+		return {}
+	if max_qty > 0 and combined > max_qty:
+		return {}
+	free_left = min(combined, int(combined // min_qty) * free_qty)
+	out = {}
+	for line in sorted(matching, key=lambda i: flt(i.get("rate") or 0)):
+		if free_left <= 0:
+			break
+		take = min(flt(line.get("qty") or 0), free_left)
+		free_left -= take
+		if take:
+			out[line.get("item_code")] = take
+	return out
+
+
 def _put_line_discount(line_map, item, discount_amount, rule_name, free_qty=0, label=""):
 	qty = flt(item.get("qty") or 0)
 	amount = flt(item.get("amount") or 0)
@@ -1872,6 +1998,51 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 	remaining = {i["item_code"]: 0 if i.get("no_combo") else flt(i.get("qty") or 0) for i in items}
 	by_code = {i["item_code"]: i for i in items}
 
+	# Mixed 3x2: combined qty of every listed target, cheapest units free.
+	for rule in active_rules:
+		if (rule.get("price_or_product_discount") or "") != "Product":
+			continue
+		if not rule.get("same_item") or not _is_mixed_qty(rule):
+			continue
+		min_qty = flt(rule.get("min_qty") or 0)
+		free_qty = flt(rule.get("free_qty") or 0)
+		if min_qty <= 0 or free_qty <= 0:
+			continue
+		matching = _mixed_matching_items(rule, items, meta)
+		combined = sum(flt(i.get("qty") or 0) for i in matching)
+		label = _bogo_nxm_label(min_qty, free_qty) or "PROMO"
+		if combined < min_qty:
+			needed = min_qty - combined
+			thresh = flt(rule.get("threshold_percentage") or 80)
+			progress = (combined / min_qty) * 100 if min_qty else 0
+			if needed > 0 and progress >= thresh and matching:
+				upsell_hints.append({
+					"rule_name": rule["name"],
+					"title": rule.get("title") or rule["name"],
+					"message": f"Agregá {int(needed)} más para aplicar {label}",
+					"items_needed": [i.get("item_code") for i in matching],
+					"qty_needed": needed,
+					"progress_pct": min(progress, 99),
+				})
+			continue
+		free_by_code = _mixed_bogo_free_by_code(rule, items, meta)
+		if not free_by_code:
+			continue
+		for item in matching:
+			item_code = item.get("item_code")
+			free = flt(free_by_code.get(item_code) or 0)
+			if free <= 0:
+				continue
+			discount = free * flt(item.get("rate") or 0)
+			_put_line_discount(line_map, item, discount, rule["name"], free_qty=free, label=label)
+		packs = int(combined // min_qty)
+		consume_left = packs * min_qty
+		for item in sorted(matching, key=lambda i: flt(i.get("rate") or 0)):
+			code = item.get("item_code")
+			take = min(flt(item.get("qty") or 0), consume_left)
+			consume_left -= take
+			remaining[code] = min(remaining.get(code, 0), max(0, flt(item.get("qty") or 0) - take))
+
 	for item in items:
 		item_code = item.get("item_code")
 		qty = flt(item.get("qty") or 0)
@@ -1881,6 +2052,8 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 			if (rule.get("price_or_product_discount") or "") != "Product":
 				continue
 			if not rule.get("same_item"):
+				continue
+			if _is_mixed_qty(rule):
 				continue
 			if not _rule_applies_to_item(
 				rule, item_code, meta[item_code]["item_group"], meta[item_code]["brand"]
@@ -1958,15 +2131,17 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 			else:
 				offer = flt(rule.get("rate") or 0)
 				min_qty = flt(rule.get("min_qty") or 0)
-			if max_qty > 0 and qty > max_qty:
+			count_qty = _rule_count_qty(rule, item, items, meta)
+			count_amt = _rule_count_amt(rule, item, items, meta)
+			if max_qty > 0 and count_qty > max_qty:
 				continue
 			# Pack Rate: upsell toward next complete pack (not "all units once N").
 			if is_rate_rule and promo_style == "pack" and min_qty > 1:
-				packs = int(qty // min_qty) if min_qty else 0
+				packs = int(count_qty // min_qty) if min_qty else 0
 				if packs < 1:
-					needed = min_qty - qty
+					needed = min_qty - count_qty
 					thresh = flt(rule.get("threshold_percentage") or 80)
-					progress = (qty / min_qty) * 100 if min_qty else 0
+					progress = (count_qty / min_qty) * 100 if min_qty else 0
 					if needed > 0 and progress >= thresh:
 						upsell_hints.append({
 							"rule_name": rule["name"],
@@ -1977,10 +2152,10 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 							"progress_pct": min(progress, 99),
 						})
 					continue
-			elif min_qty > 0 and qty < min_qty:
-				needed = min_qty - qty
+			elif min_qty > 0 and count_qty < min_qty:
+				needed = min_qty - count_qty
 				thresh = flt(rule.get("threshold_percentage") or 80)
-				progress = (qty / min_qty) * 100 if min_qty else 0
+				progress = (count_qty / min_qty) * 100 if min_qty else 0
 				if needed > 0 and progress >= thresh:
 					pct = flt(rule.get("discount_percentage") or 0)
 					amt = flt(rule.get("discount_amount") or 0)
@@ -2002,8 +2177,8 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 						"progress_pct": min(progress, 99),
 					})
 				continue
-			if min_amt > 0 and amount < min_amt:
-				progress = amount / min_amt * 100
+			if min_amt > 0 and count_amt < min_amt:
+				progress = count_amt / min_amt * 100
 				if progress >= flt(rule.get("threshold_percentage") or 80):
 					pct = flt(rule.get("discount_percentage") or 0)
 					rod_up = (rule.get("rate_or_discount") or "").strip()
@@ -2012,7 +2187,7 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 						"rule_name": rule["name"],
 						"title": rule.get("title") or rule["name"],
 						"message": "Agregá ${:.2f} más de {} para {}".format(
-							min_amt - amount,
+							min_amt - count_amt,
 							meta[item_code]["item_name"] or item_code,
 							f"{pct:g}% off" if pct_label and pct else "un descuento",
 						),

@@ -66,6 +66,7 @@ before_request = [
 after_migrate = [
 	"erpnext.erpnext_integrations.ecommerce_api.product_manager.ensure_product_manager_custom_fields",
 	"erpnext.erpnext_integrations.ecommerce_api.api.ensure_product_bundle_promo_fields",
+	"erpnext.erpnext_integrations.ecommerce_api.api.ensure_pricing_rule_promo_fields",
 	"erpnext.erpnext_integrations.ecommerce_api.preventa_api.ensure_preventa_custom_fields",
 	"erpnext.erpnext_integrations.ecommerce_api.print_templates_api.gift_core_print_templates",
 	"erpnext.erpnext_integrations.ecommerce_api.taxonomy_i18n.ensure_taxonomy_i18n",
