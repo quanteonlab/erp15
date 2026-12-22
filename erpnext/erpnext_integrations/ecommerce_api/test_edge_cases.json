@@ -5142,6 +5142,32 @@
       ]
     },
     {
+      "id": "save_pricing_rule_mixed_qty_null",
+      "source": "regression",
+      "bug": "save_pricing_rule mixed_qty null/\"null\" must default off, not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.save_pricing_rule",
+      "args": {
+        "data": {
+          "title": "Edge mixed qty null",
+          "apply_on": "Transaction",
+          "price_or_product_discount": "Price",
+          "rate_or_discount": "Discount Percentage",
+          "discount_percentage": 10,
+          "mixed_qty": null,
+          "applicable_items": []
+        }
+      },
+      "expect": "ok",
+      "cleanup": [
+        {
+          "doctype": "Pricing Rule",
+          "filters": {
+            "title": "Edge mixed qty null"
+          }
+        }
+      ]
+    },
+    {
       "id": "save_pricing_rule_payment_methods_null",
       "source": "regression",
       "bug": "save_pricing_rule payment_methods null/\"null\" must default to Cash+Transfer+Card, not TypeError",

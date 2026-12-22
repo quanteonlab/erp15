@@ -37,6 +37,11 @@
     {"id": "combo_adds_to_a_promotion", "rules": [{"discount_percentage": 10}], "bundles": [{"sku": "K", "price": 150, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100]], "till": {"A": 35, "B": 35}},
     {"id": "combo_uses_what_3x2_left", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1, "applicable_items": ["A"]}], "bundles": [{"sku": "K", "price": 150, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 3, 100], ["B", 1, 100]], "till": {"A": 100}},
     {"id": "combo_dearer_than_its_parts", "rules": [], "bundles": [{"sku": "K", "price": 250, "components": [["A", 1], ["B", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100]], "till": {}},
-    {"id": "best_combo_first", "rules": [], "bundles": [{"sku": "K", "price": 190, "components": [["A", 1], ["B", 1]]}, {"sku": "L", "price": 140, "components": [["A", 1], ["C", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100], ["C", 1, 100]], "till": {"A": 30, "C": 30}}
+    {"id": "best_combo_first", "rules": [], "bundles": [{"sku": "K", "price": 190, "components": [["A", 1], ["B", 1]]}, {"sku": "L", "price": 140, "components": [["A", 1], ["C", 1]]}], "cart": [["A", 1, 100], ["B", 1, 100], ["C", 1, 100]], "till": {"A": 30, "C": 30}},
+    {"id": "mixed_off_min2_only_b", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 2, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 2, 100]], "till": {"B": 40}},
+    {"id": "mixed_on_min2_applies_a_and_b", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 2, 100]], "till": {"A": 20, "B": 40}},
+    {"id": "mixed_on_one_each_meets_min2", "rules": [{"discount_percentage": 10, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 1, 100]], "till": {"A": 10, "B": 10}},
+    {"id": "mixed_on_below_min", "rules": [{"discount_percentage": 10, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100]], "till": {}},
+    {"id": "mixed_3x2", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 2, 80]], "till": {"B": 80}}
   ]
 }

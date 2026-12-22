@@ -1062,6 +1062,7 @@ def suite_5_9_master_data():
                     "discount_amount": 5,
                     "rate": 80,
                     "applicable_items": [],
+                    "mixed_qty": 1,
                 }
             )
             name = out.get("name")
@@ -1070,6 +1071,7 @@ def suite_5_9_master_data():
             assert float(rule.get("rate") or 0) == 80, rule
             assert float(rule.get("discount_percentage") or 0) == 0, rule
             assert float(rule.get("discount_amount") or 0) == 0, rule
+            assert int(rule.get("mixed_qty") or 0) == 1, rule
         finally:
             if name and frappe.db.exists("Pricing Rule", name):
                 frappe.delete_doc("Pricing Rule", name, ignore_permissions=True, force=True)

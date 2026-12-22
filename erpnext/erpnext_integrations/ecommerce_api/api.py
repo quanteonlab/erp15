@@ -1325,7 +1325,12 @@ def save_pricing_rule(data):
 		doc.flash_sale = cint(data.get("flash_sale") or 0)
 	ensure_pricing_rule_promo_fields()
 	if frappe.db.has_column("Pricing Rule", "custom_mixed_qty"):
-		doc.custom_mixed_qty = cint(data.get("mixed_qty") or data.get("custom_mixed_qty") or 0)
+		raw_mixed = data.get("mixed_qty")
+		if raw_mixed in (None, "", "null", "undefined"):
+			raw_mixed = data.get("custom_mixed_qty")
+		if raw_mixed in (None, "", "null", "undefined"):
+			raw_mixed = 0
+		doc.custom_mixed_qty = cint(raw_mixed)
 
 	# Rebuild child targets. "*" / ALL / TODOS = every product → apply_on Transaction.
 	doc.set("items", [])
@@ -2196,7 +2201,7 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 						"progress_pct": min(progress, 99),
 					})
 				continue
-			if max_amt > 0 and amount > max_amt:
+			if max_amt > 0 and count_amt > max_amt:
 				continue
 			discount = 0
 			rod_kind = (rule.get("rate_or_discount") or "").strip()
@@ -2210,7 +2215,13 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 				discount = min(flt(rule.get("discount_amount") or 0), unit_rate) * qty
 			elif is_rate_rule:
 				# Fixed unit rate (Airtable Oferta): pack or threshold savings.
-				discount = _rate_rule_discount(unit_rate, offer, qty, min_qty, promo_style)
+				if _is_mixed_qty(rule) and promo_style == "pack" and min_qty > 1:
+					discount = _mixed_pack_rate_discount(rule, item, items, meta, offer, min_qty)
+				elif _is_mixed_qty(rule):
+					# Combined qty already met min: every unit of this line gets the offer.
+					discount = _rate_rule_discount(unit_rate, offer, qty, 0, "threshold")
+				else:
+					discount = _rate_rule_discount(unit_rate, offer, qty, min_qty, promo_style)
 			if discount > best_discount:
 				best_discount = discount
 				best_rule = rule
@@ -2441,10 +2452,19 @@ def _get_bundles_containing_item(item_code, price_list=None, include_inactive=0)
 		fields=["parent"],
 		ignore_permissions=True,
 	)
-	if not bundle_rows:
-		return []
-
 	bundle_skus = list({r["parent"] for r in bundle_rows})
+	# The pack SKU itself is not always listed as a component.
+	own = frappe.get_all(
+		"Product Bundle",
+		filters={"new_item_code": item_code},
+		fields=["name"],
+		ignore_permissions=True,
+	)
+	for row in own:
+		if row["name"] not in bundle_skus:
+			bundle_skus.append(row["name"])
+	if not bundle_skus:
+		return []
 	result = []
 	include_inactive = cint(include_inactive)
 
