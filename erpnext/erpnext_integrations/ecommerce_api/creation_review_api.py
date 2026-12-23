@@ -713,6 +713,16 @@ def _log_suggestion_activity(preorder_name: str, text: str, *, user: str | None 
 		from erpnext.erpnext_integrations.ecommerce_api.doc_activity import log_doc_activity_info
 
 		log_doc_activity_info("Sales Order", name, msg, user=user)
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.api import stamp_order_trace_part
+
+			low = msg.lower()
+			if low.startswith("queued a suggestion"):
+				stamp_order_trace_part(name, "venta", user=user)
+			elif "approved seller suggestion" in low:
+				stamp_order_trace_part(name, "pedidos", user=user)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"suggestion trace stamp {name}")
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"suggestion activity {name}")
 
@@ -827,7 +837,7 @@ def apply_pending_suggestion(preorder_name: str) -> dict | None:
 		if isinstance(details, dict) and details:
 			# The seller's "save to client" box is off unless sent; the API default is on.
 			details = {"update_customer_address": 0, **details}
-			guest_api.update_guest_preorder_details(name, details)
+			guest_api.update_guest_preorder_details(name, details, source="pedidos")
 
 		logistics = change.get("logistics")
 		if isinstance(logistics, dict) and logistics:
@@ -838,6 +848,7 @@ def apply_pending_suggestion(preorder_name: str) -> dict | None:
 				vehicle=logistics.get("vehicle"),
 				driver=logistics.get("driver"),
 				clear_trip=1 if logistics.get("clear_trip") else 0,
+				source="pedidos",
 			)
 
 		items = change.get("items")
@@ -865,7 +876,7 @@ def apply_pending_suggestion(preorder_name: str) -> dict | None:
 			if disc is None:
 				disc = live.get("additional_discount_amount") or 0
 			if items:
-				guest_api.update_guest_preorder_items(name, items, disc)
+				guest_api.update_guest_preorder_items(name, items, disc, source="pedidos")
 	finally:
 		frappe.flags.applying_creation_review_suggestion = False
 

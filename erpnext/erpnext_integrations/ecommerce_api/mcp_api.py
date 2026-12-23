@@ -2976,6 +2976,7 @@ def _run_workflow(name: str, args: dict):
 			so.name,
 			_order_items_payload(lines, src_rows),
 			additional_discount_amount=_update_order_discount(args, so),
+			source="pedidos",
 		)
 	if name == "set_preorder_status":
 		from erpnext.erpnext_integrations.ecommerce_api.api import set_guest_preorder_status

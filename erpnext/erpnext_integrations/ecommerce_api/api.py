@@ -873,6 +873,9 @@ def get_active_promotions(price_list=None):
 	]
 	if has_mixed_field:
 		base_fields.append("custom_mixed_qty")
+	has_family_field = frappe.db.has_column("Pricing Rule", "custom_include_family")
+	if has_family_field:
+		base_fields.append("custom_include_family")
 	if has_time_fields:
 		base_fields += ["happy_hour_from", "happy_hour_to"]
 	if has_days_field:
@@ -940,6 +943,8 @@ def get_active_promotions(price_list=None):
 
 	_attach_pricing_rule_payment_methods(rules)
 	_attach_pricing_rule_mixed_qty(rules)
+	_attach_pricing_rule_include_family(rules)
+	_expand_pricing_rule_family_items(rules)
 	return rules
 
 
@@ -988,6 +993,8 @@ def _pricing_rule_field_list():
 		base_fields += ["flash_sale"]
 	if has_mixed_field:
 		base_fields.append("custom_mixed_qty")
+	if frappe.db.has_column("Pricing Rule", "custom_include_family"):
+		base_fields.append("custom_include_family")
 	return base_fields
 
 
@@ -1018,6 +1025,7 @@ def _attach_pricing_rule_children(rules):
 			for r in rules:
 				r.setdefault(key, [])
 	_attach_pricing_rule_mixed_qty(rules)
+	_attach_pricing_rule_include_family(rules)
 	return rules
 
 
@@ -1204,6 +1212,7 @@ def list_pricing_rules(include_disabled=1, price_list=None):
 	_attach_pricing_rule_children(rules)
 	_attach_pricing_rule_payment_methods(rules)
 	_attach_pricing_rule_mixed_qty(rules)
+	_attach_pricing_rule_include_family(rules)
 	return {"rules": rules, "total_count": len(rules)}
 
 
@@ -1217,6 +1226,7 @@ def get_pricing_rule(name):
 	_attach_pricing_rule_children([row])
 	_attach_pricing_rule_payment_methods([row])
 	_attach_pricing_rule_mixed_qty([row])
+	_attach_pricing_rule_include_family([row])
 	return row
 
 
@@ -1272,6 +1282,8 @@ def save_pricing_rule(data):
 			data[field] = doc.get(field)
 	if not is_new and "mixed_qty" not in data and "custom_mixed_qty" not in data:
 		data["mixed_qty"] = doc.get("custom_mixed_qty")
+	if not is_new and "include_family" not in data and "custom_include_family" not in data:
+		data["include_family"] = doc.get("custom_include_family")
 	doc.buying = cint(data.get("buying") or 0)
 	doc.disable = cint(data.get("disable") or 0)
 	doc.apply_on = apply_on
@@ -1331,6 +1343,13 @@ def save_pricing_rule(data):
 		if raw_mixed in (None, "", "null", "undefined"):
 			raw_mixed = 0
 		doc.custom_mixed_qty = cint(raw_mixed)
+	if frappe.db.has_column("Pricing Rule", "custom_include_family"):
+		raw_family = data.get("include_family")
+		if raw_family in (None, "", "null", "undefined"):
+			raw_family = data.get("custom_include_family")
+		if raw_family in (None, "", "null", "undefined"):
+			raw_family = 0
+		doc.custom_include_family = cint(raw_family)
 
 	# Rebuild child targets. "*" / ALL / TODOS = every product → apply_on Transaction.
 	doc.set("items", [])
@@ -1386,6 +1405,7 @@ def save_pricing_rule(data):
 	_attach_pricing_rule_children([row])
 	_attach_pricing_rule_payment_methods([row])
 	_attach_pricing_rule_mixed_qty([row])
+	_attach_pricing_rule_include_family([row])
 	return {"ok": True, "name": doc.name, "rule": row}
 
 
@@ -1413,9 +1433,13 @@ _pricing_rule_fields_ready = False
 
 
 def ensure_pricing_rule_promo_fields():
-	"""Check field: count qty across every listed target. Default off (per SKU)."""
+	"""Check fields: mixed qty count, and family/variation targets. Default off."""
 	global _pricing_rule_fields_ready
-	if _pricing_rule_fields_ready and frappe.db.has_column("Pricing Rule", "custom_mixed_qty"):
+	if (
+		_pricing_rule_fields_ready
+		and frappe.db.has_column("Pricing Rule", "custom_mixed_qty")
+		and frappe.db.has_column("Pricing Rule", "custom_include_family")
+	):
 		return
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
@@ -1428,7 +1452,14 @@ def ensure_pricing_rule_promo_fields():
 					"label": "Count all targets together",
 					"insert_after": "min_qty",
 					"default": "0",
-				}
+				},
+				{
+					"fieldname": "custom_include_family",
+					"fieldtype": "Check",
+					"label": "Include family / variations",
+					"insert_after": "custom_mixed_qty",
+					"default": "0",
+				},
 			]
 		},
 		ignore_validate=True,
@@ -1440,6 +1471,121 @@ def ensure_pricing_rule_promo_fields():
 def _attach_pricing_rule_mixed_qty(rules):
 	for rule in rules or []:
 		rule["mixed_qty"] = cint(rule.get("custom_mixed_qty") or rule.get("mixed_qty") or 0)
+	return rules
+
+
+def _attach_pricing_rule_include_family(rules):
+	for rule in rules or []:
+		rule["include_family"] = cint(rule.get("custom_include_family") or rule.get("include_family") or 0)
+		rule.setdefault("family_items", [])
+	return rules
+
+
+def _family_members_for_codes(codes):
+	"""SKU → sibling SKUs in the same variant group or unit_sku pack/unit family."""
+	seeds = [cstr(c).strip() for c in (codes or []) if cstr(c).strip() and not _is_all_marker(c)]
+	if not seeds:
+		return {}
+	has_group = frappe.db.has_column("Item", "custom_variant_group")
+	has_unit = frappe.db.has_column("Item", "custom_unit_sku")
+	fields = ["name"]
+	if has_group:
+		fields.append("custom_variant_group")
+	if has_unit:
+		fields.append("custom_unit_sku")
+	seed_rows = frappe.get_all(
+		"Item",
+		filters={"name": ["in", list(set(seeds))]},
+		fields=fields,
+		ignore_permissions=True,
+	)
+	by_name = {r.name: r for r in seed_rows}
+	groups = set()
+	units = set(seeds)
+	for row in seed_rows:
+		group = cstr(row.get("custom_variant_group") or "").strip()
+		if group:
+			groups.add(group)
+		unit = cstr(row.get("custom_unit_sku") or "").strip()
+		if unit:
+			units.add(unit)
+
+	group_members = {}
+	if has_group and groups:
+		group_fields = ["name", "custom_variant_group"] + (["custom_unit_sku"] if has_unit else [])
+		for row in frappe.get_all(
+			"Item",
+			filters={"custom_variant_group": ["in", list(groups)]},
+			fields=group_fields,
+			ignore_permissions=True,
+		):
+			group = cstr(row.get("custom_variant_group") or "").strip()
+			if group:
+				group_members.setdefault(group, set()).add(row.name)
+			if has_unit:
+				unit = cstr(row.get("custom_unit_sku") or "").strip()
+				if unit:
+					units.add(unit)
+
+	unit_members = {}
+	if has_unit and units:
+		for row in frappe.get_all(
+			"Item",
+			filters={"custom_unit_sku": ["in", list(units)]},
+			fields=["name", "custom_unit_sku"],
+			ignore_permissions=True,
+		):
+			unit = cstr(row.get("custom_unit_sku") or "").strip()
+			if unit:
+				unit_members.setdefault(unit, set()).add(row.name)
+				unit_members[unit].add(unit)
+		for unit in frappe.get_all(
+			"Item", filters={"name": ["in", list(units)]}, pluck="name", ignore_permissions=True
+		) or []:
+			unit_members.setdefault(unit, set()).add(unit)
+
+	out = {}
+	for code in seeds:
+		members = {code}
+		row = by_name.get(code) or {}
+		if has_group:
+			group = cstr(row.get("custom_variant_group") or "").strip()
+			if group:
+				members.update(group_members.get(group) or [])
+		if has_unit:
+			unit = cstr(row.get("custom_unit_sku") or "").strip() or code
+			members.update(unit_members.get(unit) or [])
+			members.update(unit_members.get(code) or [])
+		out[code] = members
+	return out
+
+
+def _expand_pricing_rule_family_items(rules):
+	"""When include_family is on, family_items = listed SKUs plus siblings. Admin lists stay unexpanded."""
+	seeds = []
+	for rule in rules or []:
+		if not _is_include_family(rule) or (rule.get("apply_on") or "") != "Item Code":
+			continue
+		items = rule.get("applicable_items") or []
+		if _is_all_targets(items):
+			continue
+		seeds.extend(items)
+	family_of = _family_members_for_codes(seeds) if seeds else {}
+	for rule in rules or []:
+		rule["family_items"] = []
+		if not _is_include_family(rule) or (rule.get("apply_on") or "") != "Item Code":
+			continue
+		items = rule.get("applicable_items") or []
+		if not items or _is_all_targets(items):
+			continue
+		merged = []
+		seen = set()
+		for code in items:
+			for member in family_of.get(code) or [code]:
+				if member and member not in seen:
+					seen.add(member)
+					merged.append(member)
+		rule["family_items"] = merged
 	return rules
 
 
@@ -1837,7 +1983,9 @@ def _rule_applies_to_item(rule, item_code, item_group="", brand=""):
 		items = rule.get("applicable_items") or []
 		if _is_all_targets(items):
 			return True
-		return item_code in items
+		if item_code in items:
+			return True
+		return bool(_is_include_family(rule) and item_code in (rule.get("family_items") or []))
 	if apply_on == "Item Group":
 		groups = rule.get("applicable_groups") or []
 		if _is_all_targets(groups):
@@ -1852,6 +2000,11 @@ def _rule_applies_to_item(rule, item_code, item_group="", brand=""):
 def _is_mixed_qty(rule):
 	"""1 = min/max qty count every listed target together. Default 0 = per SKU."""
 	return cint((rule or {}).get("mixed_qty") or (rule or {}).get("custom_mixed_qty") or 0)
+
+
+def _is_include_family(rule):
+	"""1 = listed Item Code also matches sibling variations / same family. Default 0."""
+	return cint((rule or {}).get("include_family") or (rule or {}).get("custom_include_family") or 0)
 
 
 def _item_matches_rule(rule, item, meta):
@@ -2433,6 +2586,7 @@ def _get_pricing_rules_for_item(item_code, price_list=None, include_inactive=0):
 	if cint(include_inactive):
 		# Admin: all selling rules (disabled / scheduled / expired included).
 		all_rules = list_pricing_rules(include_disabled=1, price_list=price_list).get("rules") or []
+		_expand_pricing_rule_family_items(all_rules)
 	else:
 		all_rules = get_active_promotions(price_list=price_list)
 
@@ -5748,28 +5902,38 @@ def _seller_ref_from_guest_preorder(so_or_dict):
 	return _parse_remarks_tags(_guest_preorder_tag_text(so_or_dict)).get("seller_ref") or None
 
 
-def _is_responsibility_trace_admin(label: str) -> bool:
-	"""Skip desk admins / Guest from Pedidos blame/trace column."""
-	s = cstr(label or "").strip()
-	if not s or s.lower() in ("guest", "administrator", "system manager", "null", "undefined", "none"):
-		return True
-	# Display names like "Administrator Administrator"
-	first = s.split()[0] if s.split() else s
-	if first.lower() == "administrator":
-		return True
-	if "@" in s or frappe.db.exists("User", s):
-		try:
-			from erpnext.erpnext_integrations.ecommerce_api.creation_review_api import (
-				is_creation_review_admin,
-			)
+ORDER_TRACE_KV_SCOPE = "order_trace_parts"
+TRACE_PART_ORDER = ("venta", "caja", "pedidos", "armado", "delivery")
+_TRACE_PART_ALIASES = {
+	"venta": "venta",
+	"seller": "venta",
+	"sales": "venta",
+	"preventa": "venta",
+	"catalog": "venta",
+	"caja": "caja",
+	"cashier": "caja",
+	"pos": "caja",
+	"pedidos": "pedidos",
+	"orders": "pedidos",
+	"tables": "pedidos",
+	"admin": "pedidos",
+	"armado": "armado",
+	"pack": "armado",
+	"delivery": "delivery",
+	"driver": "delivery",
+	"chofer": "delivery",
+	"tms": "delivery",
+	"tms_claim": "delivery",
+	"tms_pod": "delivery",
+	"remito": "pedidos",
+}
 
-			if is_creation_review_admin(s):
-				return True
-		except Exception:
-			roles = set(frappe.get_roles(s) or [])
-			if roles & {"Administrator", "System Manager"}:
-				return True
-	return False
+
+def _normalize_trace_part(raw) -> str | None:
+	s = cstr(raw or "").strip().lower()
+	if not s or s in ("null", "undefined", "none"):
+		return None
+	return _TRACE_PART_ALIASES.get(s)
 
 
 def _short_trace_user(label: str) -> str:
@@ -5785,45 +5949,214 @@ def _short_trace_user(label: str) -> str:
 	return s
 
 
-def _attach_responsibility_trace(orders: list) -> None:
-	"""Stamp ``responsibility_trace`` — non-admin people who touched the pedido.
+def stamp_order_trace_part(so_name, part, user=None) -> None:
+	"""Record that ``part`` (Armado / Delivery / Pedidos / …) modified this order."""
+	name = cstr(so_name or "").strip()
+	part_n = _normalize_trace_part(part)
+	if not name or not part_n:
+		return
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_get, kv_set
 
-	Roles: seller (seller_ref), cashier, armado (pack operators), driver.
-	Used by Pedidos «Trazas» column for quick blame / responsibility.
+		_id, data = kv_get(ORDER_TRACE_KV_SCOPE, name)
+		if not isinstance(data, dict):
+			data = {}
+		parts = []
+		seen = set()
+		for raw in data.get("parts") or []:
+			p = _normalize_trace_part(raw)
+			if p and p not in seen:
+				seen.add(p)
+				parts.append(p)
+		if part_n not in seen:
+			parts.append(part_n)
+		by_part = data.get("by_part") if isinstance(data.get("by_part"), dict) else {}
+		people = []
+		for raw in by_part.get(part_n) or []:
+			label = cstr(raw or "").strip()
+			if label and label not in people:
+				people.append(label)
+		actor = cstr(user or "").strip()
+		if not actor:
+			try:
+				from erpnext.erpnext_integrations.ecommerce_api.doc_activity import (
+					resolve_activity_actor,
+				)
+
+				actor = cstr(resolve_activity_actor() or "").strip()
+			except Exception:
+				actor = ""
+		if actor and actor.lower() not in ("guest", "null", "undefined", "none") and actor not in people:
+			people.append(actor)
+		by_part[part_n] = people[:12]
+		kv_set(ORDER_TRACE_KV_SCOPE, name, {"parts": parts, "by_part": by_part})
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"stamp_order_trace_part {name} {part_n}")
+
+
+def _trace_part_from_comment(content) -> str | None:
+	s = cstr(content or "").strip().lower()
+	if not s:
+		return None
+	if s.startswith("armado:") or "confirmed armado" in s:
+		return "armado"
+	delivery_bits = (
+		"driver pre-delivery",
+		"started delivery",
+		"reached the client",
+		"delivery attempt",
+		"received onto route",
+		"cobro-entrega",
+	)
+	if any(bit in s for bit in delivery_bits):
+		return "delivery"
+	if s.startswith("queued a suggestion"):
+		return "venta"
+	if "approved seller suggestion" in s:
+		return "pedidos"
+	return None
+
+
+def _trace_add_person(bucket: dict, part: str, raw) -> None:
+	label = cstr(raw or "").strip()
+	if not label or label.lower() in ("guest", "null", "undefined", "none"):
+		return
+	people = bucket.setdefault(part, [])
+	if label not in people:
+		people.append(label)
+
+
+def _attach_responsibility_trace(orders: list) -> None:
+	"""Stamp ``responsibility_trace`` — screens/parts that modified the pedido.
+
+	Shows Armado / Delivery / Pedidos / … — not the job roles of assigned people.
+	Used by Pedidos «Trazas».
 	"""
+	rows = [o for o in (orders or []) if isinstance(o, dict)]
+	names = [cstr(o.get("name") or "").strip() for o in rows if cstr(o.get("name") or "").strip()]
+
+	kv_map = {}
+	comment_map: dict[str, list] = {}
+	if names:
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.ops_kv import kv_get_many
+
+			kv_map = kv_get_many(ORDER_TRACE_KV_SCOPE, names) or {}
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "order trace kv attach")
+		try:
+			comments = frappe.get_all(
+				"Comment",
+				filters={
+					"reference_doctype": "Sales Order",
+					"reference_name": ["in", names],
+					"comment_type": "Info",
+				},
+				fields=["reference_name", "content", "comment_by", "owner"],
+				ignore_permissions=True,
+			)
+			for c in comments or []:
+				ref = cstr(c.get("reference_name") or "").strip()
+				if ref:
+					comment_map.setdefault(ref, []).append(c)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "order trace comment attach")
+
 	for o in orders or []:
 		if not isinstance(o, dict):
 			continue
-		people = []
-		seen: set[tuple[str, str]] = set()
+		try:
+			people_by_part: dict[str, list] = {}
+			found: set[str] = set()
 
-		def add(raw, role: str):
-			label = cstr(raw or "").strip()
-			if not label or _is_responsibility_trace_admin(label):
-				return
-			key = (label.lower(), role)
-			if key in seen:
-				return
-			seen.add(key)
-			people.append(
-				{
-					"user": label,
-					"user_short": _short_trace_user(label),
-					"role": role,
-				}
+			def mark(part, person=None):
+				part_n = _normalize_trace_part(part)
+				if not part_n:
+					return
+				found.add(part_n)
+				if person:
+					_trace_add_person(people_by_part, part_n, person)
+
+			prog = o.get("progress_summary") if isinstance(o.get("progress_summary"), dict) else {}
+			arm = o.get("armado_progress") if isinstance(o.get("armado_progress"), dict) else {}
+			workers = prog.get("armado_workers") if isinstance(prog.get("armado_workers"), list) else []
+			packed = cint(prog.get("packed") or arm.get("packed") or 0)
+			missing = cint(prog.get("missing") or arm.get("missing") or 0)
+			if (
+				packed > 0
+				or missing > 0
+				or cstr(prog.get("last_saved_by") or "").strip()
+				or cstr(arm.get("last_saved_by") or "").strip()
+				or workers
+				or (isinstance(prog.get("handoff"), dict) and prog.get("handoff"))
+				or (isinstance(o.get("handoff"), dict) and o.get("handoff"))
+			):
+				mark("armado")
+				for w in workers:
+					_trace_add_person(people_by_part, "armado", w)
+				_trace_add_person(people_by_part, "armado", prog.get("last_saved_by"))
+				_trace_add_person(people_by_part, "armado", arm.get("last_saved_by"))
+
+			if cint(prog.get("amended_after_pack") or 0) or cint(prog.get("admin_max_revised") or 0):
+				mark("pedidos")
+
+			pod = o.get("pod") if isinstance(o.get("pod"), dict) else {}
+			prog_pod = prog.get("pod") if isinstance(prog.get("pod"), dict) else {}
+			if (
+				cstr(pod.get("outcome") or "").strip()
+				or cstr(pod.get("captured_at") or "").strip()
+				or cstr(prog_pod.get("outcome") or "").strip()
+				or cstr(prog_pod.get("captured_at") or "").strip()
+				or cstr(o.get("delivery_payment_summary") or "").strip()
+			):
+				mark("delivery")
+				_trace_add_person(people_by_part, "delivery", o.get("driver_name") or o.get("driver"))
+
+			name = cstr(o.get("name") or "").strip()
+			kv = kv_map.get(name) if name else None
+			if isinstance(kv, dict):
+				for raw in kv.get("parts") or []:
+					mark(raw)
+				by_part = kv.get("by_part") if isinstance(kv.get("by_part"), dict) else {}
+				for part_key, labels in by_part.items():
+					part_n = _normalize_trace_part(part_key)
+					if not part_n or not isinstance(labels, list):
+						continue
+					for label in labels:
+						_trace_add_person(people_by_part, part_n, label)
+
+			for c in comment_map.get(name) or []:
+				part_n = _trace_part_from_comment(c.get("content"))
+				if not part_n:
+					continue
+				mark(part_n)
+				_trace_add_person(
+					people_by_part,
+					part_n,
+					c.get("comment_by") or c.get("owner"),
+				)
+
+			trace = []
+			for part_n in TRACE_PART_ORDER:
+				if part_n not in found:
+					continue
+				people = people_by_part.get(part_n) or []
+				trace.append(
+					{
+						"part": part_n,
+						"role": part_n,
+						"people": people,
+						"user": people[0] if people else "",
+						"user_short": _short_trace_user(people[0]) if people else "",
+					}
+				)
+			o["responsibility_trace"] = trace
+		except Exception:
+			frappe.log_error(
+				frappe.get_traceback(),
+				f"order trace attach {cstr((o or {}).get('name') or '')}",
 			)
-
-		add(o.get("seller_ref_user"), "seller")
-		add(o.get("cashier_user"), "cashier")
-		prog = o.get("progress_summary") if isinstance(o.get("progress_summary"), dict) else {}
-		for w in prog.get("armado_workers") or []:
-			add(w, "armado")
-		add(prog.get("last_saved_by"), "armado")
-		# Detail payload may only have armado_progress (no workers list yet).
-		arm = o.get("armado_progress") if isinstance(o.get("armado_progress"), dict) else {}
-		add(arm.get("last_saved_by"), "armado")
-		add(o.get("driver_name") or o.get("driver"), "driver")
-		o["responsibility_trace"] = people
+			o["responsibility_trace"] = []
 
 
 def _delivery_date_forced_from_tags(so_or_dict) -> bool:
@@ -9072,6 +9405,10 @@ def _record_guest_preorder_status_audit(so_name, old_display, new_display, sourc
 		frappe.log_error(frappe.get_traceback(), "guest preorder status audit")
 
 	src = _normalize_pipeline_source(source)
+	try:
+		stamp_order_trace_part(so_name, src or "pedidos")
+	except Exception:
+		pass
 	if src not in EXTERNAL_PIPELINE_SOURCES:
 		return
 	try:
@@ -10193,7 +10530,7 @@ def merge_guest_preorders(preorder_names=None):
 
 
 @frappe.whitelist()
-def update_guest_preorder_details(preorder_name, data=None):
+def update_guest_preorder_details(preorder_name, data=None, source=None):
 	"""
 	Update guest-preorder header fields (not line items).
 
@@ -10575,6 +10912,10 @@ def update_guest_preorder_details(preorder_name, data=None):
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), "sync_trip_stops_from_order preorder details")
 
+	stamp_order_trace_part(
+		current_name,
+		source or (data.get("source") if isinstance(data, dict) else None) or "pedidos",
+	)
 	frappe.db.commit()
 	return get_guest_preorder(current_name)
 
@@ -10637,7 +10978,7 @@ def _armado_rewrite_items_for_admin_max(so, items):
 
 
 @frappe.whitelist()
-def update_guest_preorder_items(preorder_name, items, additional_discount_amount=0):
+def update_guest_preorder_items(preorder_name, items, additional_discount_amount=0, source=None):
 	"""
 	Full item replacement on a guest preorder.
 
@@ -10697,6 +11038,7 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 		clear_armado_missing_for_measured_weights(so.name, measured_tw)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"armado reopen after items edit {so.name}")
+	stamp_order_trace_part(so.name, source or "pedidos")
 	frappe.db.commit()
 	return get_guest_preorder(preorder_name)
 
@@ -10874,7 +11216,7 @@ def _apply_item_changes(so, items, additional_discount_amount):
 
 
 @frappe.whitelist()
-def update_guest_preorder_prices(preorder_name, items, additional_discount_amount=0):
+def update_guest_preorder_prices(preorder_name, items, additional_discount_amount=0, source=None):
 	"""Update item rates/qty and global discount on a draft preorder (docstatus=0 only)."""
 	import json as _json
 
@@ -10921,6 +11263,7 @@ def update_guest_preorder_prices(preorder_name, items, additional_discount_amoun
 			_save_guest_preorder_so(so)
 	so.reload()
 	_requeue_seller_amend_review(so.name, reason="seller_amend_prices")
+	stamp_order_trace_part(so.name, source or "pedidos")
 	return get_guest_preorder(preorder_name)
 
 
@@ -12354,6 +12697,7 @@ def update_guest_preorder_logistics(
 	pickup_location=None,
 	pickup_location_kind=None,
 	pickup_eta=None,
+	source=None,
 ):
 	"""Admin Pedidos logistics: warehouse, MAT (Delivery Trip), car, and driver.
 
@@ -12578,6 +12922,7 @@ def update_guest_preorder_logistics(
 			elif not drv_in:
 				frappe.db.set_value("Delivery Trip", target_trip, "driver_name", None)
 
+	stamp_order_trace_part(name, source or "pedidos")
 	frappe.db.commit()
 	return get_guest_preorder(name)
 

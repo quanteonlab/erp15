@@ -2055,6 +2055,86 @@ def suite_5_9_master_data():
                 frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
             frappe.db.commit()
 
+    def check_order_trace_parts():
+        """Pedidos Trazas lists screens that modified the order, not staff roles."""
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+        frappe.set_user("Administrator")
+        so_name = None
+        item_code = frappe.db.get_value("Item", {"disabled": 0, "is_stock_item": 1}, "name")
+        assert item_code, "need a stock item"
+        try:
+            out = api.create_guest_preorder(
+                items=[{"item_code": item_code, "qty": 1, "rate": 12}],
+                guest_notes="smoke order trace parts",
+                guest_name="Smoke Trace Parts",
+            )
+            so_name = out.get("preorder_name") or out.get("name")
+            assert so_name
+            api.update_guest_preorder_details(
+                so_name,
+                {"cashier_user": "Smoke Cashier Role", "seller_ref_user": "Smoke Seller Role"},
+                source="pedidos",
+            )
+            assigned = api.get_guest_preorder(so_name)
+            parts = [
+                cstr(p.get("part") or p.get("role") or "")
+                for p in (assigned.get("responsibility_trace") or [])
+            ]
+            assert "venta" not in parts and "seller" not in parts, parts
+            assert "caja" not in parts and "cashier" not in parts, parts
+            assert "chofer" not in parts and "driver" not in parts, parts
+
+            api.set_guest_preorder_status(so_name, "Orden")
+            sheet = oka.get_armado_order(so_name)
+            rows = ((sheet.get("order") or {}).get("items") or sheet.get("items") or [])
+            if not rows:
+                detail = api.get_guest_preorder(so_name)
+                rows = detail.get("items") or []
+            line_key = None
+            if rows:
+                line_key = rows[0].get("line_key") or rows[0].get("name")
+            packed = {line_key: True} if line_key else None
+            oka.update_armado_items(preorder_name=so_name, packed=packed)
+            packed_detail = api.get_guest_preorder(so_name)
+            packed_parts = [
+                cstr(p.get("part") or p.get("role") or "")
+                for p in (packed_detail.get("responsibility_trace") or [])
+            ]
+            assert "armado" in packed_parts, packed_parts
+            assert "venta" not in packed_parts and "caja" not in packed_parts, packed_parts
+
+            api.stamp_order_trace_part(so_name, "delivery", user="Smoke Driver")
+            delivered = api.get_guest_preorder(so_name)
+            delivered_parts = [
+                cstr(p.get("part") or p.get("role") or "")
+                for p in (delivered.get("responsibility_trace") or [])
+            ]
+            assert "delivery" in delivered_parts, delivered_parts
+
+            dirty = {
+                "name": so_name,
+                "seller_ref_user": "Smoke Seller Role",
+                "cashier_user": "Smoke Cashier Role",
+                "progress_summary": "nope",
+                "armado_progress": None,
+                "pod": "x",
+            }
+            api._attach_responsibility_trace([dirty, None, "bad"])
+            assert isinstance(dirty.get("responsibility_trace"), list), dirty
+        finally:
+            if so_name and frappe.db.exists("Sales Order", so_name):
+                docstatus = frappe.db.get_value("Sales Order", so_name, "docstatus")
+                if cint(docstatus) == 1:
+                    try:
+                        so = frappe.get_doc("Sales Order", so_name)
+                        so.flags.ignore_permissions = True
+                        so.cancel()
+                    except Exception:
+                        pass
+                frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
     def check_relate_clears_stale_contact():
         """Relacionar must clear Consumidor Final contact when switching customer (no HTTP 417)."""
         so_name = None
@@ -2881,6 +2961,7 @@ def suite_5_9_master_data():
     _run("5.9.17d create guest preorder with pickup window", check_create_guest_preorder_pickup_window, "S2")
     _run("5.9.17e armado handoff loaded/picked facets", check_armado_handoff_loaded_picked, "S2")
     _run("5.9.17f pickup PoD then Delivery (picked)", check_record_pickup_pod, "S2")
+    _run("5.9.17g Pedidos Trazas show modified parts", check_order_trace_parts, "S2")
     _run("5.9.18 RM zona = TMS zones + custom_zone", check_crm_rm_zone_options, "S3")
     _run(
         "5.9.18b search_customers assigned scope no leak",
@@ -7163,6 +7244,18 @@ def suite_5_12_modules_read():
         assert out["failed"] == 0, out["failures"]
 
     _run("5.12.6c tms without Google (schema heal, soft geocode, local ETAs)", check_tms_no_google, "S2")
+
+    def check_google_sheets():
+        # ERP → Sheet publisher against a fake Sheets API (no network).
+        from erpnext.erpnext_integrations.ecommerce_api import test_google_sheets as tgs
+
+        out = tgs.run()
+        assert out["failed"] == 0, out["failures"]
+
+    if frappe.db.exists("DocType", "Ecommerce Google Sheets Settings"):
+        _run("5.12.6g google sheets publish (mocked Sheets API)", check_google_sheets, "S2")
+    else:
+        _skip("5.12.6g google sheets publish", "Ecommerce Google Sheets Settings not migrated", "S2")
 
     def check_tms_fleet_publish():
         # Flota publish must move orders off stale Draft MATs, not 417 "Already assigned".

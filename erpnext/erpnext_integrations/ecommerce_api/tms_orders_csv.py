@@ -696,7 +696,7 @@ def _import_order_group(order_code: str, group_rows: list[dict], company: str | 
 			if so.docstatus == 0:
 				_confirm_so_for_csv(existing_so)
 			try:
-				update_guest_preorder_items(existing_so, items)
+				update_guest_preorder_items(existing_so, items, source="pedidos")
 			except Exception:
 				pass
 			try:
@@ -710,6 +710,7 @@ def _import_order_group(order_code: str, group_rows: list[dict], company: str | 
 						"guest_address": _cell(row0, "street") or None,
 						"is_delivery": 1,
 					},
+					source="pedidos",
 				)
 			except Exception:
 				pass

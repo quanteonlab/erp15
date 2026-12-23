@@ -1130,6 +1130,16 @@ def _merge_armado_progress(
 	progress["last_saved_by"] = _operator_label(identity)
 	_save_armado_progress(so_name, progress)
 	try:
+		from erpnext.erpnext_integrations.ecommerce_api.api import stamp_order_trace_part
+
+		stamp_order_trace_part(
+			so_name,
+			"armado",
+			user=identity.get("user_id") or identity.get("employee_name") or None,
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"armado trace stamp {so_name}")
+	try:
 		from erpnext.erpnext_integrations.ecommerce_api.doc_activity import log_doc_activity_info
 
 		bits = []
@@ -2926,6 +2936,16 @@ def sync_armado_remito(preorder_name=None, pin=None):
 	progress["last_saved_at"] = cstr(frappe.utils.now())
 	progress["last_saved_by"] = _operator_label(identity)
 	_save_armado_progress(preorder_name, progress)
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.api import stamp_order_trace_part
+
+		stamp_order_trace_part(
+			preorder_name,
+			"armado",
+			user=identity.get("user_id") or identity.get("employee_name") or None,
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"armado remito trace stamp {preorder_name}")
 	return {
 		"ok": True,
 		"delivery_note": (gate or {}).get("delivery_note"),
@@ -3002,7 +3022,7 @@ def update_armado_items(
 
 		items = _collapse_preorder_lines_by_item_code(items)
 		if _is_guest_preorder_sales_order(so):
-			update_guest_preorder_items(preorder_name, items)
+			update_guest_preorder_items(preorder_name, items, source="armado")
 		else:
 			if cint(so.docstatus) != 0:
 				frappe.throw(_("Only draft orders can be edited here"))
@@ -3171,6 +3191,16 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 			confirm_msg,
 			user=actor,
 		)
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.api import stamp_order_trace_part
+
+			stamp_order_trace_part(
+				(detail or {}).get("name") or preorder_name,
+				"armado",
+				user=actor,
+			)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), "armado confirm trace stamp")
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), "armado confirm activity")
 	# Prefer ops PIN employee user_id / name for L_* over API-key session user.
@@ -4196,7 +4226,7 @@ def add_armado_suggestion_items(preorder_name=None, items=None, pin=None, refere
 			added_codes.append(code)
 
 	merged = _collapse_preorder_lines_by_item_code(merged)
-	update_guest_preorder_items(preorder_name, merged)
+	update_guest_preorder_items(preorder_name, merged, source="armado")
 
 	# Stamp suggested on progress for new/bumped SKUs; park review is via items update.
 	frappe.flags.ignore_permissions = True
@@ -4248,6 +4278,16 @@ def add_armado_suggestion_items(preorder_name=None, items=None, pin=None, refere
 	progress["last_saved_at"] = cstr(frappe.utils.now())
 	progress["last_saved_by"] = _operator_label(identity)
 	_save_armado_progress(preorder_name, progress)
+	try:
+		from erpnext.erpnext_integrations.ecommerce_api.api import stamp_order_trace_part
+
+		stamp_order_trace_part(
+			preorder_name,
+			"armado",
+			user=identity.get("user_id") or identity.get("employee_name") or None,
+		)
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), f"armado suggest trace stamp {preorder_name}")
 
 	# Clearer Revisar reason than generic seller_amend_items.
 	try:

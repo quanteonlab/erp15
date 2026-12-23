@@ -1,0 +1,66 @@
+{
+ "actions": [],
+ "creation": "2026-12-22 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "enabled",
+  "spreadsheet_id",
+  "spreadsheet_title",
+  "company",
+  "tables"
+ ],
+ "fields": [
+  {
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "label": "Enabled",
+   "default": "0"
+  },
+  {
+   "fieldname": "spreadsheet_id",
+   "fieldtype": "Data",
+   "label": "Spreadsheet ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "spreadsheet_title",
+   "fieldtype": "Data",
+   "label": "Spreadsheet Title",
+   "read_only": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company",
+   "description": "Limits warehouses and orders when multi-company is on."
+  },
+  {
+   "fieldname": "tables",
+   "fieldtype": "Table",
+   "label": "Tables",
+   "options": "Ecommerce Google Sheets Table"
+  }
+ ],
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-22 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "ERPNext Integrations",
+ "name": "Ecommerce Google Sheets Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "track_changes": 1
+}

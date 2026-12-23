@@ -260,6 +260,12 @@ def log_activity_for_delivery_note(delivery_note, message, *, user=None) -> int:
 			continue
 		seen.append(so_name)
 		log_doc_activity_info("Sales Order", so_name, text, user=user)
+		try:
+			from erpnext.erpnext_integrations.ecommerce_api.api import stamp_order_trace_part
+
+			stamp_order_trace_part(so_name, "delivery", user=user)
+		except Exception:
+			frappe.log_error(frappe.get_traceback(), f"delivery trace stamp {so_name}")
 	return len(seen)
 
 

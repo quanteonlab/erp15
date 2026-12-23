@@ -550,6 +550,16 @@ APP_PERMISSIONS = [
 		"desc_es": "Crear/rotar la clave MCP para asistentes de IA y definir su matriz de DocTypes (Ajustes → Apps y dispositivos).",
 		"desc_zh": "创建/轮换 MCP 密钥并为 AI 助手设置 DocType 查看/编辑矩阵。",
 	},
+	{
+		"id": "settings.manage_google_sheets",
+		"group": "empleados",
+		"label_en": "Manage Google Sheets sync",
+		"label_es": "Administrar Google Sheets",
+		"label_zh": "管理 Google 表格同步",
+		"desc_en": "Connect a Google Sheet and publish products, customers and orders to it (Settings → Integrations).",
+		"desc_es": "Conectar un Google Sheet y publicar productos, clientes y pedidos (Ajustes → Integraciones).",
+		"desc_zh": "连接 Google 表格并发布商品、客户与订单（设置 → 集成）。",
+	},
 ]
 
 KNOWN_PERMISSION_IDS = {p["id"] for p in APP_PERMISSIONS}
@@ -635,6 +645,9 @@ PERMISSION_TO_ROLES = {
 	"settings.manage_groups": ["HR Manager"],
 	"settings.view_link_key": ["System Manager"],
 	"settings.manage_mcp": ["System Manager"],
+	# Checked by the API only: no desk role needed. Deliberately absent from _COARSE_FLAG
+	# (it exports customer data), so only admins and groups granted it explicitly pass.
+	"settings.manage_google_sheets": [],
 }
 
 PROTECTED_ROLES = {"All", "Guest", "Administrator"}

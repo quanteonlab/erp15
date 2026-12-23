@@ -5168,6 +5168,32 @@
       ]
     },
     {
+      "id": "save_pricing_rule_include_family_null",
+      "source": "regression",
+      "bug": "save_pricing_rule include_family null/\"null\" must default off, not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.save_pricing_rule",
+      "args": {
+        "data": {
+          "title": "Edge include family null",
+          "apply_on": "Transaction",
+          "price_or_product_discount": "Price",
+          "rate_or_discount": "Discount Percentage",
+          "discount_percentage": 10,
+          "include_family": null,
+          "applicable_items": []
+        }
+      },
+      "expect": "ok",
+      "cleanup": [
+        {
+          "doctype": "Pricing Rule",
+          "filters": {
+            "title": "Edge include family null"
+          }
+        }
+      ]
+    },
+    {
       "id": "save_pricing_rule_payment_methods_null",
       "source": "regression",
       "bug": "save_pricing_rule payment_methods null/\"null\" must default to Cash+Transfer+Card, not TypeError",
@@ -12002,6 +12028,99 @@
         }
       },
       "expect": "no_500"
+    },
+    {
+      "id": "gsheets_get_settings_ok",
+      "source": "regression",
+      "bug": "get_sheets_settings works on a site with no service account",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.get_sheets_settings",
+      "args": {},
+      "expect": "ok"
+    },
+    {
+      "id": "gsheets_save_null_ok",
+      "source": "regression",
+      "bug": "null enabled/tables leave the settings unchanged",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.save_sheets_settings",
+      "args": {
+        "enabled": null,
+        "tables": "null"
+      },
+      "expect": "ok"
+    },
+    {
+      "id": "gsheets_save_junk_tables",
+      "source": "regression",
+      "bug": "tables that is not JSON is a ValidationError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.save_sheets_settings",
+      "args": {
+        "tables": "{junk"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "gsheets_connect_null",
+      "source": "regression",
+      "bug": "null link is a controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.connect_sheet",
+      "args": {
+        "url": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "gsheets_connect_foreign_url",
+      "source": "regression",
+      "bug": "only docs.google.com spreadsheet links are accepted",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.connect_sheet",
+      "args": {
+        "url": "https://evil.example/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "gsheets_sync_null",
+      "source": "regression",
+      "bug": "null table is a controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.sync_table",
+      "args": {
+        "table": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "gsheets_sync_unknown",
+      "source": "regression",
+      "bug": "unknown table is a controlled error",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.google_sheets_api.sync_table",
+      "args": {
+        "table": "nope"
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "update_guest_preorder_items_null_source",
+      "source": "regression",
+      "bug": "Trazas source=null must not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_guest_preorder_items",
+      "args": {
+        "preorder_name": null,
+        "items": [],
+        "source": null
+      },
+      "expect": "fail"
+    },
+    {
+      "id": "update_guest_preorder_details_blank_source",
+      "source": "regression",
+      "bug": "Trazas source='' must not TypeError",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_guest_preorder_details",
+      "args": {
+        "preorder_name": "",
+        "data": {},
+        "source": ""
+      },
+      "expect": "fail"
     }
   ]
 }

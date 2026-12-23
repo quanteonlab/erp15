@@ -65,6 +65,9 @@ _SKIP_CATALOG_EXACT = {
 	"resolve_catalog_import_review",
 	"dismiss_catalog_import_review",
 	"dismiss_open_catalog_import_reviews",
+	# Would drop / write to the site's real Google Sheet.
+	"disconnect_sheet",
+	"sync_all_tables",
 }
 
 
@@ -97,6 +100,7 @@ def _is_controlled_fail(exc: BaseException) -> bool:
 		"TimestampMismatchError",
 		"UniqueValidationError",
 		"DataError",
+		"GoogleSheetsError",
 	}:
 		return True
 	if name == "TypeError":

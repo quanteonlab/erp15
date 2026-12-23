@@ -42,6 +42,10 @@
     {"id": "mixed_on_min2_applies_a_and_b", "rules": [{"rate_or_discount": "Rate", "rate": 80, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 2, 100]], "till": {"A": 20, "B": 40}},
     {"id": "mixed_on_one_each_meets_min2", "rules": [{"discount_percentage": 10, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 1, 100]], "till": {"A": 10, "B": 10}},
     {"id": "mixed_on_below_min", "rules": [{"discount_percentage": 10, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100]], "till": {}},
-    {"id": "mixed_3x2", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 2, 80]], "till": {"B": 80}}
+    {"id": "mixed_3x2", "rules": [{"price_or_product_discount": "Product", "same_item": 1, "min_qty": 3, "free_qty": 1, "mixed_qty": 1, "applicable_items": ["A", "B"]}], "cart": [["A", 1, 100], ["B", 2, 80]], "till": {"B": 80}},
+    {"id": "family_off_sibling_untouched", "rules": [{"discount_percentage": 10, "applicable_items": ["A"], "include_family": 0, "family_items": ["A", "A2"]}], "cart": [["A2", 1, 100]], "till": {}},
+    {"id": "family_on_sibling_gets_rule", "rules": [{"discount_percentage": 10, "applicable_items": ["A"], "include_family": 1, "family_items": ["A", "A2"]}], "cart": [["A2", 1, 100]], "till": {"A2": 10}},
+    {"id": "family_on_mixed_counts_siblings", "rules": [{"discount_percentage": 10, "min_qty": 2, "mixed_qty": 1, "applicable_items": ["A"], "include_family": 1, "family_items": ["A", "A2"]}], "cart": [["A", 1, 100], ["A2", 1, 100]], "till": {"A": 10, "A2": 10}},
+    {"id": "family_on_mixed_off_sibling_needs_own_min", "rules": [{"discount_percentage": 10, "min_qty": 2, "applicable_items": ["A"], "include_family": 1, "family_items": ["A", "A2"]}], "cart": [["A", 1, 100], ["A2", 1, 100]], "till": {}}
   ]
 }
