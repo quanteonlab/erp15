@@ -2499,12 +2499,29 @@ def _ops_pin_link_cipher():
 	return Fernet(base64.urlsafe_b64encode(key))
 
 
+def _acting_employee_ops_pin() -> str:
+	"""Saved ops PIN of the logged-in staff user; "" without one (admin PIN is only hashed)."""
+	from erpnext.erpnext_integrations.ecommerce_api.company_context import trusted_acting_header
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import _load_ops_pin_store
+
+	user = trusted_acting_header()
+	if not user:
+		return ""
+	employee = frappe.db.get_value("Employee", {"user_id": user, "status": "Active"}, "name")
+	entry = _load_ops_pin_store()["by_employee"].get(employee) if employee else None
+	return cstr(entry.get("pin")).strip() if isinstance(entry, dict) else ""
+
+
 @frappe.whitelist(allow_guest=True)
 def mint_ops_pin_link(pin=None):
-	"""Short-lived login token for an ops PIN the caller already knows."""
+	"""Short-lived login token for ``pin``, or for the logged-in user's own saved PIN."""
 	from erpnext.erpnext_integrations.ecommerce_api.employee_api import resolve_ops_pin
 
 	raw = cstr(pin).strip()
+	if not raw:
+		raw = _acting_employee_ops_pin()
+		if not raw:
+			return {"ok": False, "reason": "no_saved_pin"}
 	identity = resolve_ops_pin(raw) if raw else {}
 	if not identity.get("authorized"):
 		return {"ok": False, "reason": "bad_pin"}

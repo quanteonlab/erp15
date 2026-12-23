@@ -3845,6 +3845,8 @@ def suite_5_11_pos_session():
         for dirty in (None, "", "null", "undefined", 123, "not-a-token"):
             assert oka.redeem_ops_pin_link(token=dirty).get("ok") is False, dirty
             assert oka.mint_ops_pin_link(pin=dirty).get("ok") is False, dirty
+        # No PIN and no logged-in staff user → nothing to hand off.
+        assert oka.mint_ops_pin_link().get("reason") == "no_saved_pin"
         pin = str(frappe.conf.get("pos_manager_pin") or "")
         minted = oka.mint_ops_pin_link(pin=pin) if pin else {}
         if minted.get("ok"):
