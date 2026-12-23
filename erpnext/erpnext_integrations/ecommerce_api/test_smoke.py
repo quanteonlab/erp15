@@ -3838,6 +3838,23 @@ def suite_5_11_pos_session():
         assert expired.get("ok") and expired.get("valid") == 0, expired
         assert expired.get("reason") == "expired", expired
 
+    def check_ops_pin_link_mint_redeem():
+        """Phone hand-off QR: PIN stays encrypted; tampered/dirty tokens fail closed."""
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+        for dirty in (None, "", "null", "undefined", 123, "not-a-token"):
+            assert oka.redeem_ops_pin_link(token=dirty).get("ok") is False, dirty
+            assert oka.mint_ops_pin_link(pin=dirty).get("ok") is False, dirty
+        pin = str(frappe.conf.get("pos_manager_pin") or "")
+        minted = oka.mint_ops_pin_link(pin=pin) if pin else {}
+        if minted.get("ok"):
+            assert pin not in minted["token"], minted
+            got = oka.redeem_ops_pin_link(token=minted["token"])
+            assert got.get("ok") and got.get("pin") == pin, got
+        # Round-trip the cipher even when no PIN fixture is configured.
+        token = oka._ops_pin_link_cipher().encrypt(b"000000-nope").decode()
+        assert oka.redeem_ops_pin_link(token=token).get("reason") == "bad_pin"
+
     def check_pos_profiles():
         rows = cra.list_pos_profiles(minimal=1)
         assert rows is not None
@@ -4348,6 +4365,7 @@ def suite_5_11_pos_session():
             frappe.db.commit()
 
     _run("5.11.6c armado access link mint/verify", check_armado_access_link_mint_verify, "S2")
+    _run("5.11.6c1 ops PIN QR link mint/redeem", check_ops_pin_link_mint_redeem, "S2")
     _run("5.11.6d partial armado progress + boxes", check_partial_armado_progress, "S2")
     _run(
         "5.11.6d1 force Delivery keeps armado incompleto facet",

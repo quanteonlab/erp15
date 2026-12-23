@@ -12121,6 +12121,8 @@
         "source": ""
       },
       "expect": "fail"
-    }
+    },
+    {"id": "mint_ops_pin_link_null", "source": "regression", "bug": "QR login: null PIN must be a controlled refusal", "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.mint_ops_pin_link", "args": {"pin": null}, "expect": "ok"},
+    {"id": "redeem_ops_pin_link_garbage", "source": "regression", "bug": "QR login: tampered token must be a controlled refusal", "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.redeem_ops_pin_link", "args": {"token": "not-a-token"}, "expect": "ok"}
   ]
 }

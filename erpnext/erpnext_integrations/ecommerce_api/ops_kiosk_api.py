@@ -8,6 +8,7 @@ staff login session — same pattern as catalog.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -2485,6 +2486,51 @@ def mint_armado_access_link(preorder_name=None, ttl_seconds=None):
 def verify_armado_access_token(preorder_name=None, token=None):
 	"""Validate Pedidos→Armado deep-link token (controlled ok/valid dict — never TypeError)."""
 	return verify_armado_access_payload(preorder_name, token)
+
+
+# Phone hand-off QR: the link carries the PIN encrypted, and only for a few minutes.
+OPS_PIN_LINK_TTL_SECONDS = 600
+
+
+def _ops_pin_link_cipher():
+	from cryptography.fernet import Fernet
+
+	key = hashlib.sha256(f"ops-pin-link|{_armado_access_secret()}".encode("utf-8")).digest()
+	return Fernet(base64.urlsafe_b64encode(key))
+
+
+@frappe.whitelist(allow_guest=True)
+def mint_ops_pin_link(pin=None):
+	"""Short-lived login token for an ops PIN the caller already knows."""
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import resolve_ops_pin
+
+	raw = cstr(pin).strip()
+	identity = resolve_ops_pin(raw) if raw else {}
+	if not identity.get("authorized"):
+		return {"ok": False, "reason": "bad_pin"}
+	token = _ops_pin_link_cipher().encrypt(raw.encode("utf-8")).decode("ascii")
+	return {"ok": True, "token": token, "ttl_seconds": OPS_PIN_LINK_TTL_SECONDS}
+
+
+@frappe.whitelist(allow_guest=True)
+def redeem_ops_pin_link(token=None):
+	"""Exchange a QR token for the PIN + identity. Revoked PINs stop working."""
+	from cryptography.fernet import InvalidToken
+
+	from erpnext.erpnext_integrations.ecommerce_api.employee_api import resolve_ops_pin
+
+	try:
+		pin = (
+			_ops_pin_link_cipher()
+			.decrypt(cstr(token).strip().encode("ascii"), ttl=OPS_PIN_LINK_TTL_SECONDS)
+			.decode("utf-8")
+		)
+	except (InvalidToken, UnicodeError, ValueError):
+		return {"ok": False, "reason": "invalid_or_expired"}
+	identity = resolve_ops_pin(pin)
+	if not identity.get("authorized"):
+		return {"ok": False, "reason": "bad_pin"}
+	return {"ok": True, "pin": pin, "identity": identity}
 
 
 @frappe.whitelist(allow_guest=True)
