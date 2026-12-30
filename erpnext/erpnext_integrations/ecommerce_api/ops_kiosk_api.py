@@ -319,6 +319,10 @@ def _load_armado_progress(so_name: str) -> dict:
 	base["amended_after_pack"] = 1 if cint(data.get("amended_after_pack")) else 0
 	base["remito_desynced"] = 1 if cint(data.get("remito_desynced")) else 0
 	base["awaiting_rearm"] = 1 if cint(data.get("awaiting_rearm")) else 0
+	if data.get("manual_edit_at"):
+		base["manual_edit_at"] = cstr(data.get("manual_edit_at"))
+	if cint(data.get("keep_partial")):
+		base["keep_partial"] = 1
 	h = data.get("handoff") if isinstance(data.get("handoff"), dict) else None
 	if h:
 		base["handoff"] = h
@@ -742,131 +746,165 @@ def _freeze_requested_qty(entry: dict, seed_qty) -> None:
 	entry["requested_qty"] = flt(seed_qty)
 
 
-def _admin_revise_armado_max_qtys(so_name: str, max_by_key: dict) -> bool:
-	"""Pedidos admin: set armado denominator (max) after pack activity started.
-
-	Does not touch packed/SO qty. Marks ``admin_max_revised`` + awaiting_rearm so
-	the sheet shows Armado (cambios) until re-confirmed. Returns True if any max
-	actually changed.
-	"""
-	so_name = cstr(so_name or "").strip()
-	if not so_name or not isinstance(max_by_key, dict) or not max_by_key:
-		return False
-	frappe.flags.ignore_permissions = True
-	so = frappe.get_doc("Sales Order", so_name)
-	frappe.flags.ignore_permissions = False
-	rows = _so_armado_rows(so)
-	progress = _load_armado_progress(so_name)
-	if not _armado_has_activity(progress):
-		return False
-	lines = progress.setdefault("lines", {})
-	changed_any = False
-	for token, raw_max in max_by_key.items():
-		key = _resolve_progress_key(cstr(token), rows)
-		if not key:
-			# Allow item_code when unique.
-			matches = [r for r in rows if r.get("item_code") == cstr(token)]
-			if len(matches) == 1:
-				key = matches[0]["key"]
-			else:
-				continue
-		try:
-			new_max = flt(raw_max)
-		except (TypeError, ValueError):
-			continue
-		if new_max <= 0:
-			continue
-		entry = lines.get(key) if isinstance(lines.get(key), dict) else None
-		if entry is None:
-			row = next((r for r in rows if r["key"] == key), None)
-			entry = {
-				"item_code": (row or {}).get("item_code") or "",
-				"packed": 0,
-				"missing": 0,
+def _armado_snapshot(rows: list, lines: dict) -> list:
+	out = []
+	for row in rows:
+		entry = lines.get(row["key"]) if isinstance(lines.get(row["key"]), dict) else {}
+		req = entry.get("requested_qty")
+		out.append(
+			{
+				"key": row["key"],
+				"item_code": row["item_code"],
+				"qty": flt(row["qty"]),
+				"requested_qty": flt(req) if req is not None else flt(row["qty"]),
+				"idx": row["idx"],
 			}
-			lines[key] = entry
-		prev = entry.get("requested_qty")
-		if prev is not None and abs(flt(prev) - new_max) < 1e-9:
-			continue
-		entry["requested_qty"] = new_max
-		# Pedidos row must leave packed-green until armado re-confirms this line.
-		entry["max_revised"] = 1
-		changed_any = True
-	if not changed_any:
-		return False
-	# Keep snapshot qty (packed) but refresh requested_qty so public ordered_qty updates.
-	snap = progress.get("snapshot") if isinstance(progress.get("snapshot"), list) else []
-	if snap:
-		for s in snap:
-			if not isinstance(s, dict):
-				continue
-			sk = cstr(s.get("key") or s.get("name") or "")
-			entry = lines.get(sk) if isinstance(lines.get(sk), dict) else None
-			if entry is not None and entry.get("requested_qty") is not None:
-				s["requested_qty"] = flt(entry.get("requested_qty"))
-	else:
-		progress["snapshot"] = []
-		for row in rows:
-			entry = lines.get(row["key"]) if isinstance(lines.get(row["key"]), dict) else {}
-			req = entry.get("requested_qty")
-			progress["snapshot"].append(
-				{
-					"key": row["key"],
-					"item_code": row["item_code"],
-					"qty": flt(row["qty"]),
-					"requested_qty": flt(req) if req is not None else flt(row["qty"]),
-					"idx": row["idx"],
-				}
-			)
-	progress["lines"] = lines
-	progress["admin_max_revised"] = 1
-	progress["awaiting_rearm"] = 1
-	progress["last_saved_at"] = cstr(frappe.utils.now())
-	_save_armado_progress(so_name, progress)
-	# Force demote Preparado/Delivery → Orden (SO qty fingerprint may be unchanged).
-	try:
-		_force_reopen_for_armado_rework(so_name)
-	except Exception:
-		frappe.log_error(frappe.get_traceback(), f"armado max reopen {so_name}")
-		_set_awaiting_rearm(so_name, True)
-	return True
+		)
+	return out
 
 
-def _force_reopen_for_armado_rework(so_name: str) -> bool:
-	"""Demote Preparado/Delivery → Orden after admin max revise (skip fingerprint)."""
-	so_name = str(so_name or "").strip()
-	if not so_name or not frappe.db.exists("Sales Order", so_name):
-		return False
-	frappe.flags.ignore_permissions = True
-	so = frappe.get_doc("Sales Order", so_name)
-	frappe.flags.ignore_permissions = False
-	from erpnext.erpnext_integrations.ecommerce_api.api import (
-		_display_status,
-		_is_guest_preorder_sales_order,
-		set_guest_preorder_status,
+def _armado_is_finished(disp) -> bool:
+	"""Armado is behind this order: Preparado, Delivery or Completado."""
+	return cstr(disp or "").startswith(("Preparado", "Delivery", "En Delivery", "Completado"))
+
+
+def _line_resolved(state) -> bool:
+	return isinstance(state, dict) and bool(
+		state.get("packed") or state.get("missing") or cint(state.get("manual_settled"))
 	)
 
-	disp = _display_status(so)
-	if disp not in ("Preparado", "Delivery"):
-		_set_awaiting_rearm(so_name, True)
+
+def _sync_armado_after_manual_edit(so, before_qty: dict, max_by_code: dict | None = None) -> bool:
+	"""Fold a Pedidos item edit into armado progress. Never moves the pipeline.
+
+	``before_qty`` maps item_code → SO qty before the save; ``max_by_code`` holds the
+	explicit maxima the editor sent (SO qty is then the packed amount).
+
+	Only touched lines are re-evaluated. While armado is in progress a line counts as
+	packed once it reaches its max. After armado the edited value is final: the line
+	stays resolved, so the status label and the handoff gate do not change.
+	"""
+	from erpnext.erpnext_integrations.ecommerce_api.api import _display_status
+	from erpnext.erpnext_integrations.ecommerce_api.weight_policy import row_is_weight_sell
+
+	progress = _load_armado_progress(so.name)
+	if not _armado_has_activity(progress):
 		return False
-	if not _is_guest_preorder_sales_order(so):
-		try:
-			so.db_set("status", "To Deliver and Bill", update_modified=True)
-			frappe.db.commit()
-			_set_awaiting_rearm(so_name, True)
-			return True
-		except Exception:
-			frappe.log_error(frappe.get_traceback(), f"armado force reopen non-guest {so_name}")
-			return False
+	max_by_code = max_by_code if isinstance(max_by_code, dict) else {}
+	rows = _so_armado_rows(so)
+	so_rows = {cstr(r.name): r for r in (so.items or [])}
+	lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+	finished = _armado_is_finished(_display_status(so))
+	had_resolved = any(_line_resolved(v) for v in lines.values()) or bool(cint(progress.get("keep_partial")))
+	snap = progress.get("snapshot") if isinstance(progress.get("snapshot"), list) else []
+	snap_qty = {
+		cstr(x.get("key") or x.get("name") or ""): flt(x.get("qty"))
+		for x in snap
+		if isinstance(x, dict)
+	}
 	try:
-		set_guest_preorder_status(so_name, "Orden", source="armado", ensure_planner_remito=0)
-		frappe.db.commit()
-		_set_awaiting_rearm(so_name, True)
-		return True
+		identity = _ops_identity_from_acting_user() or {"kind": "admin"}
 	except Exception:
-		frappe.log_error(frappe.get_traceback(), f"armado force reopen {so_name}")
+		identity = {"kind": "admin"}
+	now = cstr(frappe.utils.now())
+	touched, touched_keys, restore_price = [], [], False
+	needs_review = False
+
+	for row in rows:
+		code, key, qty = row["item_code"], row["key"], flt(row["qty"])
+		so_row = so_rows.get(key)
+		entry = lines.get(key) if isinstance(lines.get(key), dict) else None
+		is_new = code not in before_qty
+		prev_qty = flt(before_qty.get(code))
+		# Drift left by edits saved before this sync existed.
+		drifted = bool(snap_qty) and (key not in snap_qty or abs(snap_qty[key] - prev_qty) > 0.0001)
+		prev_max = (entry or {}).get("requested_qty")
+		prev_max = flt(prev_max) if prev_max is not None else (qty if is_new else prev_qty)
+		explicit = code in max_by_code
+		new_max = flt(max_by_code[code]) if explicit else prev_max
+		if not explicit and not is_new and finished and abs(prev_max - prev_qty) < 1e-9:
+			# Callers without a max (CSV, MCP, suggestions) edit the ordered amount.
+			new_max = qty if qty > 0 else prev_max
+		qty_changed = is_new or drifted or abs(qty - prev_qty) > 1e-9
+		max_changed = abs(new_max - prev_max) > 1e-9
+		kg = flt(getattr(so_row, "total_weight", None) or 0)
+		if not (qty_changed or max_changed):
+			continue
+		if entry is None:
+			entry = _blank_progress_line(code)
+			lines[key] = entry
+		was_resolved = _line_resolved(entry)
+		entry["item_code"] = code
+		entry["requested_qty"] = new_max
+		entry["qty"] = qty
+		entry.pop("max_revised", None)
+		entry["manual_edit"] = 1
+		touched.append(code)
+		touched_keys.append(key)
+		if kg > 0:
+			entry["total_weight"] = kg
+
+		if entry.get("missing"):
+			if not qty_changed or qty <= 0:
+				continue
+			entry.update(missing=False, missing_reason="", missing_by="", missing_by_employee="", missing_at="")
+			if isinstance(entry.get("price_held"), dict):
+				if abs(flt(getattr(so_row, "rate", 0))) > 0.0001:
+					entry.pop("price_held", None)
+				else:
+					restore_price = True
+
+		if finished:
+			packed = qty > 0
+			entry["manual_settled"] = 1
+		elif explicit:
+			needs_kg = so_row is not None and row_is_weight_sell(so_row) and kg <= 0
+			packed = qty > 0 and qty + 1e-9 >= new_max and not needs_kg
+			# A manual edit alone must not start the Armado (parcial) facet.
+			packed = packed and had_resolved
+		else:
+			packed = False
+			needs_review = needs_review or was_resolved or is_new or qty_changed
+		if packed and not entry.get("packed"):
+			entry.update(
+				packed_by=_operator_label(identity),
+				packed_by_employee=identity.get("employee") or "",
+				packed_at=now,
+			)
+		elif not packed:
+			entry.update(packed_by="", packed_by_employee="", packed_at="")
+		entry["packed"] = bool(packed)
+
+	live_keys = {r["key"] for r in rows}
+	removed = [c for c in before_qty if c not in {r["item_code"] for r in rows}]
+	stale = [k for k in lines if k not in live_keys]
+	if not touched and not removed and not (snap_qty and set(snap_qty) != live_keys):
 		return False
+	for k in stale:
+		lines.pop(k, None)
+	if restore_price:
+		_sync_missing_line_prices(so, lines)
+	if needs_review:
+		progress["awaiting_rearm"] = 1
+	progress["lines"] = lines
+	progress["snapshot"] = _armado_snapshot(rows, lines)
+	progress.setdefault("events", []).append(
+		_progress_event(
+			identity,
+			via="pedidos_edit",
+			action="amend" if finished else "qty",
+			item_codes=(touched + removed)[:40],
+			line_keys=touched_keys[:40],
+			detail="pedidos",
+		)
+	)
+	# Unpacking the last line by hand keeps the Armado (parcial) step on screen.
+	if had_resolved and not finished:
+		progress["keep_partial"] = 1
+	progress["manual_edit_at"] = now
+	progress["last_saved_at"] = now
+	_save_armado_progress(so.name, progress)
+	return True
 
 
 def _merge_armado_progress(
@@ -1007,6 +1045,10 @@ def _merge_armado_progress(
 		after = _touch_qty(entry, row)
 		if before != after:
 			qty_diffs.append((row["item_code"], key, before, after))
+			entry.pop("manual_edit", None)
+			entry.pop("manual_settled", None)
+		elif entry.get("missing"):
+			entry.pop("manual_settled", None)
 		lines[key] = entry
 
 	# Qty/weight edits on an already packed line restamp the current operator.
@@ -1110,6 +1152,8 @@ def _merge_armado_progress(
 
 	progress["lines"] = lines
 	progress["events"] = events
+	if unpacked_codes or unmissing_codes or any(_line_resolved(v) for v in lines.values()):
+		progress.pop("keep_partial", None)
 	try:
 		_sync_missing_line_prices(so, lines)
 	except Exception:
@@ -1240,12 +1284,11 @@ def _armado_has_activity(progress: dict | None) -> bool:
 	return cint(((progress.get("boxes") or {}) if isinstance(progress.get("boxes"), dict) else {}).get("count")) > 0
 
 
-ARMADO_CHANGED_DISPLAY = "Armado (cambios)"
 ARMADO_PARTIAL_DISPLAY = "Armado (parcial)"
 
 
 def _set_awaiting_rearm(so_name: str, on: bool) -> None:
-	"""Remember a Preparado/Delivery demote until armado is confirmed again."""
+	"""Flag an in-progress sheet whose lines changed outside Armado, until confirmed."""
 	so_name = str(so_name or "").strip()
 	if not so_name:
 		return
@@ -1268,23 +1311,20 @@ def _set_awaiting_rearm(so_name: str, on: bool) -> None:
 
 
 def apply_armado_changed_display(row) -> dict | None:
-	"""Pipeline facets for mid-armado / stale pack (display only).
+	"""Pipeline facets for pack progress (display only).
 
-	- Armado (cambios): pack is stale until re-confirmed.
 	- Armado (parcial): Orden with saved pack progress, not yet confirm→Preparado
 	  (UI pipeline still shows Armado / yellow — see ``_pipeline_base_status``).
 	- Armado (Incompleto): Preparado without pack ready (force Preparado / skip Empaque).
 	- Delivery (armado incompleto): Delivery plan/pend without pack ready.
 
+	Item / quantity edits never move the order to another pipeline step.
 	Stored ERP status stays Orden / Preparado / Delivery. Completado is left alone.
 	"""
 	if not isinstance(row, dict):
 		return row
 	summary = row.get("progress_summary") if isinstance(row.get("progress_summary"), dict) else {}
 	progress = row.get("armado_progress") if isinstance(row.get("armado_progress"), dict) else {}
-	changed = cint(summary.get("changed")) or cint(progress.get("changed"))
-	awaiting = cint(summary.get("awaiting_rearm")) or cint(progress.get("awaiting_rearm"))
-	admin_max = cint(summary.get("admin_max_revised")) or cint(progress.get("admin_max_revised"))
 	bucket = cstr(summary.get("bucket") or progress.get("bucket") or "")
 	disp = cstr(row.get("display_status") or row.get("status") or "")
 	if disp.startswith("Completado"):
@@ -1297,21 +1337,18 @@ def apply_armado_changed_display(row) -> dict | None:
 		# Facet applied on Orden pack progress — keep Orden for overlay rules below
 		# so we do not rewrite parcial → Armado (Incompleto).
 		base = "Orden"
-	elif disp == ARMADO_CHANGED_DISPLAY:
-		# Demoted rework sits on Orden; otherwise treat as Preparado facet.
-		base = "Orden" if awaiting else "Preparado"
 	elif disp.startswith("Armado ("):
 		base = "Orden" if "parcial" in disp.lower() else "Preparado"
 	else:
 		base = disp
 	if base in ("Consulta", "Archivado", "Cancelled", "Closed", "Completado"):
 		return row
-	# Fingerprint differs, admin raised max, or demoted to Orden and not re-confirmed.
-	if changed or admin_max or (awaiting and base == "Orden"):
-		row["display_status"] = ARMADO_CHANGED_DISPLAY
-		return row
 	# Mid-armado Guardar: some/all lines packed or missing, still on Orden.
-	if base == "Orden" and bucket in ("partial", "ready"):
+	if base == "Orden" and (
+		bucket in ("partial", "ready")
+		or cint(summary.get("keep_partial"))
+		or cint(progress.get("keep_partial"))
+	):
 		row["display_status"] = ARMADO_PARTIAL_DISPLAY
 		return row
 	# Pipeline past Orden without every line packed/faltante — same truth as Entregas.
@@ -1357,114 +1394,23 @@ def _armado_changed_since_save(item_rows: list, progress: dict | None) -> bool:
 	return False
 
 
-def _reopen_changed_preparado(so_name: str, item_rows: list | None = None, progress: dict | None = None) -> bool:
-	"""If admin edited a Preparado sheet after armado, demote back to Orden so packers can rework it.
-
-	Returns True when a demotion ran. Safe no-op when not changed / not Preparado / non-guest.
-	"""
-	so_name = str(so_name or "").strip()
-	if not so_name or not frappe.db.exists("Sales Order", so_name):
-		return False
-	frappe.flags.ignore_permissions = True
-	so = frappe.get_doc("Sales Order", so_name)
-	rows = item_rows if item_rows is not None else list(so.items or [])
-	prog = progress if progress is not None else _load_armado_progress(so_name)
-	if not _armado_changed_since_save(rows, prog):
-		return False
-	from erpnext.erpnext_integrations.ecommerce_api.api import (
-		_display_status,
-		_is_guest_preorder_sales_order,
-		set_guest_preorder_status,
-	)
-
-	disp = _display_status(so)
-	# Delivery is already on a route, but the pack is stale — bring it back to Orden
-	# so the order shows up under Armado → Changes.
-	if disp not in ("Preparado", "Delivery"):
-		return False
-	if not _is_guest_preorder_sales_order(so):
-		# Non-guest: soft demote via ERP status marker used for Orden.
-		try:
-			so.db_set("status", "To Deliver and Bill", update_modified=True)
-			frappe.db.commit()
-			_set_awaiting_rearm(so_name, True)
-			return True
-		except Exception:
-			frappe.log_error(frappe.get_traceback(), f"armado reopen non-guest {so_name}")
-			return False
-	try:
-		set_guest_preorder_status(
-			so_name, "Orden", source="armado", ensure_planner_remito=0
-		)
-		frappe.db.commit()
-		_set_awaiting_rearm(so_name, True)
-		return True
-	except Exception:
-		frappe.log_error(frappe.get_traceback(), f"armado reopen {so_name}")
-		return False
-
-
-def _demote_to_orden_for_armado(so) -> bool:
-	"""Soft-demote Preparado / Delivery → Orden so Armado can Guardar after a rework.
-
-	Returns True when the SO is Orden afterward.
-	"""
-	from erpnext.erpnext_integrations.ecommerce_api.api import (
-		_display_status,
-		_is_guest_preorder_sales_order,
-		set_guest_preorder_status,
-	)
-
-	disp = _display_status(so)
-	base = "Completado" if str(disp).startswith("Completado") else disp
-	if base == "Orden":
-		return True
-	if base not in ("Preparado", "Delivery"):
-		return False
-	try:
-		if _is_guest_preorder_sales_order(so):
-			set_guest_preorder_status(
-				so.name, "Orden", source="armado", ensure_planner_remito=0
-			)
-		else:
-			so.db_set("status", "To Deliver and Bill", update_modified=True)
-		frappe.db.commit()
-		_set_awaiting_rearm(so.name, True)
-		so.reload()
-		disp = _display_status(so)
-		base = "Completado" if str(disp).startswith("Completado") else disp
-		return base == "Orden"
-	except Exception:
-		frappe.log_error(frappe.get_traceback(), f"armado demote {so.name}")
-		return False
-
-
 def _require_armado_writable(so) -> str:
-	"""Ensure SO can accept Armado qty/weight writes.
+	"""Ensure SO can accept Armado qty/weight writes. Never moves the pipeline.
 
 	Consulta (draft) stays editable so packers can weigh before promoting to Orden.
-	Preparado / Delivery are demoted to Orden on write (re-pack after pipeline move).
-	Completado / Archivado stay blocked. Confirm→Preparado still requires Orden.
+	Preparado / Delivery accept corrections in place and keep their step.
+	Completado / Archivado stay blocked in the kiosk.
 
-	Returns display status after any reopen. Throws if still not writable.
+	Returns the stored pipeline step. Throws if not writable.
 	"""
-	from erpnext.erpnext_integrations.ecommerce_api.api import _display_status
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_display_status,
+		_pipeline_base_status,
+	)
 
-	disp = _display_status(so)
-	base = "Completado" if str(disp).startswith("Completado") else disp
-	if base in ("Orden", "Consulta"):
-		return disp
-	if base in ("Preparado", "Delivery"):
-		# Prefer the existing "changed Preparado" path first, then force demote.
-		if base == "Preparado":
-			_reopen_changed_preparado(so.name)
-			so.reload()
-			disp = _display_status(so)
-			base = "Completado" if str(disp).startswith("Completado") else disp
-			if base == "Orden":
-				return disp
-		if _demote_to_orden_for_armado(so):
-			return _display_status(so)
+	base = _pipeline_base_status(_display_status(so))
+	if base in ("Orden", "Consulta", "Preparado", "Delivery"):
+		return base
 	frappe.throw(
 		_("Only Orden/Consulta-stage orders can be updated in armado (current: {0})").format(
 			base
@@ -1478,6 +1424,7 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 		lines = {}
 	packed = 0
 	missing = 0
+	settled = 0
 	qty_total = 0.0
 	for i, row in enumerate(item_rows or []):
 		qty_total += flt(row.get("qty") if isinstance(row, dict) else getattr(row, "qty", 0))
@@ -1498,8 +1445,10 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 			packed += 1
 		elif isinstance(state, dict) and state.get("missing"):
 			missing += 1
+		elif isinstance(state, dict) and cint(state.get("manual_settled")):
+			settled += 1
 	item_count = len(item_rows or [])
-	resolved = packed + missing
+	resolved = packed + missing + settled
 	pending = max(0, item_count - resolved)
 	if item_count <= 0 or resolved <= 0:
 		bucket = "none"
@@ -1553,6 +1502,7 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 		"qty_total": qty_total,
 		"box_count": box_count,
 		"bucket": bucket,
+		"keep_partial": 1 if isinstance(progress, dict) and cint(progress.get("keep_partial")) else 0,
 		"changed": 1 if fp_changed or admin_max else 0,
 		"admin_max_revised": admin_max,
 		"awaiting_rearm": 1 if isinstance(progress, dict) and cint(progress.get("awaiting_rearm")) else 0,
@@ -1574,12 +1524,17 @@ def _summarize_progress(item_rows: list, progress: dict | None) -> dict:
 	}
 
 
-def _attach_armado_progress_summaries(orders: list, *, reopen_changed_completed: bool = False) -> None:
-	"""Stamp ``progress_summary`` on order rows (Pedidos list / Armado cola).
+def _clear_rework_flags(summary: dict, disp) -> dict:
+	"""Orders past armado are never sent back for rework by an item edit."""
+	if _armado_is_finished(disp):
+		summary["changed"] = 0
+		summary["admin_max_revised"] = 0
+		summary["awaiting_rearm"] = 0
+	return summary
 
-	When ``reopen_changed_completed`` is True (Armado cola only), admin-edited
-	Completados demote back to Orden.
-	"""
+
+def _attach_armado_progress_summaries(orders: list) -> None:
+	"""Stamp ``progress_summary`` on order rows (Pedidos list / Armado cola). Read-only."""
 	names = [o.get("name") for o in orders if o.get("name")]
 	if not names:
 		return
@@ -1611,15 +1566,9 @@ def _attach_armado_progress_summaries(orders: list, *, reopen_changed_completed:
 	for order in orders:
 		rows = by_parent.get(order.get("name")) or []
 		progress = prog_by_scope.get(_armado_progress_scope(order.get("name"))) or {}
-		if reopen_changed_completed and cint(order.get("completed")) and _armado_changed_since_save(
-			rows, progress
-		):
-			if _reopen_changed_preparado(order.get("name"), item_rows=rows, progress=progress):
-				order["completed"] = 0
-				order["status"] = "To Deliver and Bill"
-				order["display_status"] = "Orden"
-				progress = _load_armado_progress(order.get("name")) or progress
-		summary = _summarize_progress(rows, progress)
+		summary = _clear_rework_flags(
+			_summarize_progress(rows, progress), order.get("display_status") or order.get("status")
+		)
 		order["items_count"] = summary["item_count"]
 		order["qty_total"] = summary["qty_total"]
 		order["progress_summary"] = summary
@@ -1638,8 +1587,8 @@ def _attach_armado_progress_summaries(orders: list, *, reopen_changed_completed:
 
 
 def _attach_armado_list_progress(orders: list) -> None:
-	"""Armado cola: summaries + reopen Completados that admin changed."""
-	_attach_armado_progress_summaries(orders, reopen_changed_completed=True)
+	"""Armado cola: pack summaries."""
+	_attach_armado_progress_summaries(orders)
 
 
 def _stamp_armado_sheet(detail: dict, so) -> dict:
@@ -1668,15 +1617,11 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 			it["line_key"] = f"{code or 'line'}#{i + 1}"
 	progress = _load_armado_progress(so.name)
 	item_rows = list(so.items or [])
-	changed = _armado_changed_since_save(item_rows, progress)
-	# Admin edited a completed pack → reopen so the sheet is writable again.
-	if changed and _display_status(so) == "Preparado":
-		if _reopen_changed_preparado(so.name, item_rows=item_rows, progress=progress):
-			so.reload()
-			progress = _load_armado_progress(so.name)
-			item_rows = list(so.items or [])
-			changed = _armado_changed_since_save(item_rows, progress)
-	summary = _summarize_progress(item_rows, progress)
+	disp = _display_status(so)
+	summary = _clear_rework_flags(_summarize_progress(item_rows, progress), disp)
+	changed = bool(cint(summary.get("changed")))
+	if _armado_is_finished(disp):
+		progress["awaiting_rearm"] = 0
 	detail["armado_progress"] = progress
 	detail["progress_summary"] = summary
 	detail["armado_changed"] = 1 if changed else 0
@@ -1696,7 +1641,6 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 			it["suggested"] = 1
 		else:
 			it["suggested"] = 0
-	disp = _display_status(so)
 	detail["display_status"] = disp
 	h = _handoff_public(progress)
 	if h:
@@ -1712,12 +1656,12 @@ def _stamp_armado_sheet(detail: dict, so) -> dict:
 			detail["delivery_at"] = pod.get("captured_at")
 	apply_armado_changed_display(detail)
 	# Writable gate uses stored pipeline step (not Armado facets).
-	# Orden + Consulta writable (weigh before promote). Preparado / Delivery stay
-	# editable so Guardar works when ops moves Delivery → Armado (write path demotes
-	# back to Orden). Completado / Archivado stay read-only. Trip in-route locks
-	# packers (admin override).
-	base = "Completado" if str(disp).startswith("Completado") else disp
-	writable = base in ("Orden", "Consulta", "Preparado", "Delivery") or changed
+	# Orden + Consulta writable (weigh before promote). Preparado / Delivery accept
+	# corrections in place. Completado / Archivado stay read-only. Trip in-route
+	# locks packers (admin override).
+	from erpnext.erpnext_integrations.ecommerce_api.api import _pipeline_base_status
+
+	writable = _pipeline_base_status(disp) in ("Orden", "Consulta", "Preparado", "Delivery")
 	if detail["armado_write_locked"]:
 		# Sheet still viewable; writes gated in update path via admin PIN.
 		pass
@@ -1739,7 +1683,7 @@ def _armado_gate_ready(so_name: str) -> dict:
 	pending = []
 	for row in rows:
 		state = lines.get(row["key"]) if isinstance(lines.get(row["key"]), dict) else {}
-		if not (state.get("packed") or state.get("missing")):
+		if not _line_resolved(state):
 			pending.append(row["item_code"] or row["key"])
 	if pending:
 		frappe.throw(
@@ -1752,11 +1696,7 @@ def _armado_gate_ready(so_name: str) -> dict:
 
 
 def _armado_line_changed(row: dict, progress: dict, state: dict | None = None) -> bool:
-	"""True when Pedidos changed this line after pack (needs yellow, not packed-green).
-
-	Covers SO fingerprint drift **and** admin max revise (``requested_qty`` /
-	``max_revised``) where packed SO qty stays the same.
-	"""
+	"""True when packed qty differs from the max (needs yellow, not packed-green)."""
 	if not _armado_has_activity(progress):
 		return False
 	entry = state if isinstance(state, dict) else None
@@ -1764,8 +1704,6 @@ def _armado_line_changed(row: dict, progress: dict, state: dict | None = None) -
 		lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
 		key = str(row.get("key") or "")
 		entry = lines.get(key) if key and isinstance(lines.get(key), dict) else None
-	if isinstance(entry, dict) and cint(entry.get("max_revised")):
-		return True
 	if isinstance(entry, dict) and entry.get("requested_qty") is not None:
 		req = flt(entry.get("requested_qty"))
 		packed = entry.get("qty")
@@ -1947,9 +1885,11 @@ def _armado_progress_public(so_name: str) -> dict | None:
 	)
 	from erpnext.erpnext_integrations.ecommerce_api.api import _display_status
 
+	disp = _display_status(so)
+	_clear_rework_flags(summary, disp)
 	return {
 		"sales_order": so_name,
-		"display_status": _display_status(so),
+		"display_status": disp,
 		"box_count": summary["box_count"],
 		"packed": summary["packed"],
 		"missing": summary["missing"],
@@ -1957,6 +1897,7 @@ def _armado_progress_public(so_name: str) -> dict | None:
 		"item_count": summary["item_count"],
 		"bucket": summary["bucket"],
 		"complete": 1 if summary["bucket"] == "ready" else 0,
+		"keep_partial": summary.get("keep_partial") or 0,
 		"changed": summary.get("changed") or 0,
 		"admin_max_revised": summary.get("admin_max_revised") or 0,
 		"awaiting_rearm": summary.get("awaiting_rearm") or 0,
@@ -2098,7 +2039,7 @@ def _append_changed_since_armado(out: list, *, due, tag_field) -> None:
 			so.docstatus, so.status, so.grand_total, so.advance_paid
 		)
 		base = "Completado" if str(disp).startswith("Completado") else disp
-		if base in ("Consulta", "Archivado"):
+		if base in ("Consulta", "Archivado") or _armado_is_finished(base):
 			continue
 		progress = _load_armado_progress(so_name)
 		items = frappe.get_all(
@@ -3028,8 +2969,8 @@ def update_armado_items(
 	"""Update qty/weight and per-line pack/faltante progress. Does not promote pipeline.
 
 	``packed`` / ``missing`` maps merge by line key (or unique item code). Unknown keys
-	are ignored. A non-map payload is a controlled error. Unchanged Preparado orders
-	reject; admin-changed Preparado sheets reopen to Orden first.
+	are ignored. A non-map payload is a controlled error. Preparado / Delivery sheets
+	are corrected in place and keep their pipeline step.
 	"""
 	identity = _require_ops_operator(pin)
 	packed_map = _coerce_progress_map(packed, "packed")
@@ -3060,7 +3001,6 @@ def update_armado_items(
 		items = None
 
 	from erpnext.erpnext_integrations.ecommerce_api.api import (
-		_display_status,
 		_is_guest_preorder_sales_order,
 		update_guest_preorder_items,
 	)
@@ -3070,10 +3010,7 @@ def update_armado_items(
 		"Sales Order", preorder_name
 	)
 	_require_armado_not_in_route(preorder_name, identity)
-	disp_before = _display_status(so)
-	base_before = "Completado" if str(disp_before).startswith("Completado") else disp_before
-	amend = base_before in ("Preparado", "Delivery")
-	_require_armado_writable(so)
+	amend = _require_armado_writable(so) in ("Preparado", "Delivery")
 
 	# Capture ordered qtys before SO lines are overwritten with packed qty.
 	requested_seed = {r["key"]: flt(r["qty"]) for r in _so_armado_rows(so)}
@@ -3126,12 +3063,54 @@ def update_armado_items(
 	return out
 
 
+def _confirm_payload_differs(so, items, packed, missing, box_count) -> bool:
+	"""False for a replayed confirm (offline retry), so it stays a no-op."""
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_collapse_preorder_lines_by_item_code,
+	)
+
+	progress = _load_armado_progress(so.name)
+	lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+	rows = _so_armado_rows(so)
+	boxes = _parse_box_count(box_count)
+	if boxes is not None and boxes != cint((progress.get("boxes") or {}).get("count")):
+		return True
+	for raw, field in ((packed, "packed"), (missing, "missing")):
+		for token, value in (_coerce_progress_map(raw, field) or {}).items():
+			key = _resolve_progress_key(cstr(token), rows)
+			if not key:
+				continue
+			state = lines.get(key) if isinstance(lines.get(key), dict) else {}
+			if bool(_flag_from_value(value)) != bool(state.get(field)):
+				return True
+	if isinstance(items, str):
+		try:
+			items = json.loads(items)
+		except Exception:
+			return not _blankish(items)
+	if not isinstance(items, list) or not items:
+		return False
+	current = {cstr(r.item_code): r for r in (so.items or [])}
+	incoming = _collapse_preorder_lines_by_item_code(items)
+	if len(incoming) != len(current):
+		return True
+	for it in incoming:
+		row = current.get(it["item_code"])
+		if row is None or abs(flt(it.get("qty")) - flt(row.qty)) > 0.0001:
+			return True
+		kg = flt(it.get("total_weight"))
+		if kg > 0 and abs(kg - flt(getattr(row, "total_weight", None))) > 0.0005:
+			return True
+	return False
+
+
 @frappe.whitelist(allow_guest=True)
 def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missing=None, box_count=None):
 	"""Save armado quantities (optional) and move pipeline Orden → Preparado (armado).
 
 	Every current line must be packed or marked missing, and ``box_count`` must be
-	1–99 (already saved, or sent on this call). Rejects non-Orden stages.
+	1–99 (already saved, or sent on this call). On Preparado / Delivery the sheet is
+	saved and the order keeps its step. Other stages are rejected.
 
 	Planner remito/geocode is enqueued (not inline) so the kiosk confirm button
 	returns quickly — same pattern as create_guest_preorder → Orden.
@@ -3165,20 +3144,42 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 
 	_require_armado_not_in_route(preorder_name, identity)
 
-	# Admin edited after pack → reopen so confirm can run again.
-	_reopen_changed_preparado(so.name)
-	so.reload()
+	from erpnext.erpnext_integrations.ecommerce_api.api import _pipeline_base_status
 
-	current = _display_status(so)
-	base = "Completado" if str(current).startswith("Completado") else current
-	if base == "Preparado":
-		# Idempotent: already armado and unchanged — drop the rework facet.
+	base = _pipeline_base_status(_display_status(so))
+	has_sheet = items not in (None, "", "null")
+	has_payload = has_sheet or packed not in (None, "") or missing not in (None, "") or box_count not in (None, "")
+	if base in ("Preparado", "Delivery"):
+		# Corrections after armado: save in place, keep the pipeline step.
+		kept = 0
+		if has_payload and _confirm_payload_differs(so, items, packed, missing, box_count):
+			update_armado_items(
+				preorder_name=preorder_name,
+				items=items,
+				pin=pin,
+				packed=packed,
+				missing=missing,
+				box_count=box_count,
+			)
+			progress = _armado_gate_ready(preorder_name)
+			progress.setdefault("events", []).append(
+				_progress_event(
+					identity,
+					via="armado_confirm",
+					action="confirm",
+					item_codes=[],
+					detail=str(cint((progress.get("boxes") or {}).get("count"))),
+				)
+			)
+			_save_armado_progress(preorder_name, progress)
+			kept = 1
 		_set_awaiting_rearm(preorder_name, False)
 		out = get_armado_order(preorder_name)
 		order = out.get("order") if isinstance(out, dict) else None
 		return {
 			"ok": True,
 			"already_confirmed": 1,
+			"kept_status": base if kept else None,
 			"order": order,
 			"operator": {
 				"kind": identity.get("kind"),
@@ -3191,9 +3192,8 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 			_("Only Orden-stage orders can be confirmed in armado (current: {0})").format(base)
 		)
 
-	# Persist qty / pack / faltante / boxes before the gate. Already-Preparado returned above.
-	has_sheet = items not in (None, "", "null")
-	if has_sheet or packed not in (None, "") or missing not in (None, "") or box_count not in (None, ""):
+	# Persist qty / pack / faltante / boxes before the gate.
+	if has_payload:
 		update_armado_items(
 			preorder_name=preorder_name,
 			items=items,

@@ -12123,6 +12123,8 @@
       "expect": "fail"
     },
     {"id": "mint_ops_pin_link_null", "source": "regression", "bug": "QR login: null PIN must be a controlled refusal", "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.mint_ops_pin_link", "args": {"pin": null}, "expect": "ok"},
+    {"id": "update_guest_preorder_items_keep_pipeline_dirty_max", "source": "regression", "bug": "Item edits keep the pipeline step; non-numeric max on new lines stays controlled", "method": "erpnext.erpnext_integrations.ecommerce_api.api.update_guest_preorder_items", "args": {"preorder_name": "NO-SUCH-SO", "items": [{"item_code": "X", "qty": "6", "requested_qty": [], "max_qty": {}}], "source": "pedidos"}, "expect": "fail"},
+    {"id": "confirm_armado_keep_status_dirty", "source": "regression", "bug": "confirm_armado in-place path: unknown order with sheet payload stays controlled", "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.confirm_armado", "args": {"preorder_name": "NO-SUCH-SO", "items": "[{\"item_code\": null}]", "packed": {"x": 1}, "box_count": "2"}, "expect": "fail"},
     {"id": "mint_ops_pin_link_empty_saved_pin", "source": "regression", "bug": "QR login: empty PIN uses the logged-in user's saved PIN or refuses", "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.mint_ops_pin_link", "args": {"pin": ""}, "expect": "ok"},
     {"id": "redeem_ops_pin_link_garbage", "source": "regression", "bug": "QR login: tampered token must be a controlled refusal", "method": "erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api.redeem_ops_pin_link", "args": {"token": "not-a-token"}, "expect": "ok"}
   ]

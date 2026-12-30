@@ -4038,7 +4038,7 @@ def suite_5_11_pos_session():
                 assert abs(
                     flt(so_miss.net_total) - flt(so_miss.items[0].net_amount or so_miss.items[0].amount)
                 ) < 0.05, (so_miss.net_total, so_miss.items[0].amount, missed.amount)
-            # After pack activity exists: admin-changed Preparado must reopen to Orden.
+            # Lines changed after armado must not move Preparado back to Orden.
             api.set_guest_preorder_status(so_name, "Preparado", source="armado")
             progress = oka._load_armado_progress(so_name)
             progress["snapshot"] = [{"item_code": "OLD-SKU", "qty": 1, "name": "old-line"}]
@@ -4049,17 +4049,16 @@ def suite_5_11_pos_session():
             so_doc = frappe.get_doc("Sales Order", so_name)
             item_rows = list(so_doc.items or [])
             assert oka._armado_changed_since_save(item_rows, progress), "expected changed fingerprint"
-            assert oka._reopen_changed_preparado(so_name, item_rows=item_rows, progress=progress), (
-                "expected Preparado→Orden reopen when lines changed after armado"
-            )
+            oka.get_armado_order(so_name)
+            oka.list_armado_orders(include_completed=1, limit=80)
             so_doc.reload()
-            assert _display_status(so_doc) == "Orden", _display_status(so_doc)
+            assert _display_status(so_doc) == "Preparado", _display_status(so_doc)
             detail_changed = api.get_guest_preorder(so_name)
-            assert detail_changed.get("display_status") == "Armado (cambios)", (
+            assert detail_changed.get("display_status") == "Preparado", (
                 detail_changed.get("display_status"),
                 (detail_changed.get("armado_progress") or {}).get("changed"),
             )
-            # Delivery → Armado: sheet writable; Guardar demotes to Orden and persists qty.
+            # Delivery: sheet writable; Guardar persists qty and keeps Delivery.
             api.set_guest_preorder_status(
                 so_name, "Delivery", source="armado", allow_no_mat=1
             )
@@ -4085,13 +4084,12 @@ def suite_5_11_pos_session():
                 missing=missing,
             )
             so_after = frappe.get_doc("Sales Order", so_name)
-            assert _display_status(so_after) == "Orden", (
-                f"expected Orden after armado save from Delivery, got {_display_status(so_after)}"
+            assert _display_status(so_after) == "Delivery", (
+                f"expected Delivery after armado save, got {_display_status(so_after)}"
             )
             detail_rework = api.get_guest_preorder(so_name)
-            assert detail_rework.get("display_status") == "Armado (cambios)", (
-                "pipeline should stay Armado (cambios) until the rework is confirmed, got "
-                f"{detail_rework.get('display_status')}"
+            assert _pipeline_base_status(detail_rework.get("display_status")) == "Delivery", (
+                f"pipeline should stay Delivery, got {detail_rework.get('display_status')}"
             )
             assert flt(so_after.items[0].qty) == 2, (
                 f"expected qty 2 after Delivery→Armado save, got {so_after.items[0].qty}"
@@ -4099,7 +4097,7 @@ def suite_5_11_pos_session():
             tw = flt(getattr(so_after.items[0], "total_weight", 0) or 0)
             assert abs(tw - 1.25) < 0.001, f"expected total_weight 1.25, got {tw}"
             assert not cint((upd_d.get("order") or {}).get("armado_readonly")), (
-                f"expected writable after demote, got {(upd_d.get('order') or {}).get('armado_readonly')}"
+                f"expected writable after save, got {(upd_d.get('order') or {}).get('armado_readonly')}"
             )
             assert cint((upd_d.get("order") or {}).get("armado_amended_after_pack")), (
                 "expected amended_after_pack after Delivery→Armado save"
@@ -4138,7 +4136,7 @@ def suite_5_11_pos_session():
                 if row["item_code"] == code0:
                     row["requested_qty"] = 9
             detail_max = api.update_guest_preorder_items(so_name, admin_items)
-            assert detail_max.get("display_status") == "Armado (cambios)", detail_max.get(
+            assert _pipeline_base_status(detail_max.get("display_status")) == "Delivery", detail_max.get(
                 "display_status"
             )
             so_after_max = frappe.get_doc("Sales Order", so_name)
@@ -4166,7 +4164,10 @@ def suite_5_11_pos_session():
                 }
                 for r in so_after_max.items
             ]
-            api.update_guest_preorder_items(so_name, packed_items)
+            detail_packed = api.update_guest_preorder_items(so_name, packed_items)
+            assert _pipeline_base_status(detail_packed.get("display_status")) == "Delivery"
+            shown = {l["line_key"]: l for l in detail_packed["armado_progress"]["lines"]}
+            assert abs(flt(shown[line0.name]["qty"]) - new_packed) < 0.001, shown[line0.name]
             so_packed_edit = frappe.get_doc("Sales Order", so_name)
             assert abs(flt(so_packed_edit.items[0].qty) - new_packed) < 0.001, (
                 f"packed qty must become {new_packed}, got {so_packed_edit.items[0].qty}"
@@ -4241,6 +4242,13 @@ def suite_5_11_pos_session():
                 assert False, "box_count 0 must fail"
             except frappe.ValidationError:
                 pass
+            kept = oka.confirm_armado(
+                preorder_name=so_name, items=payload_items, packed=packed, missing=missing, box_count=3
+            )
+            assert kept.get("ok") and kept.get("kept_status") == "Delivery", kept.get("kept_status")
+            assert frappe.db.get_value("Sales Order", so_name, "status") == "Delivery"
+            assert oka._armado_progress_public(so_name)["box_count"] == 3
+            api.set_guest_preorder_status(so_name, "Orden", source="armado")
             confirmed = oka.confirm_armado(
                 preorder_name=so_name,
                 items=payload_items,
@@ -4285,6 +4293,81 @@ def suite_5_11_pos_session():
             assert (chk_flt.get("doc") or {}).get("fletero") == "ZZSMOKEFLT99", (
                 chk_flt.get("doc") or {}
             ).get("fletero")
+        finally:
+            if so_name and frappe.db.exists("Sales Order", so_name):
+                doc = frappe.get_doc("Sales Order", so_name)
+                if cint(doc.docstatus) == 1:
+                    doc.flags.ignore_permissions = True
+                    doc.cancel()
+                frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            scope = f"ops.armado.progress::{so_name}" if so_name else ""
+            if scope and frappe.db.exists("Table Extra Schema", scope):
+                frappe.delete_doc("Table Extra Schema", scope, ignore_permissions=True, force=True)
+            frappe.db.commit()
+
+    def check_item_edits_keep_pipeline():
+        """Packed / max edits and added products never move the pipeline, at any stage."""
+        from erpnext.erpnext_integrations.ecommerce_api import api
+        from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+        frappe.set_user("Administrator")
+        stock = frappe.get_all(
+            "Item",
+            filters={"disabled": 0, "is_stock_item": 1, "has_variants": 0, "stock_uom": "Nos"},
+            pluck="name",
+            limit=3,
+        )
+        assert len(stock) >= 3, "need three unit items"
+        a, b, c = stock
+        so_name = None
+
+        def line(code, qty, mx):
+            return {"item_code": code, "qty": qty, "requested_qty": mx, "rate": 10}
+
+        def edit(items):
+            stored = frappe.db.get_value("Sales Order", so_name, "status")
+            shown = api.get_guest_preorder(so_name).get("display_status")
+            out = api.update_guest_preorder_items(so_name, items)
+            assert frappe.db.get_value("Sales Order", so_name, "status") == stored, (stored, out.get("status"))
+            assert out.get("display_status") == shown, (shown, out.get("display_status"))
+            return {l["item_code"]: l for l in out["armado_progress"]["lines"]}
+
+        try:
+            out = api.create_guest_preorder(
+                items=[{"item_code": x, "qty": 2, "rate": 10} for x in (a, b)],
+                guest_name="Smoke Edits Keep Pipeline",
+                guest_notes="edits keep pipeline",
+            )
+            so_name = out.get("preorder_name") or out.get("name")
+            api.set_guest_preorder_status(so_name, "Orden")
+            oka.update_armado_items(
+                preorder_name=so_name,
+                items=[{"item_code": x, "qty": 2, "rate": 10} for x in (a, b)],
+                packed={a: True},
+            )
+            # In progress: reaching the max packs the line, falling short does not.
+            # Unpacking the only resolved line keeps the Armado (parcial) step.
+            got = edit([line(a, 1, 2), line(b, 2, 2)])
+            assert not got[a]["packed"], got[a]
+            got = edit([line(a, 2, 2), line(b, 2, 2)])
+            assert got[a]["packed"], got[a]
+            got = edit([line(a, 2, 2), line(b, 1, 2)])
+            assert not got[b]["packed"] and flt(got[b]["qty"]) == 1, got[b]
+            got = edit([line(a, 2, 2), line(b, 2, 2)])
+            assert got[b]["packed"], got[b]
+            oka.confirm_armado(preorder_name=so_name, packed={a: True, b: True}, box_count=1)
+            for stage in ("Preparado", "Delivery", "Completado"):
+                api.set_guest_preorder_status(so_name, stage, allow_no_mat=1)
+                got = edit([line(a, 2, 2), line(b, 2, 2), line(c, 6, 6)])
+                assert got[c]["packed"] and not got[c]["changed"], got[c]
+                assert flt(got[c]["qty"]) == 6 and flt(got[c]["requested_qty"]) == 6, got[c]
+                got = edit([line(a, 1, 5), line(b, 0, 2), line(c, 4, 8)])
+                assert flt(got[a]["qty"]) == 1 and flt(got[a]["requested_qty"]) == 5, got[a]
+                assert flt(got[c]["requested_qty"]) == 8, got[c]
+                assert oka._armado_progress_public(so_name)["complete"] == 1
+                edit([line(a, 2, 2), line(b, 2, 2)])
+                edit([{"item_code": a, "qty": 3, "rate": 10}, {"item_code": b, "qty": 2, "rate": 10}])
+                edit([line(a, 2, 2), line(b, 2, 2)])
         finally:
             if so_name and frappe.db.exists("Sales Order", so_name):
                 doc = frappe.get_doc("Sales Order", so_name)
@@ -4369,6 +4452,7 @@ def suite_5_11_pos_session():
     _run("5.11.6c armado access link mint/verify", check_armado_access_link_mint_verify, "S2")
     _run("5.11.6c1 ops PIN QR link mint/redeem", check_ops_pin_link_mint_redeem, "S2")
     _run("5.11.6d partial armado progress + boxes", check_partial_armado_progress, "S2")
+    _run("5.11.6d0 item edits keep pipeline", check_item_edits_keep_pipeline, "S2")
     _run(
         "5.11.6d1 force Delivery keeps armado incompleto facet",
         check_force_delivery_armado_incomplete_facet,

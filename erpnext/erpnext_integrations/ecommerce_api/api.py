@@ -8485,7 +8485,7 @@ def get_guest_preorders_list(
 			apply_armado_changed_display,
 		)
 
-		_attach_armado_progress_summaries(filtered, reopen_changed_completed=False)
+		_attach_armado_progress_summaries(filtered)
 
 		for o in filtered:
 			apply_armado_changed_display(o)
@@ -10927,20 +10927,19 @@ def _armado_rewrite_items_for_admin_max(so, items):
 	explicit max field revises the denominator. UOM changes on existing lines are
 	rejected once pack activity exists.
 
-	Returns ``(items_for_so, max_changed)``.
+	Returns ``(items_for_so, max_by_code)``; ``max_by_code`` is None before armado.
 	"""
 	from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
-		_admin_revise_armado_max_qtys,
 		_armado_has_activity,
 		_load_armado_progress,
 	)
 
 	progress = _load_armado_progress(so.name)
 	if not _armado_has_activity(progress):
-		return items, False
+		return items, None
 
 	by_code = {cstr(row.item_code): row for row in (so.items or [])}
-	max_by_key = {}
+	max_by_code = {}
 	rewritten = []
 	for raw in items or []:
 		if not isinstance(raw, dict):
@@ -10948,6 +10947,12 @@ def _armado_rewrite_items_for_admin_max(so, items):
 		item = dict(raw)
 		code = cstr(item.get("item_code") or "").strip()
 		row = by_code.get(code)
+		req = item.pop("requested_qty", None)
+		alt = item.pop("max_qty", None)
+		if req is None:
+			req = alt
+		if req is not None and not isinstance(req, (list, dict)) and flt(req) > 0:
+			max_by_code[code] = flt(max_by_code.get(code)) + flt(req)
 		if row is not None:
 			incoming_uom = cstr(item.get("uom") or item.get("stock_uom") or "").strip()
 			if incoming_uom and incoming_uom != cstr(getattr(row, "uom", None) or "").strip():
@@ -10957,24 +10962,25 @@ def _armado_rewrite_items_for_admin_max(so, items):
 			# Never rewrite UOM from Pedidos after armado (kiosk omits uom or sends same).
 			item.pop("uom", None)
 			item.pop("stock_uom", None)
-			req = item.get("requested_qty")
-			if req is None:
-				req = item.get("max_qty")
 			if req is not None:
 				# Explicit Pedidos max. Keep packed SO qty unless the client
 				# also sent a different qty (Armado cell edit).
-				max_by_key[cstr(row.name)] = flt(req)
 				incoming_qty = item.get("qty")
 				if incoming_qty is None or abs(flt(incoming_qty) - flt(row.qty)) < 1e-9:
 					item["qty"] = flt(row.qty)
-			item.pop("requested_qty", None)
-			item.pop("max_qty", None)
 		rewritten.append(item)
+	return rewritten, max_by_code
 
-	max_changed = False
-	if max_by_key:
-		max_changed = bool(_admin_revise_armado_max_qtys(so.name, max_by_key))
-	return rewritten, max_changed
+
+def _keep_pipeline_status(so, previous_status):
+	"""Item edits never move the pipeline: undo any ERPNext status recalculation."""
+	prev = cstr(previous_status or "").strip()
+	if cint(so.docstatus) != 1 or not prev or cstr(so.status) == prev:
+		return
+	if prev == "Completed" or _pipeline_base_status(
+		_display_status_from_row(1, prev)
+	) != _pipeline_base_status(_display_status_from_row(1, so.status)):
+		so.db_set("status", prev, update_modified=False)
 
 
 @frappe.whitelist()
@@ -10986,8 +10992,8 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 	same name, no cancel/amend. Archivado is only via explicit archive
 	(``cancel_guest_preorder`` / CSV Eliminar), not line edits.
 
-	After armado activity: qty edits revise the armado **maximum** (denominator),
-	not the unit / packed qty — sheet becomes Armado (cambios).
+	After armado activity ``requested_qty`` sets the maximum (denominator) and
+	``qty`` the packed amount. Edits never change the pipeline step, at any stage.
 
 	Returns the updated preorder detail (same ``preorder_name``).
 	"""
@@ -11011,7 +11017,11 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 	if not items:
 		frappe.throw(_("Items list cannot be empty"))
 
-	items, _max_changed = _armado_rewrite_items_for_admin_max(so, items)
+	items, max_by_code = _armado_rewrite_items_for_admin_max(so, items)
+	prev_status = cstr(so.status)
+	before_qty = {}
+	for row in so.items or []:
+		before_qty[cstr(row.item_code)] = flt(before_qty.get(cstr(row.item_code))) + flt(row.qty)
 
 	# Draft + submitted: edit in place. Keep operator rate/qty/uom (WEIGHT) —
 	# do not re-price from rules. Submitted needs update-after-submit bypass.
@@ -11024,20 +11034,23 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 		with _allow_weight_fractional_stock_qty(so):
 			_save_guest_preorder_so(so)
 	so.reload()
+	_keep_pipeline_status(so, prev_status)
 	_requeue_seller_amend_review(so.name, reason="seller_amend_items")
-	# Pedidos table edit after armado → drop Preparado so Armado shows it under Para armar.
-	# (Max-only revises already force-reopened inside _admin_revise_armado_max_qtys.)
 	try:
 		from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
-			_reopen_changed_preparado,
+			_sync_armado_after_manual_edit,
 			clear_armado_missing_for_measured_weights,
 		)
 
-		_reopen_changed_preparado(so.name)
+		# The kiosk writes its own progress right after this call.
+		if max_by_code is not None and _normalize_pipeline_source(source) != "armado":
+			_sync_armado_after_manual_edit(so, before_qty, max_by_code)
 		# Measured kg entered in Pedidos clears Armado faltante so print stops showing FALTANTE.
 		clear_armado_missing_for_measured_weights(so.name, measured_tw)
 	except Exception:
-		frappe.log_error(frappe.get_traceback(), f"armado reopen after items edit {so.name}")
+		frappe.log_error(frappe.get_traceback(), f"armado sync after items edit {so.name}")
+	so.reload()
+	_keep_pipeline_status(so, prev_status)
 	stamp_order_trace_part(so.name, source or "pedidos")
 	frappe.db.commit()
 	return get_guest_preorder(preorder_name)
@@ -11306,10 +11319,13 @@ def reprice_guest_preorder_from_price_list(preorder_name, price_list=None):
 		changed += 1
 
 	if changed:
+		prev_status = cstr(so.status)
 		so.flags.ignore_pricing_rule = True
 		_calculate_guest_preorder_totals(so)
 		with _allow_weight_fractional_stock_qty(so):
 			_save_guest_preorder_so(so)
+		so.reload()
+		_keep_pipeline_status(so, prev_status)
 		frappe.db.commit()
 		so.reload()
 
