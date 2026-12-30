@@ -2640,7 +2640,7 @@ def _reprice_portal_lines(so, merged) -> None:
 			rate = flt(get_item_price(code, pl, customer=so.customer))
 			if rate > 0 and flt(qty) > 0:
 				listed[code] = {"item_code": code, "qty": flt(qty), "rate": rate}
-		promos = promo_net_rates(list(listed.values()), pl) if listed else {}
+		promos = promo_net_rates(list(listed.values()), pl, so.customer) if listed else {}
 		return {code: flt((promos.get(code) or line)["rate"]) for code, line in listed.items()}
 
 	saved = {cstr(r.item_code): flt(r.rate) for r in so.items or []}

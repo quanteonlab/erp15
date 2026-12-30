@@ -2141,7 +2141,7 @@ def _live_product_bundles(price_list=None) -> list:
 	return rows
 
 
-def _compute_cart_promotions_local(items, price_list=None, payment_methods=None):
+def _compute_cart_promotions_local(items, price_list=None, payment_methods=None, box_rates=None):
 	"""NxM 3x2 + Price rules + product-bundle packs. Used by apply_cart_promotions.
 
 	Twin of ``computeCartPromotions`` (erpnext-ecommerce/lib/apply-promotions.ts): both
@@ -2405,6 +2405,22 @@ def _compute_cart_promotions_local(items, price_list=None, payment_methods=None)
 				label=label,
 			)
 
+	# Shop orders: a full box at the linked box's price, when that beats the promotion.
+	for item in items if box_rates else []:
+		item_code = item.get("item_code")
+		box = box_rates.get(item_code)
+		if not box:
+			continue
+		qty = flt(item.get("qty") or 0)
+		rate = flt(item.get("rate") or 0)
+		prev = flt((line_map.get(item_code) or {}).get("discount_amount") or 0)
+		if box["rate"] >= flt(rate - prev / qty, 2):
+			continue
+		line_map.pop(item_code, None)
+		_put_line_discount(line_map, item, (rate - box["rate"]) * qty, box["box"], label=box["label"])
+		# Units charged as boxes are not free for a combo.
+		remaining[item_code] = qty % box["pack"]
+
 	parent_skus = {i["item_code"] for i in items}
 	candidates = []
 	for row in _live_product_bundles(price_list):
@@ -2516,11 +2532,74 @@ def apply_cart_promotions(items, price_list=None, payment_methods=None):
 	return _compute_cart_promotions_local(items, price_list=price_list, payment_methods=payment_methods)
 
 
-def promo_net_rates(lines, price_list=None) -> dict:
-	"""{item_code: {rate, promo}} for the lines a promotion lowers, as the till charges them.
+def _linked_boxes(codes) -> dict:
+	"""{unit item_code: (box item_code, pack)}: the largest enabled box, then the lowest code."""
+	if not codes or not (
+		frappe.db.has_column("Item", "custom_unit_sku") and frappe.db.has_column("Item", "custom_pack_qty")
+	):
+		return {}
+	rows = frappe.get_all(
+		"Item",
+		filters={"custom_unit_sku": ["in", list(codes)], "custom_pack_qty": [">", 1], "disabled": 0},
+		fields=["name", "custom_unit_sku", "custom_pack_qty", "stock_uom"],
+		ignore_permissions=True,
+	)
+	out = {}
+	for row in sorted(rows, key=lambda r: (-flt(r.custom_pack_qty), cstr(r.name))):
+		unit = cstr(row.custom_unit_sku).strip()
+		if unit == row.name or unit in out or _is_weight_sell_uom(row.stock_uom):
+			continue
+		out[unit] = (row.name, flt(row.custom_pack_qty))
+	if out:
+		from erpnext.erpnext_integrations.ecommerce_api.uom_kind_policy import is_contenedor_uom
+
+		# The "unit" is itself sold by the box: no box inside a box.
+		for row in frappe.get_all(
+			"Item",
+			filters={"name": ["in", list(out)], "custom_pack_qty": [">", 1]},
+			fields=["name", "custom_unit_sku", "stock_uom"],
+			ignore_permissions=True,
+		):
+			if cstr(row.custom_unit_sku).strip() not in ("", row.name) or is_contenedor_uom(row.stock_uom):
+				out.pop(row.name, None)
+	return out
+
+
+def _box_net_rates(lines, price_list=None, customer=None) -> dict:
+	"""{item_code: {rate, pack, box, label}}: each full box at the box price, the rest at list.
+
+	Twin of ``catalogBoxUnitRate`` (erpnext-ecommerce/lib/catalog-unit-variants.ts).
+	"""
+	boxes = _linked_boxes([l["item_code"] for l in lines if flt(l.get("qty")) > 1])
+	if not boxes:
+		return {}
+	pl = cstr(price_list or "").strip() or (
+		frappe.db.get_single_value("Selling Settings", "selling_price_list") or "Standard Selling"
+	)
+	out = {}
+	for line in lines:
+		code, qty, rate = line["item_code"], flt(line.get("qty")), flt(line.get("rate"))
+		box, pack = boxes.get(code, (None, 0))
+		if not box or qty < pack or rate <= 0:
+			continue
+		price = flt(get_item_price(box, pl, customer=customer))
+		off = int(qty // pack) * (rate * pack - price)
+		if price <= 0 or off <= 0.005:
+			continue
+		out[code] = {
+			"rate": flt(rate - off / qty, 2),
+			"pack": pack,
+			"box": box,
+			"label": f"{pack:g}x ${round(price):d}",
+		}
+	return out
+
+
+def promo_net_rates(lines, price_list=None, customer=None) -> dict:
+	"""{item_code: {rate, promo}} for the lines a promotion or a linked box lowers.
 
 	``lines``: [{item_code, qty, rate}] at list price. Items sold by weight never enter a
-	combo here: an order counts packs and prices kg, so a pack price means nothing for them.
+	combo or a box here: an order counts packs and prices kg, so a pack price means nothing for them.
 	"""
 	out = {}
 	stock_uom = dict(
@@ -2533,18 +2612,21 @@ def promo_net_rates(lines, price_list=None) -> dict:
 		)
 	)
 	by_code = {l["item_code"]: l for l in lines}
-	res = apply_cart_promotions(
-		[
-			{
-				"item_code": l["item_code"],
-				"qty": l["qty"],
-				"rate": l["rate"],
-				"no_combo": _is_weight_sell_uom(stock_uom.get(l["item_code"])),
-			}
-			for l in lines
-		],
-		price_list=price_list,
-	)
+	items = [
+		{
+			"item_code": l["item_code"],
+			"qty": l["qty"],
+			"rate": l["rate"],
+			"amount": flt(l["qty"]) * flt(l["rate"]),
+			"no_combo": _is_weight_sell_uom(stock_uom.get(l["item_code"])),
+		}
+		for l in lines
+		if l.get("item_code")
+	]
+	if not items:
+		return out
+	boxes = _box_net_rates([i for i in items if not i["no_combo"]], price_list, customer)
+	res = _compute_cart_promotions_local(items, price_list=price_list, box_rates=boxes)
 	for d in res["line_discounts"]:
 		line = by_code[d["item_code"]]
 		out[d["item_code"]] = {
@@ -7157,7 +7239,7 @@ def _check_shop_rates(rows, price_list, customer=None) -> None:
 		list_rate = flt(get_item_price(row["item_code"], pl, customer=customer))
 		if rate and list_rate > 0:
 			listed.append({"item_code": row["item_code"], "qty": flt(row.get("qty", 1)), "rate": list_rate, "sent": rate})
-	promos = promo_net_rates(listed, pl) if listed else {}
+	promos = promo_net_rates(listed, pl, customer) if listed else {}
 	low = []
 	for line in listed:
 		floor = min(line["rate"], flt((promos.get(line["item_code"]) or {}).get("rate", line["rate"])))

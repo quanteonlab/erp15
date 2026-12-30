@@ -49,6 +49,7 @@ def run():
 		print("PASS" if ok else "FAIL", case["id"], "" if ok else f"want {want} got {got}")
 	print(f"{len(cases) - failed}/{len(cases)}")
 	failed += _run_money_checks(api)
+	failed += _run_box_checks(api)
 	assert not failed, f"{failed} promotion case(s) failed"
 
 
@@ -65,7 +66,7 @@ def _run_money_checks(api) -> int:
 		with (
 			patch.object(company_context, "is_anonymous_shop_request", lambda: shop),
 			patch.object(api, "get_item_price", lambda code, pl, customer=None: prices.get(code, 0)),
-			patch.object(api, "promo_net_rates", lambda lines, pl: promo),
+			patch.object(api, "promo_net_rates", lambda lines, pl, customer=None: promo),
 		):
 			try:
 				api._check_shop_rates(rows, "Standard Selling")
@@ -114,6 +115,51 @@ def _run_money_checks(api) -> int:
 		"rounding: up": absorbed(33.33, 300, 10000) == 10000,
 		"rounding: a real difference is left alone": absorbed(30, 300, 10000) == 9000,
 		"coupon: counted once, dirty codes ignored": coupon_counted(),
+	}
+	for label, ok in checks.items():
+		print("PASS" if ok else "FAIL", label)
+	return sum(not ok for ok in checks.values())
+
+
+def _run_box_checks(api) -> int:
+	"""Full boxes in a shop order cost the linked box's price."""
+	import frappe
+
+	from erpnext.erpnext_integrations.ecommerce_api import company_context
+
+	def priced(qty, box=45000.0, pct=0, bundles=(), sent=None):
+		prices = {"A": 5500.0, "AC": box}
+		rules = [{**BASE_RULE, "name": "R0", "discount_percentage": pct}] if pct else []
+		with (
+			patch.object(company_context, "is_anonymous_shop_request", lambda: True),
+			patch.object(api, "get_item_price", lambda code, pl, customer=None: prices.get(code, 0)),
+			patch.object(api, "_linked_boxes", lambda codes: {"A": ("AC", 10.0)} if "A" in codes else {}),
+			patch.object(api, "get_active_promotions", lambda price_list=None: rules),
+			patch.object(api, "_live_product_bundles", lambda price_list=None: list(bundles)),
+		):
+			if sent is None:
+				hit = api.promo_net_rates([{"item_code": "A", "qty": qty, "rate": 5500.0}], "Standard Selling")
+				return (hit.get("A") or {}).get("rate", 5500.0)
+			try:
+				api._check_shop_rates([{"item_code": "A", "qty": qty, "rate": sent}], "Standard Selling")
+			except frappe.ValidationError:
+				return False
+			return True
+
+	combo = {"new_item_code": "K", "bundle_price": 40000, "components": [{"item_code": "A", "qty": 10}]}
+	checks = {
+		"box: below one box stays at list": priced(9) == 5500,
+		"box: one full box costs the box price": priced(10) == 4500,
+		"box: loose units stay at list": priced(12) == 4666.67,
+		"box: two boxes": priced(20) == 4500,
+		"box: a dearer box is ignored": priced(10, box=60000.0) == 5500,
+		"box: an unpriced box is ignored": priced(10, box=0.0) == 5500,
+		"box: beats a smaller promotion": priced(10, pct=10) == 4500,
+		"box: a better promotion wins": priced(10, pct=50) == 2750,
+		"box: its units are not reused by a combo": priced(10, bundles=[combo]) == 4500,
+		"box: shop accepts the box price": priced(10, sent=4500),
+		"box: shop refuses it below one box": not priced(9, sent=4500),
+		"box: lookup runs on real items": isinstance(api._linked_boxes(["NO-SUCH-ITEM"]), dict),
 	}
 	for label, ok in checks.items():
 		print("PASS" if ok else "FAIL", label)
