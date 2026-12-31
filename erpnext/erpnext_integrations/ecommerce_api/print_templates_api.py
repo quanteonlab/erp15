@@ -1412,6 +1412,12 @@ def _delivery_checklist_print_data(sales_order_name, warehouse=None, floor_id=No
 	frappe.flags.ignore_permissions = True
 	so = frappe.get_doc("Sales Order", sales_order_name)
 	frappe.flags.ignore_permissions = False
+	from erpnext.erpnext_integrations.ecommerce_api.api import fill_zero_billable_rates
+
+	if fill_zero_billable_rates(so):
+		frappe.flags.ignore_permissions = True
+		so = frappe.get_doc("Sales Order", sales_order_name)
+		frappe.flags.ignore_permissions = False
 
 	company = so.company
 	wh = warehouse or _default_warehouse_name(company)

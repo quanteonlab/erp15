@@ -6985,6 +6985,73 @@ def _restore_held_armado_prices(so) -> bool:
 	return restore_held_armado_prices(so)
 
 
+def fill_zero_billable_rates(so) -> bool:
+	"""Write the list price onto a billable line that was saved at 0.
+
+	Pedidos shows that list price when the saved rate is 0. Facturación and print
+	use the saved rate, so the line billed 0 while the panel showed a price.
+	A faltante with nothing packed stays at 0. A line already on a Factura A/B/C
+	is left as invoiced.
+	"""
+	try:
+		if isinstance(so, str):
+			so_name = cstr(so).strip()
+			if not so_name or not frappe.db.exists("Sales Order", so_name):
+				return False
+			frappe.flags.ignore_permissions = True
+			try:
+				so = frappe.get_doc("Sales Order", so_name)
+			finally:
+				frappe.flags.ignore_permissions = False
+		if cint(so.docstatus) == 2:
+			return False
+		if not any(flt(getattr(row, "rate", 0)) <= 0 for row in (so.items or [])):
+			return False
+		from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import (
+			_faltante_bills_zero,
+			_load_armado_progress,
+			_progress_state_for_item,
+		)
+
+		progress = _load_armado_progress(so.name) or {}
+		lines = progress.get("lines") if isinstance(progress.get("lines"), dict) else {}
+		price_list = cstr(getattr(so, "selling_price_list", None) or "").strip() or "Standard Selling"
+		formal = _billed_qty_by_so_detail(so.name, exclude_borrador=True)
+		changed = False
+		for item in so.items or []:
+			if flt(item.rate) > 0 or not item.item_code:
+				continue
+			if flt(formal.get(item.name) or 0) > 1e-9:
+				continue
+			if _faltante_bills_zero(_progress_state_for_item(lines, item), item):
+				continue
+			rate = flt(get_item_price(item.item_code, price_list, customer=so.customer) or 0)
+			if rate <= 0:
+				continue
+			_set_line_rate(item, rate, price_list_rate=rate)
+			changed = True
+		if not changed:
+			return False
+		prev_status = cstr(so.status)
+		so.flags.ignore_pricing_rule = True
+		so.flags.ignore_permissions = True
+		if cint(so.docstatus) == 1:
+			so.flags.ignore_validate_update_after_submit = True
+		if _is_guest_preorder_sales_order(so):
+			_calculate_guest_preorder_totals(so)
+			_save_guest_preorder_so(so)
+			_keep_pipeline_status(so, prev_status)
+		else:
+			so.calculate_taxes_and_totals()
+			so.save(ignore_permissions=True)
+		frappe.db.commit()
+		so.reload()
+		return True
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "fill zero billable rates")
+		return False
+
+
 def _repair_guest_preorder_weight_totals(so) -> bool:
 	"""Persist WEIGHT $/kg×kg totals when SO still has stale qty×rate money."""
 	est = _guest_preorder_estimated_total(so)
@@ -8659,6 +8726,7 @@ def get_guest_preorder(preorder_name):
 			frappe.log_error(frappe.get_traceback(), f"heal dup items on get {preorder_name}")
 			so = frappe.get_doc("Sales Order", preorder_name)
 	_restore_held_armado_prices(so)
+	fill_zero_billable_rates(so)
 	_repair_guest_preorder_weight_totals(so)
 
 	tag_raw = getattr(so, "remarks", None) or getattr(so, "terms", None) or ""
@@ -15610,6 +15678,7 @@ def get_preorder_invoice_state(preorder_name=None):
 		frappe.throw(_("Not a Guest Preorder"))
 	_require_guest_preorder_visible(so)
 	_restore_held_armado_prices(so)
+	fill_zero_billable_rates(so)
 
 	rec = _billing_record_for(preorder_name)
 	si_names = list(rec.get("invoices") or [])
@@ -15895,6 +15964,7 @@ def issue_preorder_invoice(
 	_require_guest_preorder_visible(so)
 	_require_guest_preorder_passed_to_orden(so, action="invoicing")
 	_restore_held_armado_prices(so)
+	fill_zero_billable_rates(so)
 
 	existing = _billing_record_for(preorder_name)
 	if cstr(existing.get("source") or "").strip() == "external" and existing.get("invoiced"):

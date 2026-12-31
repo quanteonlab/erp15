@@ -4457,6 +4457,7 @@ def suite_5_11_pos_session():
     _run("5.11.6d0 item edits keep pipeline", check_item_edits_keep_pipeline, "S2")
     _run("5.11.6d00 partial faltante bills packed", check_partial_faltante_order_billing, "S2")
     _run("5.11.6d000 partial faltante invoicing", check_partial_faltante_invoicing, "S2")
+    _run("5.11.6d0001 zero rate uses list price", check_zero_rate_uses_list_price, "S2")
     _run(
         "5.11.6d1 force Delivery keeps armado incompleto facet",
         check_force_delivery_armado_incomplete_facet,
@@ -9369,6 +9370,60 @@ def check_partial_faltante_invoicing():
             frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
             forget(so_name)
     return {"ok": True, "invoiced": 90}
+
+
+def check_zero_rate_uses_list_price():
+    """A billable line saved at 0 is filled with the list price Pedidos already shows."""
+    from erpnext.erpnext_integrations.ecommerce_api import api
+    from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
+
+    frappe.set_user("Administrator")
+    item = None
+    list_rate = 0
+    for code in frappe.get_all(
+        "Item",
+        filters={"disabled": 0, "is_stock_item": 1, "has_variants": 0, "stock_uom": "Nos"},
+        pluck="name",
+        limit=30,
+    ):
+        list_rate = flt(api.get_item_price(code, "Standard Selling") or 0)
+        if list_rate > 0:
+            item = code
+            break
+    assert item, "need a unit item with a Standard Selling price"
+    so_name = None
+    try:
+        out = api.create_guest_preorder(
+            items=[{"item_code": item, "qty": 2, "rate": list_rate}],
+            guest_name="Smoke Zero Rate",
+            guest_notes="zero rate list price",
+        )
+        so_name = out.get("preorder_name") or out.get("name")
+        row = frappe.db.get_value(
+            "Sales Order Item", {"parent": so_name, "item_code": item}, "name"
+        )
+        frappe.db.set_value("Sales Order Item", row, {"rate": 0, "amount": 0, "price_list_rate": 0})
+        frappe.db.commit()
+        detail = api.get_guest_preorder(so_name)
+        line = next(i for i in detail["items"] if i["item_code"] == item)
+        assert abs(flt(line["rate"]) - list_rate) < 0.05, line
+        saved = flt(frappe.db.get_value("Sales Order Item", row, "rate"))
+        assert abs(saved - list_rate) < 0.05, saved
+        printed = pta.get_order_print_bundle(so_name)
+        prow = next(r for r in printed["checklist"]["lineItems"] if r.get("item_code") == item)
+        assert abs(flt(prow.get("rate")) - list_rate) < 0.05, prow
+    finally:
+        if so_name and frappe.db.exists("Sales Order", so_name):
+            try:
+                doc = frappe.get_doc("Sales Order", so_name)
+                if cint(doc.docstatus) == 1:
+                    doc.flags.ignore_permissions = True
+                    doc.cancel()
+            except Exception:
+                frappe.clear_messages()
+            frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            frappe.db.commit()
+    return {"ok": True, "rate": list_rate}
 
 
 def check_print_merges_new_pedido_lines():
