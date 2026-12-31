@@ -845,14 +845,10 @@ def _sync_armado_after_manual_edit(so, before_qty: dict, max_by_code: dict | Non
 			entry["total_weight"] = kg
 
 		if entry.get("missing"):
+			restore_price = True
 			if not qty_changed or qty <= 0:
 				continue
 			entry.update(missing=False, missing_reason="", missing_by="", missing_by_employee="", missing_at="")
-			if isinstance(entry.get("price_held"), dict):
-				if abs(flt(getattr(so_row, "rate", 0))) > 0.0001:
-					entry.pop("price_held", None)
-				else:
-					restore_price = True
 
 		if finished:
 			packed = qty > 0
@@ -1071,6 +1067,19 @@ def _merge_armado_progress(
 			restamp_keys.append(row["key"])
 			if before != after:
 				qty_diffs.append((row["item_code"], row["key"], before, after))
+
+	# Faltante lines bill what was packed, so keep their qty and kg current.
+	if by_code:
+		so_items = {cstr(r.name): r for r in (so.items or [])}
+		for row in rows:
+			entry = lines.get(row["key"])
+			if not isinstance(entry, dict) or not entry.get("missing") or row["item_code"] not in by_code:
+				continue
+			if row["item_code"] not in missing_codes:
+				_touch_qty(entry, row)
+			kg = flt(getattr(so_items.get(row["key"]), "total_weight", None) or 0)
+			if kg <= 0 and flt(entry.get("total_weight")) > 0:
+				entry["total_weight"] = None
 
 	# First boxes count (or any save) also freezes requested on every current line.
 	if box_count is not None or by_code or packed is not None or missing is not None:
@@ -1742,12 +1751,41 @@ def _progress_state_for_item(lines: dict, item) -> dict | None:
 	return matches[0] if len(matches) == 1 else None
 
 
-def _sync_missing_line_prices(so, lines: dict) -> None:
-	"""Faltante lines bill at 0. The previous rate is kept on the progress line and restored when cleared."""
+def _faltante_bills_zero(state, item) -> bool:
+	from erpnext.erpnext_integrations.ecommerce_api.weight_policy import faltante_has_packed
+
+	return (
+		isinstance(state, dict)
+		and bool(state.get("missing"))
+		and not faltante_has_packed(state, item)
+	)
+
+
+def _zero_line_price(item) -> None:
+	from erpnext.erpnext_integrations.ecommerce_api.api import _set_line_rate
+
+	_set_line_rate(item, 0, price_list_rate=0)
+	item.discount_percentage = 0
+	for field in ("amount", "net_rate", "net_amount", "base_rate", "base_amount", "base_net_rate", "base_net_amount"):
+		setattr(item, field, 0)
+
+
+def _line_has_price(item) -> bool:
+	return any(abs(flt(getattr(item, f, 0))) > 0.0001 for f in ("rate", "amount", "net_amount"))
+
+
+def _sync_missing_line_prices(so, lines: dict) -> bool:
+	"""Faltante lines with nothing packed bill at 0; partial ones (2/4) keep their price.
+
+	The previous rate is kept on the progress line and restored once the line is
+	cleared or gets packed units / weight. Returns True when the order was saved.
+	"""
 	if not isinstance(lines, dict) or not lines:
-		return
+		return False
 	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_calculate_guest_preorder_totals,
 		_is_guest_preorder_sales_order,
+		_keep_pipeline_status,
 		_save_guest_preorder_so,
 		_set_line_rate,
 	)
@@ -1757,70 +1795,111 @@ def _sync_missing_line_prices(so, lines: dict) -> None:
 		state = _progress_state_for_item(lines, item)
 		if not isinstance(state, dict):
 			continue
-		if state.get("missing"):
-			held = state.get("price_held") if isinstance(state.get("price_held"), dict) else None
+		held = state.get("price_held") if isinstance(state.get("price_held"), dict) else None
+		if _faltante_bills_zero(state, item):
 			if not held and (abs(flt(item.rate)) > 0.0001 or abs(flt(item.amount)) > 0.0001):
 				state["price_held"] = {
 					"rate": flt(item.rate),
 					"price_list_rate": flt(getattr(item, "price_list_rate", None)),
 					"discount_percentage": flt(getattr(item, "discount_percentage", None)),
 				}
-			if abs(flt(item.rate)) > 0.0001 or abs(flt(item.amount)) > 0.0001 or abs(flt(item.net_amount)) > 0.0001:
-				_set_line_rate(item, 0, price_list_rate=0)
-				item.discount_percentage = 0
-				item.amount = 0
-				item.net_rate = 0
-				item.net_amount = 0
-				item.base_rate = 0
-				item.base_amount = 0
-				item.base_net_rate = 0
-				item.base_net_amount = 0
+			if _line_has_price(item):
+				_zero_line_price(item)
 				changed = True
-		elif isinstance(state.get("price_held"), dict):
-			held = state["price_held"]
+		elif held is not None:
+			state.pop("price_held", None)
+			# A price typed in Pedidos while this one was held wins.
+			if abs(flt(item.rate)) > 0.0001:
+				continue
 			_set_line_rate(
 				item,
 				held.get("rate"),
 				price_list_rate=held.get("price_list_rate"),
 			)
 			item.discount_percentage = flt(held.get("discount_percentage"))
-			state.pop("price_held", None)
 			changed = True
 	if not changed:
-		return
+		return False
+	guest = _is_guest_preorder_sales_order(so)
+	retotal = _calculate_guest_preorder_totals if guest else (lambda d: d.calculate_taxes_and_totals())
+	prev_status = cstr(so.status)
 	so.flags.ignore_pricing_rule = True
 	so.flags.ignore_permissions = True
 	if cint(so.docstatus) == 1:
 		so.flags.ignore_validate_update_after_submit = True
-	so.calculate_taxes_and_totals()
+	retotal(so)
 	# Pricing can put the rate back when it sees 0. Force faltante lines to 0 and retotal.
 	rewritten = False
 	for item in so.items or []:
-		state = _progress_state_for_item(lines, item)
-		if not isinstance(state, dict) or not state.get("missing"):
-			continue
-		if (
-			abs(flt(item.rate)) > 0.0001
-			or abs(flt(item.amount)) > 0.0001
-			or abs(flt(item.net_amount)) > 0.0001
-		):
-			_set_line_rate(item, 0, price_list_rate=0)
-			item.discount_percentage = 0
-			item.amount = 0
-			item.net_rate = 0
-			item.net_amount = 0
-			item.base_rate = 0
-			item.base_amount = 0
-			item.base_net_rate = 0
-			item.base_net_amount = 0
+		if _faltante_bills_zero(_progress_state_for_item(lines, item), item) and _line_has_price(item):
+			_zero_line_price(item)
 			rewritten = True
 	if rewritten:
-		so.calculate_taxes_and_totals()
-	if _is_guest_preorder_sales_order(so):
+		retotal(so)
+	if guest:
 		_save_guest_preorder_so(so)
+		_keep_pipeline_status(so, prev_status)
 	else:
 		so.save(ignore_permissions=True)
 	frappe.db.commit()
+	return True
+
+
+def restore_held_armado_prices(so) -> bool:
+	"""Put back prices held at 0 on lines that now bill (partial faltante, weighed later).
+
+	Covers orders saved while every faltante line was zeroed. A line already on a
+	Factura A/B/C is left as invoiced; a Borrador picks the price up when converted.
+	Never raises.
+	"""
+	try:
+		if isinstance(so, str):
+			so_name = so.strip()
+		else:
+			so_name = cstr(getattr(so, "name", "") or "")
+			if not any(abs(flt(getattr(r, "rate", 0))) < 0.0001 for r in (so.get("items") or [])):
+				return False
+		if not so_name:
+			return False
+		raw = frappe.db.get_value("Table Extra Schema", _armado_progress_scope(so_name), "columns_json")
+		if not raw or "price_held" not in raw:
+			return False
+		from erpnext.erpnext_integrations.ecommerce_api.api import _billed_qty_by_so_detail
+
+		if isinstance(so, str):
+			frappe.flags.ignore_permissions = True
+			try:
+				so = frappe.get_doc("Sales Order", so_name)
+			finally:
+				frappe.flags.ignore_permissions = False
+		if cint(so.docstatus) == 2:
+			return False
+		progress = _load_armado_progress(so_name)
+		lines = progress.get("lines") or {}
+		due = {}
+		for item in so.items or []:
+			state = _progress_state_for_item(lines, item)
+			if (
+				isinstance(state, dict)
+				and isinstance(state.get("price_held"), dict)
+				and not _faltante_bills_zero(state, item)
+			):
+				due[cstr(item.name)] = state
+		if not due:
+			return False
+		formal = _billed_qty_by_so_detail(so_name, exclude_borrador=True)
+		due = {k: v for k, v in due.items() if flt(formal.get(k)) <= 1e-9}
+		if not due:
+			return False
+		saved = _sync_missing_line_prices(so, due)
+		_save_armado_progress(so_name, progress)
+		if saved:
+			so.reload()
+		return saved
+	except Exception:
+		frappe.log_error(frappe.get_traceback(), "restore held armado prices")
+		frappe.clear_messages()
+		return False
 
 
 def _armado_progress_public(so_name: str) -> dict | None:
@@ -3022,6 +3101,11 @@ def update_armado_items(
 
 		items = _collapse_preorder_lines_by_item_code(items)
 		if _is_guest_preorder_sales_order(so):
+			# A sheet opened while a faltante price was held still sends 0.
+			priced = {cstr(r.item_code) for r in (so.items or []) if flt(r.rate) > 0}
+			for row in items:
+				if row["item_code"] in priced and flt(row.get("rate")) <= 0:
+					row.pop("rate", None)
 			update_guest_preorder_items(preorder_name, items, source="armado")
 		else:
 			if cint(so.docstatus) != 0:
@@ -3204,6 +3288,8 @@ def confirm_armado(preorder_name=None, items=None, pin=None, packed=None, missin
 		)
 
 	progress = _armado_gate_ready(preorder_name)
+	if restore_held_armado_prices(preorder_name):
+		progress = _load_armado_progress(preorder_name)
 	progress.setdefault("events", []).append(
 		_progress_event(
 			identity,

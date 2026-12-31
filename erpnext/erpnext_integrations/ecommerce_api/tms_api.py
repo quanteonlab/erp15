@@ -3557,6 +3557,9 @@ def claim_orders_to_trip(
 				_submit_delivery_note_allowing_negative,
 			)
 
+			from erpnext.erpnext_integrations.ecommerce_api.api import _restore_held_armado_prices
+
+			_restore_held_armado_prices(so)
 			dn = make_delivery_note(so_name)
 			default_warehouse = frappe.db.get_value("Company", dn.company, "custom_default_warehouse")
 			if default_warehouse:

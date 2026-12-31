@@ -673,11 +673,20 @@ def create_party_credit_note(
 	existing_remarks = (doc.remarks or "").strip()
 	doc.remarks = (existing_remarks + " | " if existing_remarks else "") + " | ".join(tag_parts)
 
+	from erpnext.erpnext_integrations.ecommerce_api.api import (
+		_credit_amounts_for,
+		_invoice_amounts_by_weight,
+	)
+
 	doc.set_missing_values()
-	doc.calculate_taxes_and_totals()
-	doc.insert(ignore_permissions=True)
-	with _temporarily_allow_negative_stock():
-		doc.submit()
+	credit = {}
+	if doc.get("return_against"):
+		credit = _credit_amounts_for(frappe.get_doc("Sales Invoice", doc.return_against), doc)
+	with _invoice_amounts_by_weight(doc, credit):
+		doc.calculate_taxes_and_totals()
+		doc.insert(ignore_permissions=True)
+		with _temporarily_allow_negative_stock():
+			doc.submit()
 
 	# Product devolution → predeclare on open MAT stop so driver 退货 / Devolución sees it.
 	capture_name = None

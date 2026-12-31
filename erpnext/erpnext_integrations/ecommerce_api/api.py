@@ -6979,6 +6979,12 @@ def _keep_only_measured_total_weights(so, measured_by_code=None):
 		so.validate = orig_validate
 
 
+def _restore_held_armado_prices(so) -> bool:
+	from erpnext.erpnext_integrations.ecommerce_api.ops_kiosk_api import restore_held_armado_prices
+
+	return restore_held_armado_prices(so)
+
+
 def _repair_guest_preorder_weight_totals(so) -> bool:
 	"""Persist WEIGHT $/kg×kg totals when SO still has stale qty×rate money."""
 	est = _guest_preorder_estimated_total(so)
@@ -8652,6 +8658,7 @@ def get_guest_preorder(preorder_name):
 		except Exception:
 			frappe.log_error(frappe.get_traceback(), f"heal dup items on get {preorder_name}")
 			so = frappe.get_doc("Sales Order", preorder_name)
+	_restore_held_armado_prices(so)
 	_repair_guest_preorder_weight_totals(so)
 
 	tag_raw = getattr(so, "remarks", None) or getattr(so, "terms", None) or ""
@@ -11129,6 +11136,8 @@ def update_guest_preorder_items(preorder_name, items, additional_discount_amount
 			_sync_armado_after_manual_edit(so, before_qty, max_by_code)
 		# Measured kg entered in Pedidos clears Armado faltante so print stops showing FALTANTE.
 		clear_armado_missing_for_measured_weights(so.name, measured_tw)
+		if _normalize_pipeline_source(source) != "armado":
+			_restore_held_armado_prices(so)
 	except Exception:
 		frappe.log_error(frappe.get_traceback(), f"armado sync after items edit {so.name}")
 	so.reload()
@@ -11933,6 +11942,7 @@ def create_delivery_note(sales_order):
 	if not frappe.db.exists("Sales Order", sales_order):
 		frappe.throw(_("Sales Order {0} not found").format(sales_order))
 
+	_restore_held_armado_prices(cstr(sales_order))
 	dn = make_delivery_note(sales_order)
 	_rebill_commercial_weight_amounts(dn)
 	dn.insert(ignore_permissions=True)
@@ -13405,6 +13415,7 @@ def _ensure_planner_delivery_note(so, *, allow_missing_address=False):
 		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 
 		try:
+			_restore_held_armado_prices(so)
 			dn = make_delivery_note(so.name)
 			# Ensure remito carries the shipping address we just materialized.
 			if addr_name:
@@ -14379,6 +14390,24 @@ def _billed_qty_by_so_detail(sales_order, exclude_borrador=False) -> dict:
 	return out
 
 
+def _invoice_line_basis(it) -> tuple[float, float]:
+	"""(qty, kg) an order line can be invoiced for; kg is 0 unless sold by measured weight.
+
+	A line weighed without counting units is invoiced as one unit carrying all its kg.
+	"""
+	qty = flt(it.qty)
+	kg = flt(getattr(it, "total_weight", None) or 0)
+	if kg <= 0 or not _row_is_weight_sell(it):
+		return qty, 0.0
+	return (qty if qty > 0 else 1.0), kg
+
+
+def _invoice_qty_amount(row, qty) -> float:
+	"""Money for ``qty`` of an invoice line (share of the measured kg on weighed lines)."""
+	per_qty = row.get("amount_per_qty")
+	return flt(qty) * flt(row.get("rate") if per_qty is None else per_qty)
+
+
 def _preorder_invoice_lines(so) -> list:
 	"""Ordered / billed / remaining lines for multi-invoice UI.
 
@@ -14389,7 +14418,7 @@ def _preorder_invoice_lines(so) -> list:
 	formal_billed = _billed_qty_by_so_detail(so.name, exclude_borrador=True)
 	out = []
 	for it in so.get("items") or []:
-		ordered = flt(it.qty)
+		ordered, kg = _invoice_line_basis(it)
 		billed_qty = flt(billed.get(it.name) or 0)
 		formal_billed_qty = flt(formal_billed.get(it.name) or 0)
 		draft_remaining = max(0.0, ordered - billed_qty)
@@ -14397,6 +14426,7 @@ def _preorder_invoice_lines(so) -> list:
 		# UI / completa default: allow formal upgrade after Borrador.
 		remaining = max(draft_remaining, formal_remaining)
 		rate = flt(it.rate)
+		per_qty = rate * kg / ordered if kg > 0 else rate
 		out.append(
 			{
 				"so_detail": it.name,
@@ -14410,7 +14440,9 @@ def _preorder_invoice_lines(so) -> list:
 				"remaining_qty": remaining,
 				"rate": rate,
 				"amount": flt(it.amount),
-				"remaining_amount": remaining * rate,
+				"remaining_amount": remaining * per_qty,
+				"amount_per_qty": per_qty,
+				"total_weight": kg or None,
 				"stock_uom": getattr(it, "stock_uom", None),
 				"uom": getattr(it, "uom", None),
 			}
@@ -15088,6 +15120,73 @@ def _borrador_si_names_for_so(sales_order) -> list:
 	return [n for n in names if _sales_invoice_is_borrador(n) and _si_has_open_qty(n)]
 
 
+@contextmanager
+def _invoice_amounts_by_weight(doc, amounts: dict):
+	"""Store ``amounts[so_detail]`` as the line amount while ``doc`` is saved or submitted."""
+	if not amounts:
+		yield
+		return
+	from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals as _CTT
+
+	orig_civ = _CTT.calculate_item_values
+
+	def _patched_civ(self):
+		orig_civ(self)
+		if self.doc is not doc or self.discount_amount_applied:
+			return
+		for item in self.doc.get("items") or []:
+			amount = amounts.get(cstr(item.get("so_detail") or ""))
+			if amount is None:
+				continue
+			item.amount = item.net_amount = flt(amount, item.precision("amount"))
+			self._set_in_company_currency(item, ["amount", "net_amount"])
+
+	_CTT.calculate_item_values = _patched_civ
+	try:
+		yield
+	finally:
+		_CTT.calculate_item_values = orig_civ
+
+
+def _credit_amounts_for(source, cn) -> dict:
+	"""Credit exactly what each weighed line was billed, whatever basis it used."""
+	billed = {cstr(r.so_detail): r for r in (source.get("items") or []) if r.get("so_detail")}
+	out = {}
+	for row in cn.get("items") or []:
+		key = cstr(row.get("so_detail") or "")
+		src = billed.get(key)
+		if src is None or flt(src.qty) <= 0 or not _row_is_weight_sell(src):
+			continue
+		if abs(flt(src.amount) - flt(src.qty) * flt(src.rate)) < 0.01:
+			continue
+		share = abs(flt(row.qty)) / flt(src.qty)
+		ratio = flt(row.rate) / flt(src.rate) if flt(src.rate) else 1.0
+		out[key] = -flt(src.amount) * share * ratio
+	return out
+
+
+def _prepare_si_weight_amounts(si, so) -> dict:
+	"""so_detail → rate × kg for the weighed lines of an invoice draft."""
+	by_detail = {cstr(it.name): it for it in (so.get("items") or [])}
+	out = {}
+	for row in si.get("items") or []:
+		key = cstr(row.get("so_detail") or "")
+		it = by_detail.get(key)
+		if it is None:
+			continue
+		qty, kg = _invoice_line_basis(it)
+		if kg <= 0:
+			continue
+		share = kg * flt(row.qty) / qty
+		row.total_weight = share
+		out[key] = flt(row.rate) * share
+		# Remitos keep rate × units, which would cap this line as over-billed.
+		if row.get("dn_detail"):
+			row.dn_detail = None
+			row.delivery_note = None
+	return out
+
+
 def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
 	"""Full credit of Borrador SIs on this Pedido — Factura A/B/C replaces them.
 
@@ -15132,9 +15231,10 @@ def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
 				cn.set("payments", [])
 			if hasattr(cn, "is_pos"):
 				cn.is_pos = 0
-			cn.run_method("calculate_taxes_and_totals")
-			cn.insert(ignore_permissions=True)
-			cn.submit()
+			with _invoice_amounts_by_weight(cn, _credit_amounts_for(bor, cn)):
+				cn.run_method("calculate_taxes_and_totals")
+				cn.insert(ignore_permissions=True)
+				cn.submit()
 			credited.append(cn.name)
 		except Exception:
 			frappe.log_error(
@@ -15145,6 +15245,23 @@ def _settle_borrador_after_formal_upgrade(so, white_si, lines) -> list:
 	if credited:
 		frappe.db.commit()
 	return credited
+
+
+def _fill_zero_si_rates_from_so(si, so) -> None:
+	"""A remito made while a faltante price was held must not invoice that line at 0."""
+	by_detail = {cstr(it.name): it for it in (so.get("items") or [])}
+	filled = False
+	for row in si.get("items") or []:
+		it = by_detail.get(cstr(row.get("so_detail") or ""))
+		if it is None or flt(row.rate) > 0 or flt(it.rate) <= 0:
+			continue
+		_set_line_rate(row, it.rate, price_list_rate=flt(it.price_list_rate) or flt(it.rate))
+		row.discount_percentage = flt(it.discount_percentage)
+		filled = True
+	if filled:
+		si.flags.ignore_pricing_rule = True
+		with _allow_weight_fractional_stock_qty(si):
+			si.run_method("calculate_taxes_and_totals")
 
 
 def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment_pct=None):
@@ -15184,7 +15301,7 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 			ordered = 0.0
 			for it in so.get("items") or []:
 				if cstr(it.name) == detail:
-					ordered = flt(it.qty)
+					ordered = _invoice_line_basis(it)[0]
 					break
 			draft_left = max(0.0, ordered - flt(draft_map.get(detail) or 0))
 			formal_left = max(0.0, ordered - flt(formal_map.get(detail) or 0))
@@ -15235,6 +15352,8 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 
 	if si is None:
 		si = _build_preorder_sales_invoice(so, lines)
+	_fill_zero_si_rates_from_so(si, so)
+	_prepare_si_weight_amounts(si, so)
 
 	# SI from DN can still carry a stale party if sync raced; force Pedido customer.
 	so_cust = cstr(getattr(so, "customer", None) or "").strip()
@@ -15308,6 +15427,8 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 		nonlocal is_upgrade
 		is_upgrade = True if fiscal else is_upgrade
 		doc = _build_preorder_sales_invoice(so, lines)
+		_fill_zero_si_rates_from_so(doc, so)
+		_prepare_si_weight_amounts(doc, so)
 		if so_cust:
 			doc.customer = so_cust
 		_stamp_si_company_currency(doc, getattr(so, "company", None))
@@ -15369,7 +15490,9 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 
 	def _insert_and_submit(doc, *, allow_retry=True):
 		nonlocal si
-		with _temporary_over_billing_allowance(allowance_need):
+		with _temporary_over_billing_allowance(allowance_need), _invoice_amounts_by_weight(
+			doc, _prepare_si_weight_amounts(doc, so)
+		):
 			try:
 				_insert_si_local(doc)
 				si = doc
@@ -15391,7 +15514,9 @@ def _submit_sales_invoice_from_preorder(so, mode="negro", lines=None, adjustment
 				_settle_for_upgrade()
 				si = _rebuild_white_si()
 				# One nested attempt under full allowance — no further recurse.
-				with _temporary_over_billing_allowance(max(allowance_need, 100.0)):
+				with _temporary_over_billing_allowance(
+					max(allowance_need, 100.0)
+				), _invoice_amounts_by_weight(si, _prepare_si_weight_amounts(si, so)):
 					_insert_si_local(si)
 					_stamp_si_company_currency(si, getattr(so, "company", None))
 					_strip_si_delivery_note_links(si)
@@ -15484,6 +15609,7 @@ def get_preorder_invoice_state(preorder_name=None):
 	if not _is_guest_preorder_sales_order(so):
 		frappe.throw(_("Not a Guest Preorder"))
 	_require_guest_preorder_visible(so)
+	_restore_held_armado_prices(so)
 
 	rec = _billing_record_for(preorder_name)
 	si_names = list(rec.get("invoices") or [])
@@ -15503,10 +15629,10 @@ def get_preorder_invoice_state(preorder_name=None):
 		if flt(r.get("formal_remaining_qty")) > 1e-9 or flt(r.get("draft_remaining_qty")) > 1e-9
 	]
 	draft_remaining_amount = sum(
-		flt(r.get("draft_remaining_qty")) * flt(r.get("rate")) for r in lines
+		_invoice_qty_amount(r, r.get("draft_remaining_qty")) for r in lines
 	)
 	formal_remaining_amount = sum(
-		flt(r.get("formal_remaining_qty")) * flt(r.get("rate")) for r in lines
+		_invoice_qty_amount(r, r.get("formal_remaining_qty")) for r in lines
 	)
 	# Display/can_issue ceiling — max of draft vs formal left (upgrade still open).
 	remaining_amount = sum(flt(r.get("remaining_amount")) for r in remaining_lines)
@@ -15768,6 +15894,7 @@ def issue_preorder_invoice(
 		frappe.throw(_("Not a Guest Preorder"))
 	_require_guest_preorder_visible(so)
 	_require_guest_preorder_passed_to_orden(so, action="invoicing")
+	_restore_held_armado_prices(so)
 
 	existing = _billing_record_for(preorder_name)
 	if cstr(existing.get("source") or "").strip() == "external" and existing.get("invoiced"):
@@ -16148,6 +16275,7 @@ def create_invoice(sales_order=None, delivery_note=None):
 		if not frappe.db.exists("Sales Order", sales_order):
 			frappe.throw(_("Sales Order {0} not found").format(sales_order))
 
+		_restore_held_armado_prices(cstr(sales_order))
 		si = make_sales_invoice(sales_order)
 
 	elif delivery_note:

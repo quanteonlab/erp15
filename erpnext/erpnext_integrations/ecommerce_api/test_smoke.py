@@ -3901,7 +3901,8 @@ def suite_5_11_pos_session():
         frappe.set_user("Administrator")
         stock = frappe.get_all(
             "Item",
-            filters={"disabled": 0, "is_stock_item": 1},
+            # Unit items: the amounts below are checked without a measured weight.
+            filters={"disabled": 0, "is_stock_item": 1, "stock_uom": "Nos"},
             fields=["item_code"],
             limit=2,
         )
@@ -3971,8 +3972,9 @@ def suite_5_11_pos_session():
             except frappe.ValidationError:
                 pass
             payload_items = [
-                {"item_code": r["item_code"], "qty": r.get("qty") or 1, "rate": r.get("rate") or 10}
-                for r in rows
+                # Faltante lines from the kiosk carry only what was packed.
+                {"item_code": r["item_code"], "qty": (r.get("qty") or 1) if i == 0 else 0, "rate": r.get("rate") or 10}
+                for i, r in enumerate(rows)
             ]
             packed = {rows[0]["line_key"]: True, "NO-SUCH-SKU": True}
             missing = {
@@ -4453,6 +4455,8 @@ def suite_5_11_pos_session():
     _run("5.11.6c1 ops PIN QR link mint/redeem", check_ops_pin_link_mint_redeem, "S2")
     _run("5.11.6d partial armado progress + boxes", check_partial_armado_progress, "S2")
     _run("5.11.6d0 item edits keep pipeline", check_item_edits_keep_pipeline, "S2")
+    _run("5.11.6d00 partial faltante bills packed", check_partial_faltante_order_billing, "S2")
+    _run("5.11.6d000 partial faltante invoicing", check_partial_faltante_invoicing, "S2")
     _run(
         "5.11.6d1 force Delivery keeps armado incompleto facet",
         check_force_delivery_armado_incomplete_facet,
@@ -9098,9 +9102,273 @@ def check_partial_faltante_bills_packed_qty():
             [full],
         )
         assert not flt(full.get("amount") or 0), full
+
+        # Price held at 0 by an older save, and kg without units, still bill.
+        held = {"rate": 6000, "price_list_rate": 6000, "discount_percentage": 0}
+        for state, extra, want in (
+            ({"qty": 2}, {}, 12000),
+            ({"qty": 0, "total_weight": 1.5}, {"uom": "WEIGHT", "stock_uom": "WEIGHT"}, 9000),
+            ({"qty": None}, {}, 0),
+        ):
+            line = {"item_code": "SMOKE-NOS", "qty": 0, "uom": "Nos", "rate": 0, "amount": 0, "name": "row-held"}
+            line.update(extra)
+            pta._armado_progress_lines = lambda *_a, **_k: {
+                "row-held": {"missing": True, "requested_qty": 4, "price_held": held, **state}
+            }
+            data = {"name": "SAL-ORD-FAKE", "net_total": 100, "grand_total": 100}
+            pta._apply_armado_missing_print_money("Sales Order", data, [line])
+            assert abs(flt(line.get("amount")) - want) < 0.05, line
+            assert abs(flt(data["net_total"]) - (100 + want)) < 0.05, data
     finally:
         pta._armado_progress_lines = orig_prog
     return {"ok": True, "partial_amount": 12000.0, "over_amount": 24000.0}
+
+
+def check_partial_faltante_order_billing():
+    """A faltante line with 2/4 packed bills those 2 on the order, prints and invoice."""
+    from erpnext.erpnext_integrations.ecommerce_api import api
+    from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+    from erpnext.erpnext_integrations.ecommerce_api import print_templates_api as pta
+
+    frappe.set_user("Administrator")
+    stock = frappe.get_all(
+        "Item",
+        filters={"disabled": 0, "is_stock_item": 1, "has_variants": 0, "stock_uom": "Nos"},
+        pluck="name",
+        limit=4,
+    )
+    assert len(stock) >= 4, "need four unit items"
+    full, part, gone, weighed = stock
+    so_name = None
+
+    def sheet(part_qty, kg=None, rate=10):
+        return [
+            {"item_code": full, "qty": 4, "rate": 10},
+            {"item_code": part, "qty": part_qty, "rate": rate},
+            {"item_code": gone, "qty": 0, "rate": rate},
+            {"item_code": weighed, "qty": 2 if kg else 0, "rate": rate, "total_weight": kg},
+        ]
+
+    flags = {"packed": {full: True}, "missing": {part: True, gone: True, weighed: True}}
+
+    def amounts():
+        so = frappe.get_doc("Sales Order", so_name)
+        return so, {r.item_code: round(flt(r.amount), 2) for r in so.items}
+
+    def expect(got, want):
+        for code, amt in want.items():
+            assert abs(flt(got.get(code)) - amt) < 0.05, (code, amt, got)
+
+    def printed(out):
+        return {r["item_code"]: flt(r.get("amount")) for r in out["lineItems"]}
+
+    def check_prints(want):
+        for kind in ("Delivery Checklist", "Sales Order"):
+            out = pta.get_print_data(kind, so_name)
+            expect(printed(out), want)
+            assert abs(flt(out["doc"]["net_total"]) - sum(want.values())) < 0.05, (kind, out["doc"]["net_total"])
+        so = frappe.get_doc("Sales Order", so_name)
+        rows = [
+            pta._enrich_print_line_item(
+                {"item_code": r.item_code, "qty": r.qty, "uom": r.uom, "stock_uom": r.stock_uom,
+                 "rate": 0 if r.item_code != full else r.rate, "amount": 0,
+                 "so_detail": r.name, "against_sales_order": so_name},
+                blank_unknown_weight_amount=False,
+            )
+            for r in so.items
+        ]
+        data = {"pedido_ref": so_name, "net_total": 0, "grand_total": 0}
+        pta._overlay_pedido_armado_on_commercial_rows(data, rows)
+        pta._apply_armado_missing_print_money("Sales Invoice", data, rows)
+        expect(printed({"lineItems": rows}), want)
+
+    def hold_like_before(code):
+        """State left by older saves: price parked and the line stored at 0."""
+        so = frappe.get_doc("Sales Order", so_name)
+        row = next(r for r in so.items if r.item_code == code)
+        progress = oka._load_armado_progress(so_name)
+        progress["lines"][row.name]["price_held"] = {"rate": 10, "price_list_rate": 10, "discount_percentage": 0}
+        oka._save_armado_progress(so_name, progress)
+        oka._zero_line_price(row)
+        so.flags.ignore_pricing_rule = True
+        api._calculate_guest_preorder_totals(so)
+        api._save_guest_preorder_so(so)
+        frappe.db.commit()
+
+    try:
+        out = api.create_guest_preorder(
+            items=[{"item_code": x, "qty": 4, "rate": 10} for x in stock],
+            guest_name="Smoke Partial Faltante",
+            guest_notes="partial faltante billing",
+        )
+        so_name = out.get("preorder_name") or out.get("name")
+        api.update_guest_preorder_items(
+            so_name,
+            [{"item_code": x, "qty": 4, "rate": 10, **({"uom": "WEIGHT"} if x == weighed else {})} for x in stock],
+        )
+        api.set_guest_preorder_status(so_name, "Orden")
+
+        want = {full: 40, part: 20, gone: 0, weighed: 25}
+        oka.update_armado_items(preorder_name=so_name, items=sheet(2, 2.5), **flags)
+        so, got = amounts()
+        expect(got, want)
+        assert abs(flt(so.net_total) - 85) < 0.05, so.net_total
+        check_prints(want)
+
+        # Dropping to 0 holds the price; packing again from a stale sheet (rate 0) restores it.
+        oka.update_armado_items(preorder_name=so_name, items=sheet(0), **flags)
+        expect(amounts()[1], {part: 0, weighed: 0})
+        check_prints({full: 40, part: 0, gone: 0, weighed: 0})
+        oka.update_armado_items(preorder_name=so_name, items=sheet(2, 2.5, rate=0), **flags)
+        expect(amounts()[1], want)
+        oka.update_armado_items(preorder_name=so_name, items=sheet(2, 2.5, rate=0), **flags)
+        expect(amounts()[1], want)
+
+        # Orders saved before this fix print and heal.
+        hold_like_before(part)
+        hold_like_before(weighed)
+        check_prints(want)
+        api.get_guest_preorder(so_name)
+        expect(amounts()[1], want)
+
+        # Weight typed later in Pedidos also brings the price back.
+        oka.update_armado_items(preorder_name=so_name, items=sheet(2), **flags)
+        expect(amounts()[1], {weighed: 0})
+        api.update_guest_preorder_items(so_name, sheet(2, 2.5, rate=0))
+        expect(amounts()[1], want)
+
+        hold_like_before(part)
+        api.get_preorder_invoice_state(so_name)
+        so, got = amounts()
+        expect(got, want)
+        si = api._build_preorder_sales_invoice(so, api._resolve_preorder_issue_lines(so, None, mode="negro"))
+        by_code = {r.item_code: r for r in si.items}
+        assert flt(by_code[part].qty) == 2 and flt(by_code[part].rate) == 10, by_code[part].as_dict()
+        assert flt(by_code[weighed].rate) == 10, by_code[weighed].as_dict()
+        by_code[part].rate = 0
+        api._fill_zero_si_rates_from_so(si, so)
+        assert flt(by_code[part].amount) == 20, by_code[part].amount
+    finally:
+        if so_name and frappe.db.exists("Sales Order", so_name):
+            doc = frappe.get_doc("Sales Order", so_name)
+            if cint(doc.docstatus) == 1:
+                doc.flags.ignore_permissions = True
+                doc.cancel()
+            frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+        scope = f"ops.armado.progress::{so_name}" if so_name else ""
+        if scope and frappe.db.exists("Table Extra Schema", scope):
+            frappe.delete_doc("Table Extra Schema", scope, ignore_permissions=True, force=True)
+        frappe.db.commit()
+    return {"ok": True, "billed": 85}
+
+
+def check_partial_faltante_invoicing():
+    """Facturación issues the packed units and kg, also after an older Borrador at 0."""
+    from erpnext.erpnext_integrations.ecommerce_api import api
+    from erpnext.erpnext_integrations.ecommerce_api import ops_kiosk_api as oka
+
+    frappe.set_user("Administrator")
+    stock = frappe.get_all(
+        "Item",
+        filters={"disabled": 0, "is_stock_item": 1, "has_variants": 0, "stock_uom": "Nos"},
+        pluck="name",
+        limit=3,
+    )
+    assert len(stock) >= 3, "need three unit items"
+    part, weighed, kg_only = stock
+    want = {part: 20, weighed: 55, kg_only: 15}
+    so_name = None
+    issued = []
+
+    def forget(name):
+        scope = f"ops.armado.progress::{name}"
+        if frappe.db.exists("Table Extra Schema", scope):
+            frappe.delete_doc("Table Extra Schema", scope, ignore_permissions=True, force=True)
+        api._set_billing_record(name, {})
+        frappe.db.commit()
+
+    def issue(mode, **kw):
+        out = api.issue_preorder_invoice(preorder_name=so_name, mode=mode, use_afip=0, **kw)
+        issued.extend([out["sales_invoice"], *(out.get("borrador_credit_notes") or [])])
+        return frappe.get_doc("Sales Invoice", out["sales_invoice"]), out
+
+    def expect(si):
+        got = {r.item_code: flt(r.amount) for r in si.items}
+        assert set(got) == set(want), got
+        for code, amt in want.items():
+            assert abs(got[code] - amt) < 0.05, (code, amt, got)
+
+    try:
+        out = api.create_guest_preorder(
+            items=[{"item_code": x, "qty": 4, "rate": 10} for x in stock],
+            guest_name="Smoke Faltante Invoice",
+            guest_notes="partial faltante invoicing",
+        )
+        so_name = out.get("preorder_name") or out.get("name")
+        forget(so_name)
+        api.update_guest_preorder_items(
+            so_name,
+            [{"item_code": x, "qty": 4, "rate": 10, **({} if x == part else {"uom": "WEIGHT"})} for x in stock],
+        )
+        api.set_guest_preorder_status(so_name, "Orden")
+        oka.update_armado_items(
+            preorder_name=so_name,
+            items=[
+                {"item_code": part, "qty": 2, "rate": 10},
+                {"item_code": weighed, "qty": 2, "rate": 10, "total_weight": 5.5},
+                {"item_code": kg_only, "qty": 0, "rate": 10, "total_weight": 1.5},
+            ],
+            missing={x: True for x in stock},
+            box_count=1,
+        )
+        state = api.get_preorder_invoice_state(so_name)
+        assert abs(flt(state["draft_remaining_amount"]) - 90) < 0.05, state["draft_remaining_amount"]
+
+        si, _out = issue("negro", adjustment_pct=0)
+        expect(si)
+        assert abs(flt(si.grand_total) - 90) < 0.05, si.grand_total
+
+        # Price held at 0 on an order that already has a Borrador.
+        so = frappe.get_doc("Sales Order", so_name)
+        row = next(r for r in so.items if r.item_code == part)
+        progress = oka._load_armado_progress(so_name)
+        progress["lines"][row.name]["price_held"] = {"rate": 10, "price_list_rate": 10, "discount_percentage": 0}
+        oka._save_armado_progress(so_name, progress)
+        oka._zero_line_price(row)
+        so.flags.ignore_pricing_rule = True
+        api._calculate_guest_preorder_totals(so)
+        api._save_guest_preorder_so(so)
+        frappe.db.commit()
+
+        si, out = issue("factura_b", adjustment_pct=10)
+        expect(si)
+        assert abs(flt(si.grand_total) - 99) < 0.1, si.grand_total
+        assert out.get("fully_invoiced"), out.get("billing_status")
+        credits = out.get("borrador_credit_notes") or []
+        assert credits, out.get("upgraded_from_borrador")
+        credited = flt(frappe.db.get_value("Sales Invoice", credits[0], "grand_total"))
+        assert abs(credited + 90) < 0.05, credited
+    finally:
+        for name in reversed(issued):
+            try:
+                doc = frappe.get_doc("Sales Invoice", name)
+                doc.flags.ignore_permissions = True
+                if cint(doc.docstatus) == 1:
+                    doc.cancel()
+                frappe.delete_doc("Sales Invoice", name, ignore_permissions=True, force=True)
+            except Exception:
+                frappe.clear_messages()
+        if so_name and frappe.db.exists("Sales Order", so_name):
+            try:
+                doc = frappe.get_doc("Sales Order", so_name)
+                if cint(doc.docstatus) == 1:
+                    doc.flags.ignore_permissions = True
+                    doc.cancel()
+            except Exception:
+                frappe.clear_messages()
+            frappe.delete_doc("Sales Order", so_name, ignore_permissions=True, force=True)
+            forget(so_name)
+    return {"ok": True, "invoiced": 90}
 
 
 def check_print_merges_new_pedido_lines():

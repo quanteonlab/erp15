@@ -174,3 +174,26 @@ def line_amount(row) -> float:
 
 def billable_qty(row) -> float:
 	return flt(line_weight_policy(row)["bill_qty"])
+
+
+def faltante_has_packed(state, so_row=None) -> bool:
+	"""True when a faltante line still carries packed units or measured kg (e.g. 2/4).
+
+	Such lines bill what was packed; only a faltante with nothing packed bills 0.
+	``state`` is the armado progress line. Measured kg comes from the Sales Order
+	row when given, because progress can keep an older reading.
+	"""
+	if not isinstance(state, dict):
+		return False
+	if flt(state.get("qty") or 0) > 0:
+		return True
+	kg = _g(so_row, "total_weight") if so_row is not None else state.get("total_weight")
+	return flt(kg or 0) > 0
+
+
+def faltante_held_price(state) -> dict | None:
+	"""Price parked on a progress line while it billed 0 as faltante."""
+	held = state.get("price_held") if isinstance(state, dict) else None
+	if isinstance(held, dict) and flt(held.get("rate") or 0) > 0:
+		return held
+	return None

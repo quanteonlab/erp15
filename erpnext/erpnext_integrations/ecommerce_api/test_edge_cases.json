@@ -7361,6 +7361,26 @@
       "bug": "Armado packed drives Importe: 2/3→12000, 4/3→24000, full faltante→0"
     },
     {
+      "id": "partial_faltante_order_billing",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.test_smoke.check_partial_faltante_order_billing",
+      "args": {},
+      "expect": {
+        "billed": 85
+      },
+      "source": "regression",
+      "bug": "Faltante line with 2/4 packed was stored and printed at 0 on Sales Invoice / Purchase Receipt"
+    },
+    {
+      "id": "partial_faltante_invoicing",
+      "method": "erpnext.erpnext_integrations.ecommerce_api.test_smoke.check_partial_faltante_invoicing",
+      "args": {},
+      "expect": {
+        "invoiced": 90
+      },
+      "source": "regression",
+      "bug": "Facturación dropped weighed lines without units and billed weighed lines per unit"
+    },
+    {
       "id": "line_weight_policy_null_row_ok",
       "method": "erpnext.erpnext_integrations.ecommerce_api.weight_policy.line_weight_policy",
       "args": {
